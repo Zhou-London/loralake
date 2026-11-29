@@ -1,0 +1,19 @@
+# 本机的设置写在同目录的 .env 里：
+#   LORALAKE_USER=1000:1000      以哪个用户运行（默认 root）；本机用普通用户时写 id -u:id -g，生成的文件才不属于 root
+#   COMFY_MODELS_PATH=/path      ComfyUI 的 models 目录（默认 ./models，install_models.sh 下载到这里）
+services:
+  loralake:
+    image: loralake:latest
+    build: .
+    container_name: loralake
+    gpus: all
+    network_mode: host
+    ipc: host
+    user: ${LORALAKE_USER:-0:0}
+    stdin_open: true
+    tty: true
+    environment:
+      COMFY_MODELS_PATH: /models
+    volumes:
+      - .:/data
+      - ${COMFY_MODELS_PATH:-./models}:/models:ro

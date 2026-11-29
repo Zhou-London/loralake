@@ -1,0 +1,14 @@
+config
+datasets
+derived
+output
+models
+.cache
+.env
+dist
+
+**/.git
+**/__pycache__
+*.egg-info
+.claude
+colab.ipynb

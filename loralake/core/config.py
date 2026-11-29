@@ -3,8 +3,12 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import Self
 
+# 代码目录（仓库根目录）：diffusion-pipe 子模块、内置预设
 ROOT = Path(__file__).resolve().parents[2]
-CONFIG_PATH = ROOT / "config"
+# 数据目录：config、datasets/、derived/、output/、.cache/、自己的 presets/。默认就是仓库根目录；
+# Docker 镜像里代码和数据分开放，用环境变量 LORALAKE_HOME 指定
+DATA_ROOT = Path(os.environ.get("LORALAKE_HOME") or ROOT).expanduser().absolute()
+CONFIG_PATH = DATA_ROOT / "config"
 
 
 def _parse_config_file(path: Path) -> dict[str, str]:
@@ -22,7 +26,7 @@ def _parse_config_file(path: Path) -> dict[str, str]:
 
 def _resolve_dir(value: str) -> Path:
     path = Path(value)
-    return path if path.is_absolute() else ROOT / path
+    return path if path.is_absolute() else DATA_ROOT / path
 
 
 def _optional_path(value: str | None) -> Path | None:
@@ -30,16 +34,17 @@ def _optional_path(value: str | None) -> Path | None:
 
 
 def _comfyui_models_dir(values: dict[str, str]) -> Path | None:
-    explicit = values.get("COMFY_MODELS_PATH")
+    # 环境变量优先：Docker 里模型目录挂在 /models，config 里写的是宿主机路径
+    explicit = os.environ.get("COMFY_MODELS_PATH") or values.get("COMFY_MODELS_PATH")
     return _resolve_dir(explicit) if explicit else None
 
 
 @dataclass
 class Config:
-    dataset_dir: Path = ROOT / "datasets"
-    derived_dir: Path = ROOT / "derived"
-    output_dir: Path = ROOT / "output"
-    cache_dir: Path = ROOT / ".cache"
+    dataset_dir: Path = DATA_ROOT / "datasets"
+    derived_dir: Path = DATA_ROOT / "derived"
+    output_dir: Path = DATA_ROOT / "output"
+    cache_dir: Path = DATA_ROOT / ".cache"
     comfyui_models_dir: Path | None = None
     anima_dit: Path | None = None
     anima_qwen3: Path | None = None

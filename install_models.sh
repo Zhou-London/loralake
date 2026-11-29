@@ -3,8 +3,11 @@
 # 并把 config 里的 ANIMA_DIT / ANIMA_QWEN3 / ANIMA_VAE 改成下载到的路径。约 5.6GB。
 # 可重复运行：已下载的文件会跳过，中断的下载会续传。
 #
-#   ./install_models.sh                 下载到仓库下的 models/（ComfyUI 的目录结构）
+#   ./install_models.sh                 下载到数据目录下的 models/（ComfyUI 的目录结构）
 #   ./install_models.sh --dir PATH      下载到别的目录，比如已有的 ComfyUI models 目录
+#
+# 数据目录默认是仓库根目录；设置了 LORALAKE_HOME（Docker 用法）时用它，config 也读写那里的。
+# 这个脚本只需要 curl，Docker 用法下不用克隆仓库，单独下载这一个文件运行即可。
 set -euo pipefail
 
 HF_REPO="circlestone-labs/Anima"
@@ -17,13 +20,16 @@ MODELS=(
 )
 
 ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
-CONFIG="${ROOT}/config"
-MODELS_DIR="${ROOT}/models"
+DATA="${LORALAKE_HOME:-$ROOT}"
+mkdir -p "$DATA"
+DATA="$(cd "$DATA" && pwd)"
+CONFIG="${DATA}/config"
+MODELS_DIR="${DATA}/models"
 
 while (( $# )); do
   case "$1" in
     --dir) [[ $# -ge 2 ]] || { echo "--dir 需要一个路径" >&2; exit 1; }; MODELS_DIR="$2"; shift 2 ;;
-    -h|--help) sed -n '2,7p' "$0" | sed 's/^# \{0,1\}//'; exit 0 ;;
+    -h|--help) sed -n '2,10p' "$0" | sed 's/^# \{0,1\}//'; exit 0 ;;
     *) echo "未知参数: $1" >&2; exit 1 ;;
   esac
 done
@@ -36,8 +42,13 @@ mkdir -p "$MODELS_DIR"
 MODELS_DIR="$(cd "$MODELS_DIR" && pwd)"
 
 if [[ ! -f "$CONFIG" ]]; then
-  cp "${ROOT}/config.example" "$CONFIG"
-  echo "已从 config.example 生成 config"
+  if [[ -f "${ROOT}/config.example" ]]; then
+    cp "${ROOT}/config.example" "$CONFIG"
+    echo "已从 config.example 生成 config"
+  else
+    : > "$CONFIG"
+    echo "已创建空的 ${CONFIG}"
+  fi
 fi
 
 # 读取 config 里的值（KEY=VALUE，去掉引号）
@@ -85,8 +96,11 @@ done
 step "更新 config 里的模型路径"
 for entry in "${MODELS[@]}"; do
   read -r key subdir file <<< "$entry"
-  set_config "$key" "${MODELS_DIR}/${subdir}/${file}"
-  echo "${key}=${MODELS_DIR}/${subdir}/${file}"
+  path="${MODELS_DIR}/${subdir}/${file}"
+  # 在数据目录下时写相对路径，同一份 config 在 Docker 容器里（数据目录是 /data）也能用
+  [[ "$path" == "$DATA"/* ]] && path="${path#"$DATA"/}"
+  set_config "$key" "$path"
+  echo "${key}=${path}"
 done
 
 echo

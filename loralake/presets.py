@@ -5,13 +5,14 @@ from typing import Any, TypeVar, get_args, get_origin, get_type_hints
 
 import yaml
 
-from .core.config import ROOT
+from .core.config import DATA_ROOT, ROOT
 from .preprocess.anima import AnimaCaptionOptions
 from .preprocess.dedup import DEFAULT_THRESHOLD, MAX_THRESHOLD
 from .preprocess.tags import canonical_tags
 from .train.settings import TrainSettings
 
-PRESET_DIR = ROOT / "presets"
+# 先找数据目录下自己的预设，再找仓库里的内置预设（两者通常是同一个目录，Docker 里不同）
+PRESET_DIRS = list(dict.fromkeys([DATA_ROOT / "presets", ROOT / "presets"]))
 DEFAULT_PRESET = "default"
 PRESET_SUFFIXES = (".yaml", ".yml")
 TAG_FIELDS = frozenset({"remove_tags", "meta_tags"})
@@ -43,14 +44,17 @@ class Preset:
 
 def resolve_preset_path(name_or_path: str | None) -> Path | None:
     if name_or_path is None:
-        default = PRESET_DIR / f"{DEFAULT_PRESET}.yaml"
-        return default if default.is_file() else None
+        return next((d / f"{DEFAULT_PRESET}.yaml" for d in PRESET_DIRS if (d / f"{DEFAULT_PRESET}.yaml").is_file()),
+                    None)
     path = Path(name_or_path)
-    candidates = [path, PRESET_DIR / path, *(PRESET_DIR / f"{name_or_path}{suffix}" for suffix in PRESET_SUFFIXES)]
+    candidates = [path, *(candidate for directory in PRESET_DIRS
+                          for candidate in (directory / path, *(directory / f"{name_or_path}{suffix}"
+                                                                for suffix in PRESET_SUFFIXES)))]
     if found := next((candidate for candidate in candidates if candidate.is_file()), None):
         return found
-    available = ", ".join(sorted(p.stem for p in PRESET_DIR.glob("*.y*ml"))) or "无"
-    raise PresetError(f"找不到预设 {name_or_path}（{PRESET_DIR} 中可用: {available}）")
+    available = ", ".join(sorted({p.stem for d in PRESET_DIRS for p in d.glob("*.y*ml")})) or "无"
+    where = "、".join(str(d) for d in PRESET_DIRS)
+    raise PresetError(f"找不到预设 {name_or_path}（{where} 中可用: {available}）")
 
 
 def _as_tag_list(value: Any, where: str) -> list[str]:

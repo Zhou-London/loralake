@@ -39,12 +39,39 @@ conda activate loralake
 llk --help
 ```
 
+### Docker
+
+装了 Docker 的机器可以不运行 `install.sh`，直接用打包好的镜像（Ubuntu 24.04 + Python 3.12 + PyTorch 2.9.0+cu130，依赖版本同 [env/constraints.txt](env/constraints.txt)）。前提：NVIDIA 驱动 580 及以上、Docker、[NVIDIA Container Toolkit](https://docs.nvidia.com/datacenter/cloud-native/container-toolkit/latest/install-guide.html)。
+
+构建并导出镜像包（构建前先 `git submodule update --init --recursive`）：
+
+```bash
+docker build -t loralake .
+docker save loralake:latest | zstd -T0 -19 -o loralake.tar.zst
+```
+
+在目标机器上把 `loralake.tar.zst` 和 [compose.yaml](compose.yaml) 放进数据目录（仓库根目录本身就是），然后：
+
+```bash
+docker load -i loralake.tar.zst
+docker compose up -d                  # 启动容器
+docker compose exec loralake bash     # 进入容器，在里面运行 llk -t miku 等
+```
+
+- 放 `compose.yaml` 的目录就是数据目录，挂载到容器的 `/data`：`config`、`datasets/`、`derived/`、`output/`、自己的 `presets/` 都在这里。镜像里的内置预设（`default` 等）照常可用，同名的以数据目录里的为准。
+- 本机设置写在同目录的 `.env` 里：
+  - `LORALAKE_USER=1000:1000`：以普通用户运行（默认 root），生成的文件才属于自己。
+  - `COMFY_MODELS_PATH=/path/to/ComfyUI/models`：模型目录，只读挂载到容器的 `/models`。不写时用数据目录下的 `models/`，在容器里运行 `bash /opt/loralake/install_models.sh` 下载到这里。
+- 容器用 host 网络和宿主机的共享内存。`config` 里 `127.0.0.1` 的代理照常可用，`--review` 的页面照常在 `http://localhost:8765/` 打开。
+- 停止并删除容器：`docker compose down`。数据都在挂载的目录里，不受影响。
+- Colab 不能用 Docker，仍然用下面的 Colab 方式。
+
 ### 下载模型：`install_models.sh`
 
 没有现成的 ComfyUI 模型时（比如新的服务器），用它从 Hugging Face 的 [circlestone-labs/Anima](https://huggingface.co/circlestone-labs/Anima) 下载三个模型（共约 5.6GB），并把 `config` 里的 `ANIMA_DIT` / `ANIMA_QWEN3` / `ANIMA_VAE` 改成下载到的路径：
 
 ```bash
-./install_models.sh                  # 下载到仓库下的 models/
+./install_models.sh                  # 下载到仓库下（设置了 LORALAKE_HOME 时是那里）的 models/
 ./install_models.sh --dir ~/ComfyUI/models   # 或者下载到指定目录（同样按 ComfyUI 的子目录放）
 ```
 
@@ -64,7 +91,7 @@ WSL 下仓库要放在 Linux 文件系统里（如 `~/loralake`），不要放�
 
 ## 配置
 
-编辑仓库根目录的 `config`（`KEY=VALUE`，`#` 开头为注释；模板见 [config.example](config.example)）。至少要填 `COMFY_MODELS_PATH` 或三个 `ANIMA_*`（`./install_models.sh` 会自动填 `ANIMA_*`），下载大数据集建议填 `HF_API_KEY`。
+编辑仓库根目录（Docker 下是数据目录 `~/loralake`）的 `config`（`KEY=VALUE`，`#` 开头为注释；模板见 [config.example](config.example)）。至少要填 `COMFY_MODELS_PATH` 或三个 `ANIMA_*`（`./install_models.sh` 会自动填 `ANIMA_*`），下载大数据集建议填 `HF_API_KEY`。
 
 | 配置项 | 说明 | 默认 |
 |---|---|---|
@@ -74,7 +101,7 @@ WSL 下仓库要放在 Linux 文件系统里（如 `~/loralake`），不要放�
 | `PROXY` | HTTP 代理地址 | 无 |
 | `DOWNLOAD_WORKERS` | Danbooru CDN 并发数 | 8 |
 | `MIRROR_WORKERS` | HF 镜像并发数 | 32 |
-| `DATASET_DIR` / `DERIVED_DIR` / `OUTPUT_DIR` | 数据集、训练视图、训练输出目录（相对路径以仓库根目录为准） | `datasets` / `derived` / `output` |
+| `DATASET_DIR` / `DERIVED_DIR` / `OUTPUT_DIR` | 数据集、训练视图、训练输出目录（相对路径以数据目录为准：默认是仓库根目录，Docker 下是容器里的 `/data`） | `datasets` / `derived` / `output` |
 | `COMFY_MODELS_PATH` | ComfyUI 的 `models` 目录。原生 Linux 如 `~/ComfyUI/models`（写绝对路径），WSL 访问 Windows 上的 ComfyUI 如 `/mnt/c/Users/<用户名>/Documents/ComfyUI/models` | 无 |
 | `ANIMA_DIT` / `ANIMA_QWEN3` / `ANIMA_VAE` | 直接指定底模、文本编码器、VAE 文件，不填则在 models 目录中自动查找 | 自动 |
 
