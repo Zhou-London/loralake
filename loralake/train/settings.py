@@ -26,6 +26,11 @@ class TrainSettings:
     auto_upload: bool = False
 
 
+# 已经不用的设置，旧的预设和 run.json 里可能还有，读到时忽略：
+# checkpoint_every_minutes —— 训练状态改为和 LoRA 一起按 save_every_epochs 保存
+REMOVED_SETTINGS = frozenset({"checkpoint_every_minutes"})
+
+
 def _toml_value(value: TomlValue) -> str:
     if isinstance(value, list):
         return "[" + ", ".join(_toml_value(item) for item in value) + "]"

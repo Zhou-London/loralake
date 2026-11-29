@@ -6,6 +6,8 @@
 #   ./install.sh --latest      不锁版本，安装 diffusion-pipe 依赖的最新版
 #   ./install.sh --system      不用 conda，装进当前 Python，沿用已装好的 torch（Colab 上自动启用）
 #   LORALAKE_ENV=foo ./install.sh   使用其他环境名（默认 loralake）
+#
+# 这里的 Python / CUDA / PyTorch 版本和 Dockerfile 里的是同一套，改的时候两边一起改。
 set -euo pipefail
 
 ENV_NAME="${LORALAKE_ENV:-loralake}"
@@ -54,6 +56,77 @@ conda_run() {
   set -u
 }
 
+# --system：装进当前 Python，沿用已装好的 torch
+install_system() {
+  step "安装 diffusion-pipe 依赖和 loralake 到 $("$PYTHON" -c 'import sys; print(sys.executable)')"
+  # 把已装好的 torch 系列钉住，避免 pip 解析依赖时把它换掉（Colab 自带的 torch 与驱动匹配）
+  local pins
+  pins="$(mktemp)"
+  "$PYTHON" -m pip list --format=freeze 2>/dev/null | grep -iE '^(torch|torchvision|torchaudio)==' > "$pins" || true
+  grep -qi '^torch==' "$pins" || die "当前 Python（$(command -v "$PYTHON")）没有 torch，请先安装 CUDA 版 PyTorch: https://pytorch.org/get-started/locally/"
+  echo "沿用已安装的: $(tr '\n' ' ' < "$pins")"
+  # env/constraints.txt 锁的是 conda 环境里的 torch 2.9 + Python 3.12，这里不使用
+  "$PYTHON" -m pip install -c "$pins" -r "${ROOT}/third_party/diffusion-pipe/requirements.txt" -e "$ROOT"
+  rm -f "$pins"
+  # 预装的旧版 torchao（如 Colab 的 0.10）会让 peft 创建 LoRA 时直接报错；diffusion-pipe 用不到它，卸载即可
+  if ! "$PYTHON" -c "from peft.import_utils import is_torchao_available; is_torchao_available()" 2>/dev/null; then
+    echo "peft 不兼容已安装的 torchao，卸载 torchao"
+    "$PYTHON" -m pip uninstall -y torchao
+  fi
+  command -v nvim >/dev/null || echo "没有 neovim，--system 模式不自动安装（需要时: sudo apt install -y neovim）"
+}
+
+# 默认：建一个 conda 环境（没有 conda 时先装 Miniforge），装进去并激活
+install_conda() {
+  local conda_base installer pip_args
+
+  step "准备 conda"
+  if command -v conda >/dev/null; then
+    conda_base="$(conda info --base)"
+  else
+    if [[ ! -x "${MINIFORGE_DIR}/bin/conda" ]]; then
+      echo "没有找到 conda，安装 Miniforge 到 ${MINIFORGE_DIR}"
+      installer="$(mktemp --suffix=.sh)"
+      curl -fsSL -o "$installer" \
+        "https://github.com/conda-forge/miniforge/releases/latest/download/Miniforge3-Linux-$(uname -m).sh"
+      bash "$installer" -b -p "$MINIFORGE_DIR"
+      rm -f "$installer"
+      "${MINIFORGE_DIR}/bin/conda" init bash >/dev/null
+    fi
+    conda_base="$MINIFORGE_DIR"
+  fi
+  # shellcheck disable=SC1091
+  source "${conda_base}/etc/profile.d/conda.sh"
+
+  if conda env list | awk '{print $1}' | grep -qx "$ENV_NAME"; then
+    echo "环境 ${ENV_NAME} 已存在，增量更新"
+  else
+    conda create -y -n "$ENV_NAME" -c conda-forge "python=${PYTHON_VERSION}"
+  fi
+  conda_run activate "$ENV_NAME"
+  conda_run install -y -c conda-forge "cuda-nvcc=${CUDA_VERSION}" "cuda-version=${CUDA_VERSION}"
+
+  if command -v nvim >/dev/null; then
+    echo "已有 neovim: $(command -v nvim)"
+  else
+    step "安装 neovim 到 ${ENV_NAME} 环境"
+    conda_run install -y -c conda-forge nvim
+  fi
+
+  step "安装 PyTorch（CUDA ${CUDA_VERSION}）"
+  python -m pip install --upgrade pip
+  python -m pip install "${TORCH_PACKAGES[@]}" --index-url "$TORCH_INDEX"
+
+  step "安装 diffusion-pipe 依赖和 loralake"
+  pip_args=(-r "${ROOT}/third_party/diffusion-pipe/requirements.txt" -e "$ROOT")
+  if (( USE_CONSTRAINTS )) && [[ -f "$CONSTRAINTS" ]]; then
+    echo "按 env/constraints.txt 锁定版本"
+    pip_args+=(-c "$CONSTRAINTS" --extra-index-url "$TORCH_INDEX")
+  fi
+  python -m pip install "${pip_args[@]}"
+  PYTHON=python  # 后面的自检用环境里的 Python
+}
+
 if "$PYTHON" -c "import google.colab" 2>/dev/null; then
   echo "检测到 Colab，使用 --system 模式"
   SYSTEM=1
@@ -78,76 +151,10 @@ fi
 step "初始化 diffusion-pipe 子模块"
 git -C "$ROOT" submodule update --init --recursive
 
-install_system() {
-  # 把已装好的 torch 系列钉住，避免 pip 解析依赖时把它换掉（Colab 自带的 torch 与驱动匹配）
-  local pins
-  pins="$(mktemp)"
-  "$PYTHON" -m pip list --format=freeze 2>/dev/null | grep -iE '^(torch|torchvision|torchaudio)==' > "$pins" || true
-  grep -qi '^torch==' "$pins" || die "当前 Python（$(command -v "$PYTHON")）没有 torch，请先安装 CUDA 版 PyTorch: https://pytorch.org/get-started/locally/"
-  echo "沿用已安装的: $(tr '\n' ' ' < "$pins")"
-  # env/constraints.txt 锁的是 conda 环境里的 torch 2.9 + Python 3.12，这里不使用
-  "$PYTHON" -m pip install -c "$pins" -r "${ROOT}/third_party/diffusion-pipe/requirements.txt" -e "$ROOT"
-  rm -f "$pins"
-  # 预装的旧版 torchao（如 Colab 的 0.10）会让 peft 创建 LoRA 时直接报错；diffusion-pipe 用不到它，卸载即可
-  if ! "$PYTHON" -c "from peft.import_utils import is_torchao_available; is_torchao_available()" 2>/dev/null; then
-    echo "peft 不兼容已安装的 torchao，卸载 torchao"
-    "$PYTHON" -m pip uninstall -y torchao
-  fi
-}
-
 if (( SYSTEM )); then
-  step "安装 diffusion-pipe 依赖和 loralake 到 $("$PYTHON" -c 'import sys; print(sys.executable)')"
   install_system
-  command -v nvim >/dev/null || echo "没有 neovim，--system 模式不自动安装（需要时: sudo apt install -y neovim）"
 else
-
-step "准备 conda"
-if ! command -v conda >/dev/null; then
-  if [[ -x "${MINIFORGE_DIR}/bin/conda" ]]; then
-    :
-  else
-    echo "没有找到 conda，安装 Miniforge 到 ${MINIFORGE_DIR}"
-    installer="$(mktemp --suffix=.sh)"
-    curl -fsSL -o "$installer" \
-      "https://github.com/conda-forge/miniforge/releases/latest/download/Miniforge3-Linux-$(uname -m).sh"
-    bash "$installer" -b -p "$MINIFORGE_DIR"
-    rm -f "$installer"
-    "${MINIFORGE_DIR}/bin/conda" init bash >/dev/null
-  fi
-  CONDA_BASE="$MINIFORGE_DIR"
-else
-  CONDA_BASE="$(conda info --base)"
-fi
-# shellcheck disable=SC1091
-source "${CONDA_BASE}/etc/profile.d/conda.sh"
-
-if conda env list | awk '{print $1}' | grep -qx "$ENV_NAME"; then
-  echo "环境 ${ENV_NAME} 已存在，增量更新"
-else
-  conda create -y -n "$ENV_NAME" -c conda-forge "python=${PYTHON_VERSION}"
-fi
-conda_run activate "$ENV_NAME"
-conda_run install -y -c conda-forge "cuda-nvcc=${CUDA_VERSION}" "cuda-version=${CUDA_VERSION}"
-
-if command -v nvim >/dev/null; then
-  echo "已有 neovim: $(command -v nvim)"
-else
-  step "安装 neovim 到 ${ENV_NAME} 环境"
-  conda_run install -y -c conda-forge nvim
-fi
-
-step "安装 PyTorch（CUDA ${CUDA_VERSION}）"
-python -m pip install --upgrade pip
-python -m pip install "${TORCH_PACKAGES[@]}" --index-url "$TORCH_INDEX"
-
-step "安装 diffusion-pipe 依赖和 loralake"
-pip_args=(-r "${ROOT}/third_party/diffusion-pipe/requirements.txt" -e "$ROOT")
-if (( USE_CONSTRAINTS )) && [[ -f "$CONSTRAINTS" ]]; then
-  echo "按 env/constraints.txt 锁定版本"
-  pip_args+=(-c "$CONSTRAINTS" --extra-index-url "$TORCH_INDEX")
-fi
-python -m pip install "${pip_args[@]}"
-PYTHON=python
+  install_conda
 fi
 
 step "配置文件"
@@ -180,13 +187,12 @@ echo "llk 可用: $(command -v llk)"
 if (( SYSTEM )); then
   echo
   echo "安装完成，直接运行 llk 即可。"
-  exit 0
-fi
-
-cat <<EOF
+else
+  cat <<EOF
 
 安装完成。使用前先激活环境（新开的终端都需要）：
 
   conda activate ${ENV_NAME}
   llk --help
 EOF
+fi

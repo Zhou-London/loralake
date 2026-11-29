@@ -1,7 +1,7 @@
 # syntax=docker/dockerfile:1
 # loralake 运行镜像：Ubuntu 24.04 + Python 3.12 + PyTorch 2.9.0（CUDA 13.0）+ diffusion-pipe 依赖 + llk。
-# 依赖版本和 install.sh 一样按 env/constraints.txt 锁定。镜像里没有 NVIDIA 驱动，由宿主机的
-# NVIDIA Container Toolkit 提供（驱动 580 及以上）。
+# 依赖版本和 install.sh 一样按 env/constraints.txt 锁定（Python / CUDA / PyTorch 版本改的时候两边一起改）。
+# 镜像里没有 NVIDIA 驱动，由宿主机的 NVIDIA Container Toolkit 提供（驱动 580 及以上）。
 #
 # 用法见 README 的「Docker」一节（compose.yaml）。构建（先初始化子模块）：
 #   git submodule update --init --recursive
@@ -31,7 +31,7 @@ RUN python3.12 -m venv /opt/uv && /opt/uv/bin/pip install --no-cache-dir uv \
 
 WORKDIR /opt/loralake
 
-# 依赖层：只有下面这几个文件变化时才重新安装。更新 loralake 代码时这一层（约 6GB）不变，拉取新镜像只下载后面的小层
+# 依赖层：只有下面这几个文件变化时才重新安装。只改了 loralake 代码时，重新构建直接用这一层（约 6GB）的缓存
 COPY env/constraints.txt env/constraints.txt
 COPY third_party/diffusion-pipe/requirements.txt third_party/diffusion-pipe/requirements.txt
 COPY pyproject.toml ./

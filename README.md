@@ -12,19 +12,25 @@ llk -p hatsune_miku              # 预览 caption
 llk -t hatsune_miku              # 训练，结果在 output/
 ```
 
+`llk --help` 列出全部选项。本文档的顺序：[安装](#安装) → [配置](#配置) → 按上面流程的各个命令 → [预设](#预设) → [在机器之间搬数据](#在机器之间搬数据) → [代码结构](#代码结构)。
+
 ## 安装
+
+三种方式任选其一：直接装在机器上（下面）、[Docker](#docker)、[Google Colab](#google-colab)。
 
 前提：
 
 - Ubuntu 22.04 / 24.04（原生或 WSL2），`git` 和 `curl`（`sudo apt install -y git curl`）
 - NVIDIA 驱动 580 及以上（CUDA 13.0 的要求）。原生 Ubuntu 用 `sudo ubuntu-drivers install` 安装；WSL2 只需在 Windows 上装驱动，不要在 WSL 里装
-- Anima 底模、Qwen3 0.6B 文本编码器、Qwen-Image VAE 三个模型文件（通常已在 ComfyUI 的 `models/` 下；没有的话用下面的 `./install_models.sh` 下载）
+- Anima 底模、Qwen3 0.6B 文本编码器、Qwen-Image VAE 三个模型文件（通常已在 ComfyUI 的 `models/` 下；没有的话用 [`./install_models.sh`](#下载模型install_modelssh) 下载）
 
 ```bash
 git clone --recurse-submodules https://github.com/Zhou-London/loralake.git ~/loralake
 cd ~/loralake
 ./install.sh
 ```
+
+WSL 下仓库要放在 Linux 文件系统里（如 `~/loralake`），不要放在 `/mnt/c` 下，否则缓存和训练的读写会很慢。
 
 `install.sh` 会依次：初始化 diffusion-pipe 子模块 → 没有 conda 时安装 [Miniforge](https://github.com/conda-forge/miniforge) 到 `~/miniforge3` → 创建 `loralake` 环境（Python 3.12、`cuda-nvcc` 13.0、PyTorch 2.9.0+cu130；系统里没有 `nvim` 时一并装上 conda-forge 的 neovim）→ 安装 diffusion-pipe 依赖和 `llk` → 从 `config.example` 生成 `config` → 检查 GPU 是否可用。脚本可重复运行，更新代码后再跑一次即可同步依赖。
 
@@ -58,26 +64,13 @@ docker compose up -d                  # 启动容器
 docker compose exec loralake bash     # 进入容器，在里面运行 llk -t miku 等
 ```
 
-- 放 `compose.yaml` 的目录就是数据目录，挂载到容器的 `/data`：`config`、`datasets/`、`derived/`、`output/`、自己的 `presets/` 都在这里。镜像里的内置预设（`default` 等）照常可用，同名的以数据目录里的为准。
+- 放 `compose.yaml` 的目录就是[数据目录](#数据目录)，挂载到容器的 `/data`：`config`、`datasets/`、`derived/`、`output/`、自己的 `presets/` 都在这里。镜像里的内置预设（`default` 等）照常可用，同名的以数据目录里的为准。
 - 本机设置写在同目录的 `.env` 里：
   - `LORALAKE_USER=1000:1000`：以普通用户运行（默认 root），生成的文件才属于自己。
   - `COMFY_MODELS_PATH=/path/to/ComfyUI/models`：模型目录，只读挂载到容器的 `/models`。不写时用数据目录下的 `models/`，在容器里运行 `bash /opt/loralake/install_models.sh` 下载到这里。
 - 容器用 host 网络和宿主机的共享内存。`config` 里 `127.0.0.1` 的代理照常可用，`--review` 的页面照常在 `http://localhost:8765/` 打开。
 - 停止并删除容器：`docker compose down`。数据都在挂载的目录里，不受影响。
-- Colab 不能用 Docker，仍然用下面的 Colab 方式。
-
-### 下载模型：`install_models.sh`
-
-没有现成的 ComfyUI 模型时（比如新的服务器），用它从 Hugging Face 的 [circlestone-labs/Anima](https://huggingface.co/circlestone-labs/Anima) 下载三个模型（共约 5.6GB），并把 `config` 里的 `ANIMA_DIT` / `ANIMA_QWEN3` / `ANIMA_VAE` 改成下载到的路径：
-
-```bash
-./install_models.sh                  # 下载到仓库下（设置了 LORALAKE_HOME 时是那里）的 models/
-./install_models.sh --dir ~/ComfyUI/models   # 或者下载到指定目录（同样按 ComfyUI 的子目录放）
-```
-
-不需要激活 conda 环境，也不需要 HF token；会使用 `config` 里的 `PROXY`。已下载的文件会跳过，中断后重新运行会续传。模型是 CircleStone Labs 非商业许可。
-
-WSL 下仓库要放在 Linux 文件系统里（如 `~/loralake`），不要放在 `/mnt/c` 下，否则缓存和训练的读写会很慢。
+- Colab 不能用 Docker，用下面的 Colab 方式。
 
 ### Google Colab
 
@@ -89,9 +82,37 @@ WSL 下仓库要放在 Linux 文件系统里（如 `~/loralake`），不要放�
 - Google Drive 的 `MyDrive/loralake/` 用来长期保存预设、模型、数据集和训练输出。启动时把 Drive 上的内容复制到本地 `/content/work`，之后全部在本地读写；下载或训练后运行「保存到 Drive」单元格，把新增的数据集同步回 Drive、把训练输出移动到 Drive 的 `output/`。会话断开前没保存的内容会丢失。
 - Drive 上 `presets/` 里的其他预设会覆盖仓库里的同名预设，用 `-c 名称` 选择。
 
+### 下载模型：`install_models.sh`
+
+没有现成的 ComfyUI 模型时（比如新的服务器），用它从 Hugging Face 的 [circlestone-labs/Anima](https://huggingface.co/circlestone-labs/Anima) 下载三个模型（共约 5.6GB），并把 `config` 里的 `ANIMA_DIT` / `ANIMA_QWEN3` / `ANIMA_VAE` 改成下载到的路径：
+
+```bash
+./install_models.sh                  # 下载到数据目录下的 models/
+./install_models.sh --dir ~/ComfyUI/models   # 或者下载到指定目录（同样按 ComfyUI 的子目录放）
+```
+
+不需要激活 conda 环境，也不需要 HF token；会使用 `config` 里的 `PROXY`。已下载的文件会跳过，中断后重新运行会续传。模型是 CircleStone Labs 非商业许可。
+
 ## 配置
 
-编辑仓库根目录（Docker 下是数据目录 `~/loralake`）的 `config`（`KEY=VALUE`，`#` 开头为注释；模板见 [config.example](config.example)）。至少要填 `COMFY_MODELS_PATH` 或三个 `ANIMA_*`（`./install_models.sh` 会自动填 `ANIMA_*`），下载大数据集建议填 `HF_API_KEY`。
+### 数据目录
+
+本机的配置和全部数据都放在数据目录下，都不在 git 里。数据目录默认就是仓库根目录；Docker 下是放 `compose.yaml` 的目录（容器里的 `/data`，由环境变量 `LORALAKE_HOME` 指定）。
+
+```
+<数据目录>/
+├── config               本机配置
+├── presets/             预设（仓库里自带 default.yaml）
+├── datasets/<数据集>/    下载的图片、tag、metadata.jsonl，以及 --review 的整理结果
+├── derived/<数据集>/     可以随时重新生成的内容：训练视图和 latent 缓存（anima/）、整理页面的缩略图
+├── output/<名字>/        训练输出
+├── models/              install_models.sh 下载的模型（用 ComfyUI 的模型时没有）
+└── .cache/              HF 镜像索引
+```
+
+### config
+
+编辑数据目录下的 `config`（`KEY=VALUE`，`#` 开头为注释；模板见 [config.example](config.example)）。至少要填 `COMFY_MODELS_PATH` 或三个 `ANIMA_*`（`./install_models.sh` 会自动填 `ANIMA_*`），下载大数据集建议填 `HF_API_KEY`。
 
 | 配置项 | 说明 | 默认 |
 |---|---|---|
@@ -101,55 +122,9 @@ WSL 下仓库要放在 Linux 文件系统里（如 `~/loralake`），不要放�
 | `PROXY` | HTTP 代理地址 | 无 |
 | `DOWNLOAD_WORKERS` | Danbooru CDN 并发数 | 8 |
 | `MIRROR_WORKERS` | HF 镜像并发数 | 32 |
-| `DATASET_DIR` / `DERIVED_DIR` / `OUTPUT_DIR` | 数据集、训练视图、训练输出目录（相对路径以数据目录为准：默认是仓库根目录，Docker 下是容器里的 `/data`） | `datasets` / `derived` / `output` |
+| `DATASET_DIR` / `DERIVED_DIR` / `OUTPUT_DIR` | 数据集、训练视图、训练输出目录（相对路径以数据目录为准） | `datasets` / `derived` / `output` |
 | `COMFY_MODELS_PATH` | ComfyUI 的 `models` 目录。原生 Linux 如 `~/ComfyUI/models`（写绝对路径），WSL 访问 Windows 上的 ComfyUI 如 `/mnt/c/Users/<用户名>/Documents/ComfyUI/models` | 无 |
 | `ANIMA_DIT` / `ANIMA_QWEN3` / `ANIMA_VAE` | 直接指定底模、文本编码器、VAE 文件，不填则在 models 目录中自动查找 | 自动 |
-
-## 迁移到另一台机器
-
-`config`、`datasets/`、`derived/`、`output/`、`.cache/` 都不在 git 里。在新机器上 `git clone` + `./install.sh` 之后：
-
-- 复制旧机器的 `config`，按新机器改 `COMFY_MODELS_PATH` 等路径；或者重新从 `config.example` 填写
-- 需要继续用的数据集复制 `datasets/<tag>/`，或者在旧机器上 `llk --upload`、新机器上 `llk --fetch` 经 Hugging Face 中转（见下文）；下载中断的数据集复制过去后重新运行 `llk -d` 可以续传
-- 自己改过的 `presets/*.yaml` 记得提交或一并复制
-- `derived/` 是训练视图和 latent 缓存，可以不复制，训练时会重新生成；`.cache/` 是 HF 镜像索引，会自动重新下载
-- 模型文件放到新机器的 ComfyUI `models/` 下，或者用 `ANIMA_*` 指定；也可以运行 `./install_models.sh` 从 Hugging Face 下载
-
-### 打包数据集：`--pack` / `--unpack`
-
-```bash
-llk --pack hatsune_miku                         # 生成 datasets/hatsune_miku.tar.zst
-llk --unpack hatsune_miku                       # 解压 datasets/hatsune_miku.tar.zst 到 datasets/hatsune_miku/
-llk --unpack /path/to/hatsune_miku.tar.zst      # 也可以直接给压缩包路径
-```
-
-把整个数据集目录（图片、caption、`metadata.jsonl`、`review.json` 等，跳过下载到一半的 `.part` 文件）打成一个 tar + zstd 压缩包，放在 `datasets/` 下。图片本身是 WebP，基本压不小，打包主要是方便拷贝和上传；压缩包带校验和，传输损坏会在解压时报错。
-
-解压时数据集名取自压缩包内容。目标已存在时会先询问，确认后整个替换（`-y` 跳过询问）；解压失败不会动原有的数据集。
-
-`llk --upload` 会自动打包上传，`llk --fetch` 会自动下载解压，经 Hugging Face 中转时不需要手动打包。
-
-### 经 Hugging Face 中转：`--upload` / `--fetch`
-
-在机器之间搬训练输出和数据集，比如在计算中心训练完把结果取回本地。中转用自己的 Hugging Face 私有仓库：
-
-```bash
-llk --upload                         # output/ 下的全部训练输出 → 仓库的 output/
-llk --upload kincora_20261126-1645   # 一个训练输出 output/<名字>/ → 仓库的 output/<名字>/
-llk --upload kincora                 # 数据集：打包后上传到仓库的 datasets/kincora.tar.zst
-llk --upload run_a run_b             # 名字可以写多个，依次上传
-
-llk --fetch kincora_20261126-1645    # 仓库的 output/<名字>/ → 本地 output/<名字>/
-llk --fetch kincora                  # 仓库的 datasets/kincora.tar.zst → datasets/，并自动解压
-```
-
-- 使用 `config` 里的 `HF_API_KEY`，不需要浏览器登录，token 不会过期。上传需要 write 权限，只取回的机器用 read 权限即可（在 <https://huggingface.co/settings/tokens> 生成 Write 类型，或 Fine-grained 类型勾选自己仓库的写权限）。
-- 仓库默认是 `<用户名>/loralake`，私有的 dataset 仓库，不存在时自动创建；可用 `HF_REPO` 指定。
-- 上传时名字先按本地 `output/` 下的训练输出查找，找不到再按数据集查找；取回时按仓库里的训练输出和数据集查找，找不到会列出仓库里有哪些。覆盖本地已有的内容前会确认，`-y` 跳过。
-- 训练输出整个目录上传；训练中断时目录里还有训练状态，可以拿到别的机器上续训。仓库里的 `output/<名字>/` 会和本地保持一致：本地已经删掉的文件（被新状态替换的旧训练状态、训练完成后删掉的训练状态）在仓库里也会删掉。不写名字时逐个上传 `output/` 下的训练输出，开始前列出各自的大小并确认一次；没有变化的文件不会重复上传，可以随时重新运行。
-- 训练时自动上传见下文的 `auto_upload`。
-- 中断后重新运行同一命令即可：上传时没有变化的大文件不会重复传，取回时从断点继续（临时目录 `output/.hf-fetch`、`datasets/.hf-fetch`）。会使用 `config` 里的 `PROXY`。很多计算中心只有登录节点能上网，这时在登录节点上运行。
-- 取回的训练输出替换本地同名目录，中断的训练取回后可以直接 `llk --resume <名字>`。
 
 ## 搜索 tag：`-s` / `--search`
 
@@ -201,10 +176,10 @@ Danbooru 每次搜索能带的 tag 数有限（Member 账号 2 个，`id:`、`ra
 datasets/<tag>/
 ├── danbooru_<id>.webp     图片
 ├── danbooru_<id>.txt      原始 tag 列表
-└── metadata.jsonl         每张图的元数据（tag、评级、尺寸、来源 mirror/cdn 等）
+├── metadata.jsonl         每张图的元数据（tag、评级、尺寸、来源 mirror/cdn 等）
+├── review.json            llk --review 的整理结果（整理过才有，见下文）
+└── .dedup_cache.json      查重的哈希缓存（查过重才有，可以删除）
 ```
-
-查重时还会在这里生成 `.dedup_cache.json`（哈希缓存，可以删除）；`llk --review` 的整理结果保存在 `review.json`（见下文）。
 
 中断或有失败时重新运行同一命令即可继续，已下载的会跳过。有失败项时退出码为 2。
 
@@ -239,7 +214,7 @@ llk -p hatsune_miku --limit 10                        # 预览 10 条
 llk -p hatsune_miku --output derived/hatsune_miku/anima   # 生成训练视图
 ```
 
-应用 `--review` 的整理结果，再按预设排除图片、去重、生成 Anima 格式的 caption。不带 `--output` 时只预览；带 `--output` 时把选中的图片以硬链接（不支持时复制）放到视图目录，并写入 caption。
+应用 `--review` 的整理结果，再按预设排除图片、去重、生成 Anima 格式的 caption。不带 `--output` 时只预览；带 `--output` 时把选中的图片以硬链接（不支持时复制）放到视图目录，并写入 caption。训练时会自动做这一步，单独运行主要是为了先看一眼 caption。
 
 | 选项 | 说明 |
 |---|---|
@@ -256,9 +231,7 @@ llk -t hatsune_miku
 llk -t hatsune_miku --trigger miku --epochs 15 --name miku_v1
 ```
 
-自动生成训练视图和 diffusion-pipe 配置，训练完成后把各 epoch 的 LoRA（本身就是 ComfyUI 格式）移到 `output/<name>/`：最后一个 epoch 是 `<name>.safetensors`，中间版本是 `<name>-<epoch>.safetensors`。diffusion-pipe 的配置副本和 TensorBoard 日志在 `output/<name>/checkpoints/`，latent 和文本缓存在训练视图目录的 `cache/` 下。LLM adapter 不参与训练（`llm_adapter_lr = 0`，与官方示例一致）。
-
-diffusion-pipe 按宽高比分桶，每个桶只保留 batch 大小整数倍的图片，凑不满的直接丢弃。llk 会读取每张图的实际尺寸，按 diffusion-pipe 的分桶规则（进入 log 空间中最近的宽高比）模拟，选出最多 9 个宽高比，使丢弃的图片数加上被裁掉的面积最小，写入 `dataset.toml` 的 `ar_buckets`。开始前会显示分桶数、每个 epoch 丢弃的张数和平均裁切比例；丢弃数通常等于图片总数除以 batch 的余数。底模、Qwen3 文本编码器和 VAE 默认在 ComfyUI 的 `models/diffusion_models`、`models/text_encoders`、`models/vae` 下查找。
+自动生成训练视图和 diffusion-pipe 配置，然后开始训练。开始前会显示图片数、训练量、分桶等，确认后才开始。
 
 | 选项 | 说明 | 内置默认 |
 |---|---|---|
@@ -273,6 +246,26 @@ diffusion-pipe 按宽高比分桶，每个桶只保留 batch 大小整数倍的�
 | `--auto-upload` / `--no-auto-upload` | 每次保存后自动上传训练输出（见下文） | 关 |
 | `-y` / `--yes` | 跳过确认 | |
 
+优先级：命令行参数 > [预设](#预设)（默认 `presets/default.yaml`）> 内置默认。预处理的选项（`-c`、`--trigger`、`--remove-tags`、`--exclude-images`、`--dedup`/`--no-dedup`）同样适用于训练。
+
+### 训练输出
+
+```
+output/<name>/
+├── <name>.safetensors           最后一个 epoch 的 LoRA（本身就是 ComfyUI 格式）
+├── <name>-<epoch>.safetensors   中间各次保存的 LoRA
+├── run.json                     本次用到的全部设置，续训时沿用
+├── train.log                    diffusion-pipe 的完整输出
+├── dataset.toml / train.toml    生成的 diffusion-pipe 配置
+└── checkpoints/                 训练状态（训练成功后删掉）、配置副本、TensorBoard 日志、NaN 诊断信息
+```
+
+latent 和文本缓存在训练视图目录（`derived/<数据集>/anima/`）的 `cache/` 下。LLM adapter 不参与训练（`llm_adapter_lr = 0`，与官方示例一致）。底模、Qwen3 文本编码器和 VAE 默认在 ComfyUI 的 `models/diffusion_models`、`models/text_encoders`、`models/vae` 下查找。
+
+### 分桶
+
+diffusion-pipe 按宽高比分桶，每个桶只保留 batch 大小整数倍的图片，凑不满的直接丢弃。llk 会读取每张图的实际尺寸，按 diffusion-pipe 的分桶规则（进入 log 空间中最近的宽高比）模拟，选出最多 9 个宽高比，使丢弃的图片数加上被裁掉的面积最小，写入 `dataset.toml` 的 `ar_buckets`。开始前会显示分桶数、每个 epoch 丢弃的张数和平均裁切比例；丢弃数通常等于图片总数除以 batch 的余数。
+
 ### 中断和续训：`-r` / `--resume`
 
 ```bash
@@ -283,7 +276,7 @@ llk --resume miku_v1
 
 ### 训练时自动上传：`auto_upload`
 
-在预设的 `train` 里写 `auto_upload: true`（或者训练时加 `--auto-upload`），每次保存 LoRA 和训练状态（每 `save_every_epochs` 个 epoch）后，llk 会在后台把整个训练输出目录同步到 `HF_REPO` 的 `output/<name>/`，效果和 `llk --upload <name>` 相同，训练不用停下来等上传。训练结束后会再上传一次最终结果（整理好的 LoRA，删掉训练状态）。在计算中心训练时，中途断掉也能用 `llk --fetch <name>` 取回最近一次保存的结果，在别的机器上 `llk --resume` 续训。
+在预设的 `train` 里写 `auto_upload: true`（或者训练时加 `--auto-upload`），每次保存 LoRA 和训练状态（每 `save_every_epochs` 个 epoch）后，llk 会在后台把整个训练输出目录同步到 `HF_REPO` 的 `output/<name>/`，效果和 [`llk --upload <name>`](#经-hugging-face-中转--upload----fetch) 相同，训练不用停下来等上传。训练结束后会再上传一次最终结果（整理好的 LoRA，删掉训练状态）。在计算中心训练时，中途断掉也能用 `llk --fetch <name>` 取回最近一次保存的结果，在别的机器上 `llk --resume` 续训。
 
 - 开始训练前会先连接 Hugging Face，检查 `HF_API_KEY`（需要 write 权限）；连不上就不开始训练，用 `--no-auto-upload` 关掉即可。
 - 上传失败（比如网络断了）只会提示，不影响训练，下次保存后会再同步一次。上一次还没传完又保存了，会等它传完再传最新的。
@@ -293,7 +286,7 @@ llk --resume miku_v1
 
 ### 出现 NaN 时
 
-偶尔某一步的计算会溢出，得到 NaN/inf 梯度；如果让它更新权重，LoRA 的全部权重都会变成 NaN，之后保存的 LoRA 画出来全黑。现在每一步在更新权重之前都会检查梯度，一旦出现 NaN/inf：
+偶尔某一步的计算会溢出，得到 NaN/inf 梯度；如果让它更新权重，LoRA 的全部权重都会变成 NaN，之后保存的 LoRA 画出来全黑。所以每一步在更新权重之前都会检查梯度，一旦出现 NaN/inf：
 
 1. 这一步不更新权重，训练立即停下，终端里列出出问题的步数、时间步 t、这一步用到的图片和出问题的层；
 2. 用同一个 batch（同样的噪声和 t）重放一遍前向和反向，记下最先出现非有限值的模块；
@@ -301,11 +294,11 @@ llk --resume miku_v1
 
 诊断信息在 `output/<name>/checkpoints/nan_events/`：`.json` 是上面这些信息，`.pt` 是出问题那一步的输入和 LoRA 权重，可以拿来离线重放。`train.log` 里每一步多一行 `[loralake]`，记录 loss、梯度范数、LoRA 权重最大值、时间步和图片；开头一行是这次的随机种子，设置环境变量 `LORALAKE_SEED=<种子>` 再训练可以复现同样的随机数。
 
-优先级：命令行参数 > 预设（默认 `presets/default.yaml`）> 内置默认。预处理的选项（`-c`、`--trigger`、`--remove-tags`、`--exclude-images`、`--dedup`/`--no-dedup`）同样适用于训练。输出目录里还有 `run.json`（本次用到的全部设置）和 `train.log`。
-
 ## 预设
 
-预设是 `presets/` 下的 YAML 文件，分 `preprocess` 和 `train` 两节，只需写要改的键，没写的用内置默认。命令行参数优先于预设。下面列出全部键及其内置默认值：
+预设是数据目录的 `presets/` 下的 YAML 文件，分 `preprocess` 和 `train` 两节，只需写要改的键，没写的用内置默认。命令行参数优先于预设。用 `-c 预设名` 选择，例如 `presets/style.yaml` 对应 `-c style`；不加 `-c` 时用 `presets/default.yaml`。
+
+下面列出全部键及其内置默认值：
 
 ```yaml
 preprocess:
@@ -313,8 +306,11 @@ preprocess:
   exclude_images: []     # 带这些 tag 的图片不参与训练，如 [ai-generated, lowres, sketch]
   dedup: true             # 去重（自动去除像素相同的图片）
   dedup_threshold: 16     # 疑似重复的 pHash 距离上限（0～64），越大 --review 里列出的组越多；自动去除基本不受影响
-  remove_tags: []
-  prefix_tags: []
+  remove_tags: []         # 从 caption 中去掉的 tag
+  prefix_tags: []         # 加在 caption 前面的 tag（在触发词之后）
+  meta_tags: [highres, absurdres, incredibly_absurdres, lowres, official_art, anime_screenshot,
+              game_cg, scan, traditional_media, novel_illustration, jpeg_artifacts]
+                          # 写进 caption 的 meta 类 tag，其余 meta 类 tag 不写
   include_rating: true    # caption 中加入 safe / sensitive / nsfw / explicit
   include_year: true      # 加入 "year 2025"
   include_artist: true    # 加入 "@画师名"
@@ -332,4 +328,71 @@ train:
   auto_upload: false      # 每次保存后在后台把训练输出上传到 HF_REPO（见「训练时自动上传」）
 ```
 
-用 `-c 预设名` 选择，例如 `presets/style.yaml` 对应 `-c style`。
+仓库自带的 [presets/default.yaml](presets/default.yaml) 改了其中几项（学习率 4e-5、40 个 epoch、排除 AI 图和低质量图、caption 不含评级 / 年份 / 画师）。不加 `-c` 时用的是它，而不是上面的内置默认，可以按自己的需要修改。
+
+## 在机器之间搬数据
+
+### 打包数据集：`--pack` / `--unpack`
+
+```bash
+llk --pack hatsune_miku                         # 生成 datasets/hatsune_miku.tar.zst
+llk --unpack hatsune_miku                       # 解压 datasets/hatsune_miku.tar.zst 到 datasets/hatsune_miku/
+llk --unpack /path/to/hatsune_miku.tar.zst      # 也可以直接给压缩包路径
+```
+
+把整个数据集目录（图片、caption、`metadata.jsonl`、`review.json` 等，跳过下载到一半的 `.part` 文件）打成一个 tar + zstd 压缩包，放在 `datasets/` 下。图片本身是 WebP，基本压不小，打包主要是方便拷贝和上传；压缩包带校验和，传输损坏会在解压时报错。
+
+解压时数据集名取自压缩包内容。目标已存在时会先询问，确认后整个替换（`-y` 跳过询问）；解压失败不会动原有的数据集。
+
+`llk --upload` 会自动打包上传，`llk --fetch` 会自动下载解压，经 Hugging Face 中转时不需要手动打包。
+
+### 经 Hugging Face 中转：`--upload` / `--fetch`
+
+在机器之间搬训练输出和数据集，比如在计算中心训练完把结果取回本地。中转用自己的 Hugging Face 私有仓库：
+
+```bash
+llk --upload                         # output/ 下的全部训练输出 → 仓库的 output/
+llk --upload kincora_20261126-1645   # 一个训练输出 output/<名字>/ → 仓库的 output/<名字>/
+llk --upload kincora                 # 数据集：打包后上传到仓库的 datasets/kincora.tar.zst
+llk --upload run_a run_b             # 名字可以写多个，依次上传
+
+llk --fetch kincora_20261126-1645    # 仓库的 output/<名字>/ → 本地 output/<名字>/
+llk --fetch kincora                  # 仓库的 datasets/kincora.tar.zst → datasets/，并自动解压
+```
+
+- 使用 `config` 里的 `HF_API_KEY`，不需要浏览器登录，token 不会过期。上传需要 write 权限，只取回的机器用 read 权限即可（在 <https://huggingface.co/settings/tokens> 生成 Write 类型，或 Fine-grained 类型勾选自己仓库的写权限）。
+- 仓库默认是 `<用户名>/loralake`，私有的 dataset 仓库，不存在时自动创建；可用 `HF_REPO` 指定。
+- 上传时名字先按本地 `output/` 下的训练输出查找，找不到再按数据集查找；取回时按仓库里的训练输出和数据集查找，找不到会列出仓库里有哪些。覆盖本地已有的内容前会确认，`-y` 跳过。
+- 训练输出整个目录上传；训练中断时目录里还有训练状态，可以拿到别的机器上续训。仓库里的 `output/<名字>/` 会和本地保持一致：本地已经删掉的文件（被新状态替换的旧训练状态、训练完成后删掉的训练状态）在仓库里也会删掉。不写名字时逐个上传 `output/` 下的训练输出，开始前列出各自的大小并确认一次；没有变化的文件不会重复上传，可以随时重新运行。
+- 训练时自动上传见上文的 [`auto_upload`](#训练时自动上传auto_upload)。
+- 中断后重新运行同一命令即可：上传时没有变化的大文件不会重复传，取回时从断点继续（临时目录 `output/.hf-fetch`、`datasets/.hf-fetch`）。会使用 `config` 里的 `PROXY`。很多计算中心只有登录节点能上网，这时在登录节点上运行。
+- 取回的训练输出替换本地同名目录，中断的训练取回后可以直接 `llk --resume <名字>`。
+
+### 迁移到另一台机器
+
+在新机器上 `git clone` + `./install.sh`（或 Docker）之后，按[数据目录](#数据目录)里的内容逐项处理：
+
+- `config`：复制旧机器的，按新机器改 `COMFY_MODELS_PATH` 等路径；或者重新从 `config.example` 填写
+- `datasets/`：需要继续用的数据集复制 `datasets/<tag>/`，或者在旧机器上 `llk --upload`、新机器上 `llk --fetch`；下载中断的数据集复制过去后重新运行 `llk -d` 可以续传
+- `presets/`：自己改过的 `presets/*.yaml` 记得提交或一并复制
+- `output/`：要保留或要续训的训练输出，复制或经 `--upload` / `--fetch` 中转
+- `derived/` 和 `.cache/` 不用复制：前者训练时会重新生成，后者会自动重新下载
+- 模型文件放到新机器的 ComfyUI `models/` 下，或者用 `ANIMA_*` 指定；也可以运行 `./install_models.sh` 从 Hugging Face 下载
+
+## 代码结构
+
+```
+loralake/
+├── cli.py         命令行：选项定义和分发（所有命令的入口）
+├── presets.py     预设的读取和类型检查
+├── core/          公共部分：config、终端输出、数据集记录、HTTP 请求、文件工具
+├── download/      -s / -d：Danbooru API（booru/）、HF 镜像（mirror）、下载器（downloader）
+├── preprocess/    --review / -p：整理结果（curation）、去重（dedup）、选图（selection）、
+│                  caption（anima）、训练视图（views）、整理页面（review）
+├── train/         -t / -r：入口（commands）、训练过程和 NaN 重试（session）、run.json（manifest）、
+│                  diffusion-pipe 的进程和文件（diffpipe）、进度显示（progress）、
+│                  训练进程里的 NaN 检查（guard）、分桶（buckets）、模型查找（models）、配置生成（settings）
+└── transfer/      --pack / --unpack（archive）、--upload / --fetch（hub）、训练中自动上传（auto_upload）
+```
+
+`download/`、`preprocess/`、`train/` 里的 `commands.py` 是对应命令的入口，其余模块按上面的分工各管一件事。diffusion-pipe 作为子模块放在 `third_party/`，不修改它的文件：`train/guard.py` 在训练进程启动时挂上检查，`train/progress.py` 里的正则是 llk 依赖的全部 diffusion-pipe 输出格式，升级子模块后训练进度显示不对时先看这里。

@@ -8,7 +8,7 @@ from rich.text import Text
 from ..core.config import Config
 from ..core.console import confirm, console
 from ..core.dataset import available_records, dataset_name
-from ..core.formatting import human_size
+from ..core.files import human_size
 from ..core.net import RATE_LIMIT_PAUSE, RequestError, make_client, total_pauses
 from .booru import BooruError, Danbooru, Estimate, QueryPlan, TagInfo
 from .downloader import CDN_BURST_MAX, CDN_PACED_RATE, DownloadResult, Downloader
@@ -164,7 +164,7 @@ async def download(tags: str, output: Path | None, limit: int | None, workers: i
             console.print("[yellow]没有可下载的图片")
             return 0
 
-        # The directory may also hold images from other queries; only count the ones this query returns.
+        # 目录里可能还有别的查询下载的图片，只数这次查询会返回的
         local_records = available_records(out_dir)
         matches = booru.local_matcher(tags)
         downloaded_count = sum(map(matches, local_records)) if matches else 0

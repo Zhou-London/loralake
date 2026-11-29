@@ -19,7 +19,7 @@ from PIL import Image
 
 from ..core.config import Config
 from ..core.console import console
-from ..core.dataset import METADATA_FILE, Record, available_records, resolve_dataset
+from ..core.dataset import Record, available_records, locate_dataset
 from .curation import REVIEW_FILE, Curation, normalize_tags
 from .dedup import DedupResult, deduplicate
 
@@ -38,7 +38,7 @@ INFO_TAGS = (
 POST_URLS = {"danbooru": "https://danbooru.donmai.us/posts/{id}"}
 
 
-class RequestError(ValueError):
+class BadRequest(ValueError):
     pass
 
 
@@ -101,7 +101,7 @@ class ReviewSession:
 
     def _keys(self, value: Any) -> list[str]:
         if not isinstance(value, list) or not all(isinstance(key, str) and key in self.records for key in value):
-            raise RequestError("keys")
+            raise BadRequest("keys")
         return value
 
     def _save(self) -> None:
@@ -118,13 +118,13 @@ class ReviewSession:
         edits = body.get("tags") or {}
         revert = self._keys(body.get("revert") or [])
         if not isinstance(edits, dict):
-            raise RequestError("tags")
+            raise BadRequest("tags")
         self._keys(list(edits))
         for tags in edits.values():
             if not (isinstance(tags, dict) and all(isinstance(category, str) and isinstance(values, list)
                                                    and all(isinstance(tag, str) for tag in values)
                                                    for category, values in tags.items())):
-                raise RequestError("tags")
+                raise BadRequest("tags")
         with self.lock:
             for key, tags in edits.items():
                 self.curation.set_tags(self.records[key], tags)
@@ -138,7 +138,7 @@ class ReviewSession:
     def confirm(self, body: dict[str, Any]) -> dict[str, Any]:
         index = body.get("group")
         if not isinstance(index, int) or not 0 <= index < len(self.groups):
-            raise RequestError("group")
+            raise BadRequest("group")
         with self.lock:
             self.curation.reviewed |= set(self.groups[index].pairs)
             self._save()
@@ -189,7 +189,7 @@ def _handler(session: ReviewSession) -> type[BaseHTTPRequestHandler]:
             try:
                 body = json.loads(self.rfile.read(int(self.headers.get("Content-Length") or 0)))
                 if not isinstance(body, dict):
-                    raise RequestError("body")
+                    raise BadRequest("body")
                 result = action(body)
             except (ValueError, TypeError) as e:
                 self._json(HTTPStatus.BAD_REQUEST, {"ok": False, "error": str(e)})
@@ -213,9 +213,8 @@ def _bind(port: int, handler: type[BaseHTTPRequestHandler]) -> ThreadingHTTPServ
 
 
 def review(dataset: str, port: int, dedup_threshold: int, config: Config) -> int:
-    dataset_dir = resolve_dataset(dataset, config.dataset_dir)
+    dataset_dir = locate_dataset(dataset, config.dataset_dir)
     if dataset_dir is None:
-        console.print(f"[red]找不到数据集 {dataset}（需要包含 {METADATA_FILE}）")
         return 1
     records = available_records(dataset_dir)
     if not records:

@@ -126,7 +126,7 @@ class Booru:
         return names
 
     def local_matcher(self, tags: str) -> Callable[[Record], bool] | None:
-        """Replays the query against saved records; None if it uses syntax that can't be checked locally."""
+        """在已保存的记录上重放这次查询；查询里有本地判断不了的语法时返回 None。"""
         include, exclude = set(self.local_include), set(self.local_exclude)
         ratings = set(self.rating_names.values())
         for term in tags.lower().split():

@@ -1,3 +1,5 @@
+"""本机配置：数据目录下的 config 文件（KEY=VALUE），模板见仓库里的 config.example。"""
+
 import os
 from dataclasses import dataclass
 from pathlib import Path
@@ -24,57 +26,55 @@ def _parse_config_file(path: Path) -> dict[str, str]:
     return values
 
 
-def _resolve_dir(value: str) -> Path:
+def _resolve(value: str) -> Path:
+    """相对路径以数据目录为准。"""
     path = Path(value)
     return path if path.is_absolute() else DATA_ROOT / path
 
 
-def _optional_path(value: str | None) -> Path | None:
-    return _resolve_dir(value) if value else None
-
-
-def _comfyui_models_dir(values: dict[str, str]) -> Path | None:
-    # 环境变量优先：Docker 里模型目录挂在 /models，config 里写的是宿主机路径
-    explicit = os.environ.get("COMFY_MODELS_PATH") or values.get("COMFY_MODELS_PATH")
-    return _resolve_dir(explicit) if explicit else None
+def _optional(value: str | None) -> Path | None:
+    return _resolve(value) if value else None
 
 
 @dataclass
 class Config:
-    dataset_dir: Path = DATA_ROOT / "datasets"
-    derived_dir: Path = DATA_ROOT / "derived"
-    output_dir: Path = DATA_ROOT / "output"
-    cache_dir: Path = DATA_ROOT / ".cache"
-    comfyui_models_dir: Path | None = None
-    anima_dit: Path | None = None
-    anima_qwen3: Path | None = None
-    anima_vae: Path | None = None
-    danbooru_login: str = ""
-    danbooru_api_key: str = ""
-    hf_token: str = ""
-    hf_repo: str = ""
-    proxy: str = ""
-    cdn_workers: int = 8
-    mirror_workers: int = 32
+    dataset_dir: Path
+    derived_dir: Path
+    output_dir: Path
+    cache_dir: Path
+    comfyui_models_dir: Path | None
+    anima_dit: Path | None
+    anima_qwen3: Path | None
+    anima_vae: Path | None
+    danbooru_login: str
+    danbooru_api_key: str
+    hf_token: str
+    hf_repo: str
+    proxy: str
+    cdn_workers: int
+    mirror_workers: int
 
     @classmethod
     def load(cls, path: Path = CONFIG_PATH) -> Self:
         values = _parse_config_file(path)
+        get = values.get
         return cls(
-            dataset_dir=_resolve_dir(values.get("DATASET_DIR") or "datasets"),
-            derived_dir=_resolve_dir(values.get("DERIVED_DIR") or "derived"),
-            output_dir=_resolve_dir(values.get("OUTPUT_DIR") or "output"),
-            comfyui_models_dir=_comfyui_models_dir(values),
-            anima_dit=_optional_path(values.get("ANIMA_DIT")),
-            anima_qwen3=_optional_path(values.get("ANIMA_QWEN3")),
-            anima_vae=_optional_path(values.get("ANIMA_VAE")),
-            danbooru_login=values.get("DANBOORU_LOGIN", ""),
-            danbooru_api_key=values.get("DANBOORU_API_KEY", ""),
-            hf_token=values.get("HF_API_KEY") or os.environ.get("HF_TOKEN", ""),
-            hf_repo=values.get("HF_REPO") or values.get("HF_UPLOAD_REPO", ""),  # HF_UPLOAD_REPO 是旧名字
-            proxy=values.get("PROXY", ""),
-            cdn_workers=int(values.get("DOWNLOAD_WORKERS") or 8),
-            mirror_workers=int(values.get("MIRROR_WORKERS") or 32),
+            dataset_dir=_resolve(get("DATASET_DIR") or "datasets"),
+            derived_dir=_resolve(get("DERIVED_DIR") or "derived"),
+            output_dir=_resolve(get("OUTPUT_DIR") or "output"),
+            cache_dir=DATA_ROOT / ".cache",
+            # 环境变量优先：Docker 里模型目录挂在 /models，config 里写的是宿主机路径
+            comfyui_models_dir=_optional(os.environ.get("COMFY_MODELS_PATH") or get("COMFY_MODELS_PATH")),
+            anima_dit=_optional(get("ANIMA_DIT")),
+            anima_qwen3=_optional(get("ANIMA_QWEN3")),
+            anima_vae=_optional(get("ANIMA_VAE")),
+            danbooru_login=get("DANBOORU_LOGIN", ""),
+            danbooru_api_key=get("DANBOORU_API_KEY", ""),
+            hf_token=get("HF_API_KEY") or os.environ.get("HF_TOKEN", ""),
+            hf_repo=get("HF_REPO") or get("HF_UPLOAD_REPO", ""),  # HF_UPLOAD_REPO 是旧名字
+            proxy=get("PROXY", ""),
+            cdn_workers=int(get("DOWNLOAD_WORKERS") or 8),
+            mirror_workers=int(get("MIRROR_WORKERS") or 32),
         )
 
     @property

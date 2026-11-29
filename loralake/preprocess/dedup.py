@@ -24,8 +24,6 @@ CACHE_FILE = ".dedup_cache.json"
 # 只决定哪些图交给人工确认，自动去除另有逐块比较把关，所以放宽一些。
 # 中位数二值化的哈希恰好一半位为 1，距离总是偶数；实测 12～14 大多是真的差分，16 约三分之一，18 起基本是无关的图
 DEFAULT_THRESHOLD = 16
-# 引入可调阈值之前的固定值，run.json 里 "dedup": true 的旧训练按它续训
-LEGACY_THRESHOLD = 10
 MAX_THRESHOLD = 64
 SAME_ASPECT_TOLERANCE = 0.02
 SAME_MAX_BLOCK_DIFF = 10.0

@@ -6,6 +6,8 @@
     ……
   ⠋ 训练         ━━━━━━━━━━━╸━━━━━━━━━━  55/160 步     0:03:40  剩余 0:07:10  epoch 7/20 · loss 0.1185 · 梯度 0.42
 
+这个文件里的正则就是 llk 依赖的全部 diffusion-pipe 输出格式（diffpipe.py 也用它们判断保存的时刻）。
+
 diffusion-pipe 编码 latent / caption 时的 tqdm 只按单个宽高比桶里的 batch 计数，这里结合 BucketPlan 里
 每个桶的图片数，换算成全部图片的总进度。
 """
@@ -31,6 +33,7 @@ CACHE_LENGTH = re.compile(r"\[CACHE\] Existing cache length: (\d+)")
 DATASET_START = re.compile(r"Grouped metadata is not cached|Found grouped metadata cache")
 SAVING_MODEL = re.compile(r"Saving model to directory (\S+)")
 SAVING_STATE = re.compile(r"Checkpoint (global_step\d+) is about to be saved")
+NEW_EPOCH = re.compile(r"Started new epoch: (\d+)")
 LOG_PREFIX = re.compile(r"^\s*(?:\[[^]]*\]\s*)*(?:\[?(?:INFO|WARNING|ERROR|DEBUG)\]?\s*)?(?:\[[^]]*\]\s*)*")
 STATUS_WIDTH = 50
 

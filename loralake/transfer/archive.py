@@ -9,10 +9,10 @@ import shutil
 import sys
 from pathlib import Path
 
-from .core.config import Config
-from .core.console import confirm, console, transfer_progress
-from .core.dataset import METADATA_FILE, resolve_dataset
-from .core.formatting import human_size
+from ..core.config import Config
+from ..core.console import confirm, console, transfer_progress
+from ..core.dataset import METADATA_FILE, locate_dataset
+from ..core.files import human_size, replace_dir
 
 if sys.version_info >= (3, 14):
     import tarfile
@@ -46,9 +46,8 @@ def _portable(info: tarfile.TarInfo) -> tarfile.TarInfo:
 
 
 def pack(name_or_path: str, yes: bool, config: Config) -> int:
-    dataset_dir = resolve_dataset(name_or_path, config.dataset_dir)
+    dataset_dir = locate_dataset(name_or_path, config.dataset_dir)
     if dataset_dir is None:
-        console.print(f"[red]找不到数据集 {name_or_path}（需要包含 {METADATA_FILE}）")
         return 1
     archive = config.dataset_dir / f"{dataset_dir.name}{ARCHIVE_SUFFIX}"
     if archive.exists() and not yes and not confirm(f"{archive} 已存在，覆盖？"):
@@ -122,16 +121,7 @@ def unpack(name_or_path: str, yes: bool, config: Config) -> int:
             extracted = staging / name
             if not (extracted / METADATA_FILE).exists():
                 raise ArchiveError(f"{archive} 里没有 {METADATA_FILE}，不是数据集压缩包")
-            if not target.exists():
-                extracted.rename(target)
-            else:
-                previous = staging / ".previous"  # 压缩包里只有 <name>/，不会重名
-                target.rename(previous)
-                try:
-                    extracted.rename(target)
-                except BaseException:
-                    previous.rename(target)
-                    raise
+            replace_dir(extracted, target)
         finally:
             shutil.rmtree(staging, ignore_errors=True)
     except (ArchiveError, tarfile.TarError, zstd.ZstdError, EOFError) as e:

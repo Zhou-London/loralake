@@ -16,7 +16,7 @@ from rich.progress import (BarColumn, MofNCompleteColumn, Progress, SpinnerColum
                            TimeElapsedColumn, TimeRemainingColumn)
 
 from ..core.dataset import METADATA_FILE, available_records
-from ..core.formatting import human_size
+from ..core.files import human_size
 from ..core.net import RETRY_STATUS, gate_for, paused_sites
 from .booru import Booru, Post
 from .mirror import Mirror

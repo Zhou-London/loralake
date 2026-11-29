@@ -1,5 +1,6 @@
 datasets/
-*cache*
+.cache/
+__pycache__/
 derived/
 output/
 *.egg-info/

@@ -2,7 +2,7 @@
 
 - 每一步在 train.log 里多打一行 [loralake]：loss、梯度范数、LoRA 权重最大值、这一步的时间步 t 和图片
 - 优化器更新权重之前检查梯度，出现 NaN/inf 就不让这一步生效：写下诊断信息，重放这个 batch 找出最先
-  出现非有限值的模块，然后以 NAN_EXIT_CODE 退出，由 llk 回退到上一个训练状态重试（见 commands._run）
+  出现非有限值的模块，然后以 NAN_EXIT_CODE 退出，由 llk 回退到上一个训练状态重试（见 session.py）
 - 每次启动用新的随机种子并记进日志；设置环境变量 LORALAKE_SEED 可以指定种子，用来复现
 
 这个文件在 diffusion-pipe 目录下运行，只能依赖标准库和训练环境里的包，不能 import loralake。

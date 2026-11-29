@@ -1,11 +1,21 @@
+"""从数据集里选出参与训练的图片：应用 llk --review 的整理结果，按 tag 排除，去重。"""
+
 from collections.abc import Iterable
 from dataclasses import dataclass, field
 from pathlib import Path
 
 from ..core.dataset import Record
 from .curation import Curation
-from .dedup import DedupResult, deduplicate
+from .dedup import DEFAULT_THRESHOLD, DedupResult, deduplicate
 from .tags import all_tags
+
+
+@dataclass(frozen=True)
+class SelectOptions:
+    """预设 preprocess 一节里决定选图的部分（其余的键是 caption 的选项，见 anima.py）。"""
+    exclude_images: frozenset[str] = frozenset()  # 带这些 tag 的图片不参与训练
+    dedup: bool = True
+    dedup_threshold: int = DEFAULT_THRESHOLD  # 疑似重复的 pHash 距离上限，见 dedup.py
 
 
 @dataclass
@@ -30,16 +40,13 @@ def select_records(records: Iterable[Record], exclude_images: frozenset[str]) ->
     return selection
 
 
-def select_and_dedup(dataset_dir: Path, records: Iterable[Record], exclude_images: frozenset[str],
-                     dedup: int | None) -> Selection:
-    """先应用 llk --review 的整理结果（改过的 tag），再按 tag 排除、去重，最后去掉人工丢弃的图片。
-
-    dedup: 去重的 pHash 距离阈值，None 表示不去重。
-    """
+def select_and_dedup(dataset_dir: Path, records: Iterable[Record], options: SelectOptions) -> Selection:
+    """先应用 llk --review 的整理结果（改过的 tag），再按 tag 排除、去重，最后去掉人工丢弃的图片。"""
     curation = Curation.load(dataset_dir)
-    selection = select_records((curation.apply(record) for record in records), exclude_images)
-    if dedup is not None and selection.records:
-        selection.dedup = deduplicate(dataset_dir, selection.records, curation.reviewed, curation.dropped, dedup)
+    selection = select_records((curation.apply(record) for record in records), options.exclude_images)
+    if options.dedup and selection.records:
+        selection.dedup = deduplicate(dataset_dir, selection.records, curation.reviewed, curation.dropped,
+                                      options.dedup_threshold)
         selection.records = selection.dedup.records
     kept = [record for record in selection.records if record.key not in curation.dropped]
     selection.dropped_count = len(selection.records) - len(kept)
