@@ -19,11 +19,24 @@ preprocess:
 train:
   rank: 32
   learning_rate: 4.0e-5
-  epochs: 40
+  steps: 2000
   batch_size: 4
   resolution: 1024
-  save_every_epochs: 2
+  save_every_steps: 100
   optimizer: adamw_optimi
+  weight_decay: 0.01
+  warmup_steps: 0
+  llm_adapter_lr: 0
+  timestep_shift: 1
   caption_dropout: 0
   gradient_checkpointing: true
+  sample_count: 0
+  sample_prompts: []
+  sample_positive: "masterpiece, best quality, score_7"
+  sample_negative: "worst quality, low quality, score_1, score_2, score_3, artist name, blurry, jpeg artifacts, chromatic aberration"
+  sample_seeds: []
+  sample_steps: 30
+  sample_cfg: 4.5
+  sample_preload: true
+  sample_pause: true
   auto_upload: false

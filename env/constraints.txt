@@ -136,8 +136,10 @@ toml==0.10.2
 torch==2.9.0+cu130
 torch-optimi==0.3.3
 torchaudio==2.9.0+cu130
+torchsde==0.2.6
 torchvision==0.24.0+cu130
 tqdm==4.70.1
+trampoline==0.1.2
 transformers==5.22.1
 triton==3.5.0
 truststore==0.10.5

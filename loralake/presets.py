@@ -17,7 +17,7 @@ from .preprocess.anima import AnimaCaptionOptions
 from .preprocess.dedup import MAX_THRESHOLD
 from .preprocess.selection import SelectOptions
 from .preprocess.tags import canonical_tags
-from .train.settings import REMOVED_SETTINGS, TrainSettings
+from .train.settings import EPOCH_SETTINGS, REMOVED_SETTINGS, TrainSettings
 
 # 先找数据目录下自己的预设，再找仓库里的内置预设（两者通常是同一个目录，Docker 里不同）
 PRESET_DIRS = list(dict.fromkeys([DATA_ROOT / "presets", ROOT / "presets"]))
@@ -25,6 +25,8 @@ DEFAULT_PRESET = "default"
 PRESET_SUFFIXES = (".yaml", ".yml")
 # 值是 tag 列表的字段，读入时统一 tag 的写法
 TAG_FIELDS = frozenset({"exclude_images", "remove_tags", "meta_tags"})
+# 值是提示词列表的字段：提示词里本来就有逗号，只写一条时不能像 tag 列表那样按逗号拆开
+PROMPT_FIELDS = frozenset({"sample_prompts"})
 
 Options = TypeVar("Options", SelectOptions, AnimaCaptionOptions, TrainSettings)
 
@@ -64,6 +66,20 @@ def _as_tag_list(value: Any, where: str) -> list[str]:
     raise PresetError(f"{where} 应为字符串列表")
 
 
+def _as_int_list(value: Any, where: str) -> list[int]:
+    """整数列表，也可以写成一个整数或逗号分隔的字符串（如 1,2,3,4）。"""
+    try:
+        if isinstance(value, str):
+            return [int(part) for part in value.split(",") if part.strip()]
+    except ValueError:
+        pass
+    else:
+        items = value if isinstance(value, list) else [value]
+        if all(isinstance(item, int) and not isinstance(item, bool) for item in items):
+            return items
+    raise PresetError(f"{where} 应为整数列表")
+
+
 def _coerce(value: Any, annotation: Any, where: str) -> Any:
     origin = get_origin(annotation)
     if annotation is bool:
@@ -83,6 +99,8 @@ def _coerce(value: Any, annotation: Any, where: str) -> Any:
     elif annotation is str:
         if isinstance(value, str):
             return value
+    elif origin is tuple and get_args(annotation)[0] is int:
+        return tuple(_as_int_list(value, where))
     elif origin in (tuple, frozenset) and get_args(annotation)[0] is str:
         items = _as_tag_list(value, where)
         return tuple(items) if origin is tuple else frozenset(items)
@@ -100,6 +118,8 @@ def apply_options(options: Options, values: Mapping[str, Any], section: str) -> 
     """把 values（预设的一节，或 run.json 里记录的设置）按字段类型检查后写进选项对象。"""
     hints = get_type_hints(type(options))
     _check_keys(values, {f.name for f in fields(options)}, section)
+    values = {key: [value] if key in PROMPT_FIELDS and isinstance(value, str) else value
+              for key, value in values.items()}
     changes = {key: _coerce(value, hints[key], f"{section}.{key}") for key, value in values.items()}
     changes = {key: canonical_tags(value) if key in TAG_FIELDS else value for key, value in changes.items()}
     return replace(options, **changes)
@@ -123,6 +143,8 @@ def _parse(document: Mapping[str, Any], source: Path) -> Preset:
     preprocess = _section(document, "preprocess")
     # 已经不用的键读到时忽略，旧预设还能用
     train = {key: value for key, value in _section(document, "train").items() if key not in REMOVED_SETTINGS}
+    if renamed := [f"{old} 改成 {new}" for old, new in EPOCH_SETTINGS.items() if old in train]:
+        raise PresetError(f"train 现在按步数而不是 epoch 设置，请把 {'、'.join(renamed)}（值是步数）")
     select_values, caption_values = _split(preprocess, "preprocess", SelectOptions(), AnimaCaptionOptions())
     select = apply_options(SelectOptions(), select_values, "preprocess")
     if not 0 <= select.dedup_threshold <= MAX_THRESHOLD:

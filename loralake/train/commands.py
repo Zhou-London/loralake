@@ -19,8 +19,9 @@ from . import diffpipe
 from .buckets import BucketPlan, image_aspect_ratio, plan_buckets
 from .manifest import MANIFEST_FILE, ManifestError, read_manifest, write_manifest
 from .models import AnimaModels, ModelNotFoundError, locate_anima_models
+from .preview import PreviewError, Previewer, ensure_installed, pick_prompts, preview_size
 from .session import CHECKPOINT_DIR, print_lora, run_session
-from .settings import dataset_config, to_toml, training_config
+from .settings import SettingsError, check_settings, dataset_config, to_toml, training_config
 
 DATASET_CONFIG_FILE = "dataset.toml"
 TRAIN_CONFIG_FILE = "train.toml"
@@ -36,6 +37,7 @@ class _Job:
     buckets: BucketPlan
     models: AnimaModels
     uploader: AutoUploader | None = None
+    previewer: Previewer | None = None
 
     def print_plan(self) -> None:
         settings, buckets = self.preset.train, self.buckets
@@ -44,15 +46,21 @@ class _Job:
         table.add_column(overflow="fold")
         table.add_row("图片", f"{len(self.selection.records):,} 张")
         table.add_row("触发词", self.preset.caption.trigger or "[dim]无[/]")
-        table.add_row("训练量", f"{settings.epochs} 个 epoch × batch {settings.batch_size}"
-                                f"（{buckets.steps_per_epoch * settings.epochs:,} 步）")
+        table.add_row("训练量", f"{settings.steps:,} 步 × batch {settings.batch_size}"
+                                f"（约 {settings.steps / buckets.steps_per_epoch:.1f} 个 epoch，"
+                                f"每个 epoch {buckets.steps_per_epoch:,} 步）")
         table.add_row("分桶", f"{len(buckets.aspect_ratios)} 种宽高比，每个 epoch 丢弃 {buckets.dropped} 张，"
                               f"平均裁切 {buckets.mean_crop:.1%}")
-        table.add_row("LoRA", f"rank {settings.rank}，学习率 {settings.learning_rate:g}，{settings.optimizer}")
+        warmup = f"，预热 {settings.warmup_steps:,} 步" if settings.warmup_steps else ""
+        table.add_row("LoRA", f"rank {settings.rank}，学习率 {settings.learning_rate:g}{warmup}，{settings.optimizer}")
         table.add_row("分辨率", f"{settings.resolution}" + ("，梯度检查点" if settings.gradient_checkpointing else ""))
-        table.add_row("保存", f"每 {settings.save_every_epochs} 个 epoch 保存 LoRA 和训练状态（用于续训和 NaN 回退）")
+        table.add_row("保存", f"每 {settings.save_every_steps:,} 步保存 LoRA 和训练状态（用于续训和 NaN 回退）")
         table.add_row("底模", self.models.dit.name)
         table.add_row("输出", str(self.run_dir))
+        if self.previewer is not None:
+            width, height = self.previewer.size
+            table.add_row("预览图", f"每次保存后出 {settings.sample_count} 张（{width}×{height}，"
+                                    f"{settings.sample_steps} 步，CFG {settings.sample_cfg:g}），放在 samples/")
         if self.uploader is not None:
             table.add_row("自动上传", f"每次保存后上传到 {self.uploader.url}")
         console.print(table)
@@ -71,14 +79,15 @@ class _Job:
         train_config_file = self.run_dir / TRAIN_CONFIG_FILE
         dataset_config_file.write_text(dataset_config(view.path, self.preset.train, self.buckets), encoding="utf-8")
         train_config_file.write_text(
-            to_toml(training_config(self.models, self.preset.train, dataset_config_file, checkpoint_dir)),
+            to_toml(training_config(self.models, self.preset.train, self.buckets, dataset_config_file,
+                                    checkpoint_dir)),
             encoding="utf-8")
         return train_config_file
 
     def run(self, config: Config, resume_from: diffpipe.TrainingState | None = None) -> int:
         train_config_file = self.write_configs(config)
         return run_session(self.run_dir, train_config_file, self.preset.train, self.buckets, resume_from,
-                           self.uploader)
+                           self.uploader, self.previewer)
 
 
 def _locate_models(config: Config) -> AnimaModels | None:
@@ -111,7 +120,28 @@ def _connect_uploader(job: _Job, config: Config) -> bool:
     return True
 
 
+def _prepare_previews(job: _Job) -> bool:
+    """开启 sample_count 时准备好出预览图，缺东西就不开始训练。"""
+    settings = job.preset.train
+    if settings.sample_count == 0:
+        return True
+    try:
+        ensure_installed()
+    except PreviewError as e:
+        console.print(f"[red]{e}")
+        return False
+    captions = [anima_caption(record, job.preset.caption) for record in job.selection.records]
+    job.previewer = Previewer(job.run_dir, job.models, settings, preview_size(job.buckets, settings.resolution),
+                              pick_prompts(settings, captions))
+    return True
+
+
 def train(dataset: str, preset: Preset, name: str | None, yes: bool, config: Config) -> int:
+    try:
+        check_settings(preset.train)
+    except SettingsError as e:
+        console.print(f"[red]训练设置有误: {e}")
+        return 1
     if (models := _locate_models(config)) is None:
         return 1
     dataset_dir = locate_dataset(dataset, config.dataset_dir)
@@ -125,7 +155,7 @@ def train(dataset: str, preset: Preset, name: str | None, yes: bool, config: Con
     if (plan := _plan(dataset_dir, preset)) is None:
         return 1
     job = _Job(run_dir, dataset_dir, preset, *plan, models)
-    if not _connect_uploader(job, config):
+    if not _connect_uploader(job, config) or not _prepare_previews(job):
         return 1
     job.print_plan()
     if not yes and not confirm("是否开始训练?"):
@@ -185,11 +215,10 @@ def resume(run: str, yes: bool, config: Config, auto_upload: bool | None = None)
         console.print(f"[red]数据集与开始训练时不同（原来选用 {recorded.images} 张，"
                       f"现在 {len(job.selection.records):,} 张），无法续训")
         return 1
-    if not _connect_uploader(job, config):
+    if not _connect_uploader(job, config) or not _prepare_previews(job):
         return 1
     job.print_plan()
-    total_steps = job.buckets.steps_per_epoch * preset.train.epochs
-    console.print(f"从第 {state.step:,} / {total_steps:,} 步继续")
+    console.print(f"从第 {state.step:,} / {preset.train.steps:,} 步继续")
     if not yes and not confirm("是否继续训练?"):
         console.print("已取消")
         return 0

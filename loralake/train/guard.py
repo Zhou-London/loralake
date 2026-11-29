@@ -4,6 +4,10 @@
 - 优化器更新权重之前检查梯度，出现 NaN/inf 就不让这一步生效：写下诊断信息，重放这个 batch 找出最先
   出现非有限值的模块，然后以 NAN_EXIT_CODE 退出，由 llk 回退到上一个训练状态重试（见 session.py）
 - 每次启动用新的随机种子并记进日志；设置环境变量 LORALAKE_SEED 可以指定种子，用来复现
+- 按步数保存训练状态：diffusion-pipe 自己只能按 epoch 或分钟保存，这里读 train.toml 里 [loralake] 表的
+  checkpoint_every_n_steps，到了间隔就在这一步结束时保存
+- 出预览图时暂停训练：[loralake] 表里有 pause_after_save_seconds 时，每次保存完就停在两步之间，把缓存的显存
+  还给显卡，等 llk 出完这次的预览图（删掉 output_dir 下的 preview_hold 文件）再继续；最多等这么多秒
 
 这个文件在 diffusion-pipe 目录下运行，只能依赖标准库和训练环境里的包，不能 import loralake。
 """
@@ -23,6 +27,13 @@ LOG_PREFIX = "[loralake]"
 NAN_EXIT_CODE = 86
 EVENTS_DIR = "nan_events"
 SEED_ENV = "LORALAKE_SEED"
+# train.toml 里给这个文件看的设置（settings.py 写入）：[loralake] 表，diffusion-pipe 不认识也不会读
+CONFIG_TABLE = "loralake"
+CHECKPOINT_EVERY = "checkpoint_every_n_steps"
+PAUSE_TIMEOUT = "pause_after_save_seconds"
+# 暂停期间 output_dir 下有这个文件，llk 删掉它训练就继续
+HOLD_FILE = "preview_hold"
+HOLD_POLL_SECONDS = 0.2
 MAX_LISTED = 20
 REMEMBERED_BATCHES = 8
 LAYER_INDEX = re.compile(r"^(\d+)\.")
@@ -61,8 +72,13 @@ def _say(message: str) -> None:
 
 
 class Guard:
-    def __init__(self, seed: int, events_dir: Path, captions: dict[str, str]) -> None:
+    def __init__(self, seed: int, events_dir: Path, captions: dict[str, str], checkpoint_every: int = 0,
+                 pause_timeout: float = 0, max_steps: int = 0) -> None:
         self.seed = seed
+        self.checkpoint_every = checkpoint_every  # 每隔多少步保存一次训练状态，0 是不按步数保存
+        self.pause_timeout = pause_timeout  # 每次保存后最多暂停多少秒等预览图，0 是不暂停
+        self.max_steps = max_steps
+        self.hold_file = events_dir.parent / HOLD_FILE
         self.events_dir = events_dir
         self.captions = captions
         self.batches: dict[int, dict[str, Any]] = {}  # noisy_latents 的 data_ptr → 这个 batch 的 caption 和 t
@@ -100,6 +116,7 @@ class Guard:
     def install(self) -> None:
         import utils.dataset as dataset_util
         import utils.pipeline as pipeline_util
+        import utils.saver as saver_util
         from deepspeed.runtime.engine import DeepSpeedEngine
 
         guard = self
@@ -107,6 +124,7 @@ class Guard:
         loader_next = dataset_util.PipelineDataLoader.__next__
         module_init = pipeline_util.ManualPipelineModule.__init__
         take_model_step = DeepSpeedEngine._take_model_step
+        process_step = saver_util.Saver.process_step
 
         def init(loader: Any, dataset: Any, model_engine: Any, gradient_accumulation_steps: Any, model: Any,
                  *args: Any, **kwargs: Any) -> None:
@@ -143,10 +161,42 @@ class Guard:
             guard.check(engine)
             return take_model_step(engine, *args, **kwargs)
 
+        def saving_step(saver: Any, step: int, examples: int) -> tuple[bool, bool]:
+            # diffusion-pipe 每一步结束时调用：它先按 save_every_n_steps 保存 LoRA，这里接着保存训练状态。
+            # 返回的 checkpointed 为真时，训练结束处不会重复保存
+            checkpointed, saved = process_step(saver, step, examples)
+            if guard.checkpoint_every and step % guard.checkpoint_every == 0 and not checkpointed:
+                saver.save_checkpoint(step, examples)
+                checkpointed = True
+            # 最后一步不用停：训练进程马上就退出，最终的预览图在那之后出
+            if saved and guard.pause_timeout and step < guard.max_steps:
+                guard.pause(step)
+            return checkpointed, saved
+
         dataset_util.PipelineDataLoader.__init__ = init
         dataset_util.PipelineDataLoader.__next__ = next_batch
         pipeline_util.ManualPipelineModule.__init__ = pipeline_init
         DeepSpeedEngine._take_model_step = guarded_step
+        saver_util.Saver.process_step = saving_step
+
+    # ---- 保存之后暂停，等预览图 ----
+
+    def pause(self, step: int) -> None:
+        import gc
+
+        import torch
+        gc.collect()
+        torch.cuda.empty_cache()  # 缓存着没在用的显存还给显卡，让给出图；模型权重和优化器状态不动
+        self.hold_file.touch()
+        _say(f"paused step {step}")
+        deadline = time.monotonic() + self.pause_timeout
+        while self.hold_file.exists():
+            if time.monotonic() > deadline:  # llk 没了或者出图卡住了，训练不能一直等下去
+                _say(f"等了 {self.pause_timeout:g} 秒预览图还没出完，继续训练")
+                self.hold_file.unlink(missing_ok=True)
+                break
+            time.sleep(HOLD_POLL_SECONDS)
+        _say(f"resumed step {step}")
 
     # ---- 每一步更新权重之前 ----
 
@@ -299,7 +349,9 @@ def main() -> None:
     torch.manual_seed(seed)
     _say(f"seed {seed}（设置环境变量 {SEED_ENV}={seed} 可以复现）")
 
-    Guard(seed, Path(config["output_dir"]) / EVENTS_DIR, _caption_index(config)).install()
+    options = config.get(CONFIG_TABLE, {})
+    Guard(seed, Path(config["output_dir"]) / EVENTS_DIR, _caption_index(config), int(options.get(CHECKPOINT_EVERY, 0)),
+          float(options.get(PAUSE_TIMEOUT, 0)), int(config.get("max_steps", 0))).install()
     train_script = pipe_dir / "train.py"
     sys.argv[0] = str(train_script)
     runpy.run_path(str(train_script), run_name="__main__")

@@ -16,6 +16,8 @@ dependencies = [
     "polars>=1.0",
     "pyyaml>=6",
     "backports.zstd>=1.0; python_version < '3.14'",
+    # diffusion-pipe 自带的 ComfyUI 的采样器要用（训练中出预览图），diffusion-pipe 自己的依赖里没有
+    "torchsde>=0.2.6",
 ]
 
 [project.scripts]

@@ -12,7 +12,7 @@ from ..presets import Preset, PresetError, apply_options
 from . import diffpipe
 from .buckets import BucketPlan
 from .models import AnimaModels
-from .settings import REMOVED_SETTINGS, TrainSettings
+from .settings import EPOCH_SETTINGS, REMOVED_SETTINGS, TrainSettings
 
 MANIFEST_FILE = "run.json"
 # 引入可调阈值之前固定的去重阈值，run.json 里 "dedup": true 的旧训练按它续训
@@ -81,16 +81,26 @@ def _recorded_select(manifest: dict[str, Any]) -> SelectOptions:
     return SelectOptions(exclude_images, dedup_threshold=dedup)
 
 
+def _recorded_settings(manifest: dict[str, Any]) -> dict[str, Any]:
+    settings = {key: value for key, value in manifest["settings"].items() if key not in REMOVED_SETTINGS}
+    if any(key in settings for key in EPOCH_SETTINGS):
+        # 改成按步数训练之前开始的训练：按当时每个 epoch 的步数换算，总步数和保存的时刻都不变
+        buckets = manifest["buckets"]
+        steps_per_epoch = sum(count // buckets["batch_size"] for count in buckets["images"])
+        for old, new in EPOCH_SETTINGS.items():
+            settings[new] = settings.pop(old) * steps_per_epoch
+    return settings
+
+
 def read_manifest(run_dir: Path) -> RecordedRun:
     path = run_dir / MANIFEST_FILE
     try:
         manifest = json.loads(path.read_text(encoding="utf-8"))
-        settings = {key: value for key, value in manifest["settings"].items() if key not in REMOVED_SETTINGS}
         preset = Preset(
             source=Path(manifest["preset"]) if manifest.get("preset") else None,
             select=_recorded_select(manifest),
             caption=apply_options(AnimaCaptionOptions(), manifest["caption"], "caption"),
-            train=apply_options(TrainSettings(), settings, "settings"),
+            train=apply_options(TrainSettings(), _recorded_settings(manifest), "settings"),
         )
         return RecordedRun(preset=preset, dataset=Path(manifest["dataset"]), images=manifest.get("images", "?"),
                            dit_name=Path(manifest["models"]["dit"]).name, buckets=manifest["buckets"])

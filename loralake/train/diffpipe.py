@@ -2,7 +2,7 @@
 
 checkpoint 目录（训练输出目录下的 checkpoints/）里，diffusion-pipe 每次启动建一个以时间命名的运行目录：
 
-  <运行目录>/epoch<N>/adapter_model.safetensors   各 epoch 的 LoRA
+  <运行目录>/step<N>/adapter_model.safetensors    第 N 步保存的 LoRA（保存完就被 collect_adapters 移到训练输出目录）
   <运行目录>/global_step<N>/                      训练状态（优化器、数据进度），续训和 NaN 回退用
   <运行目录>/latest                               内容是最新一份训练状态的目录名，写完后才更新
   nan_events/                                    guard.py 写下的 NaN 诊断信息
@@ -25,20 +25,25 @@ from rich.console import Console
 from ..core.config import ROOT
 from . import guard
 from .buckets import BucketPlan
-from .progress import ANSI_ESCAPE, NEW_EPOCH, SAVING_MODEL, SAVING_STATE, STEP_PROGRESS, TrainingProgress
+from .progress import (ANSI_ESCAPE, GUARD_PAUSED, GUARD_STEP, SAVING_MODEL, SAVING_STATE, STEP_PROGRESS,
+                       TrainingProgress)
 
 DIFFUSION_PIPE_DIR = ROOT / "third_party" / "diffusion-pipe"
+# 训练输出目录下给 diffusion-pipe 当 output_dir 的子目录
+CHECKPOINT_DIR = "checkpoints"
 TRAIN_SCRIPT = "train.py"
 # DeepSpeed 启动的是 guard.py，它装好 NaN 检查和日志后再运行 train.py
 GUARD_SCRIPT = Path(guard.__file__).resolve()
 # 用 python -m 启动，不依赖 deepspeed 脚本装在哪个 bin 目录（conda 环境和 Colab 的系统 Python 不同）
 DEEPSPEED = [sys.executable, "-m", "deepspeed.launcher.runner"]
 ADAPTER_FILE = "adapter_model.safetensors"
-EPOCH_DIR = re.compile(r"^epoch(\d+)$")
+SAVING_MARKER = "tmp"
+# 保存 LoRA 的目录：step<N>；改成按步数训练之前是 epoch<N>，续训旧的训练时还可能遇到
+ADAPTER_DIR = re.compile(r"^(step|epoch)(\d+)$")
 STATE_DIR = re.compile(r"^global_step(\d+)$")
 LATEST_FILE = "latest"
 READ_CHUNK = 1 << 16
-# 每次保存完成后的回调，参数是保存内容的说明（如「第 4 个 epoch」）
+# 每次保存完成后的回调，参数是保存内容的说明（如「第 400 步」）
 SavedCallback = Callable[[str], None]
 
 
@@ -62,7 +67,8 @@ def commit() -> str:
         return "unknown"
 
 
-def _environment() -> dict[str, str]:
+def environment() -> dict[str, str]:
+    """训练进程和出预览图的进程用的环境变量。"""
     return {**os.environ, "PYTHONIOENCODING": "utf-8", "PYTHONUNBUFFERED": "1",
             "NCCL_P2P_DISABLE": "1", "NCCL_IB_DISABLE": "1"}
 
@@ -118,44 +124,44 @@ def nan_events(checkpoint_dir: Path, known: set[Path]) -> list[dict[str, Any]]:
 class _SaveWatcher:
     """从 diffusion-pipe 的输出里认出保存完成的时刻：清理旧的训练状态，并通知 on_saved。
 
-    diffusion-pipe 在一个 epoch 结束时先保存训练状态和 LoRA，都保存完了才打印「Started new epoch」。
+    到了保存的步数，diffusion-pipe 在这一步结束时先保存 LoRA 再保存训练状态，都保存完了才开始下一步，
+    所以下一步的输出一出现就说明保存完了。出预览图要暂停训练时不会马上有下一步，guard.py 暂停前打印的
+    「paused」那一行同样说明保存完了。
     """
 
     def __init__(self, checkpoint_dir: Path, on_saved: SavedCallback | None) -> None:
         self.checkpoint_dir = checkpoint_dir
         self.on_saved = on_saved
-        self.saved: str | None = None  # 这个 epoch 结束时保存了什么，还没通知 on_saved
+        self.saved: str | None = None  # 上一步结束时保存了什么，还没通知 on_saved
 
     def feed(self, text: str) -> None:
-        if STEP_PROGRESS.search(text):
-            prune_training_state(self.checkpoint_dir)
-        elif match := SAVING_MODEL.search(text):
-            epoch = EPOCH_DIR.match(match[1])
-            self.saved = f"第 {epoch[1]} 个 epoch" if epoch else match[1]
+        if match := SAVING_MODEL.search(text):
+            saved = ADAPTER_DIR.match(match[1])
+            self.saved = f"第 {int(saved[2]):,} 步" if saved and saved[1] == "step" else match[1]
         elif SAVING_STATE.search(text):
             self.saved = self.saved or "训练状态"
-        elif self.saved and NEW_EPOCH.search(text):
+        elif STEP_PROGRESS.search(text) or GUARD_STEP.search(text) or GUARD_PAUSED.search(text):
             prune_training_state(self.checkpoint_dir)
-            if self.on_saved is not None:
+            if self.saved and self.on_saved is not None:
                 self.on_saved(self.saved)
             self.saved = None
 
 
-def run_training(config_file: Path, log_file: Path, buckets: BucketPlan, epochs: int, console: Console,
+def run_training(config_file: Path, log_file: Path, buckets: BucketPlan, steps: int, console: Console,
                  checkpoint_dir: Path, resume: TrainingState | None = None, append_log: bool = False,
                  on_saved: SavedCallback | None = None) -> int:
     """启动训练进程并等它结束，返回退出码。输出写进 log_file，同时更新终端里的进度显示。
 
-    on_saved：每次保存完 LoRA 和训练状态、开始下一个 epoch 时调用。训练结束时的最后一次保存不会调用，
+    on_saved：每次保存完 LoRA 和训练状态、开始下一步时调用。训练结束时的最后一次保存不会调用，
     由调用方在训练进程退出后处理。"""
     command = [*DEEPSPEED, "--num_gpus=1", str(GUARD_SCRIPT), "--deepspeed", "--config", str(config_file)]
     if resume is not None:
         command += ["--resume_from_checkpoint", resume.run]
-    display = TrainingProgress(console, buckets, epochs, resume.step if resume else 0)
+    display = TrainingProgress(console, buckets, steps, resume.step if resume else 0)
     watcher = _SaveWatcher(checkpoint_dir, on_saved)
     with log_file.open("ab" if resume or append_log else "wb") as log, display:
         process = subprocess.Popen(command, cwd=DIFFUSION_PIPE_DIR, stdout=subprocess.PIPE,
-                                   stderr=subprocess.STDOUT, env=_environment())
+                                   stderr=subprocess.STDOUT, env=environment())
         assert process.stdout is not None
         pending = b""
         try:
@@ -176,14 +182,18 @@ def run_training(config_file: Path, log_file: Path, buckets: BucketPlan, epochs:
             raise
 
 
-def collect_adapters(checkpoint_dir: Path, run_dir: Path, final_epoch: int, required: bool = True) -> list[Path]:
+def collect_adapters(checkpoint_dir: Path, run_dir: Path, final_step: int, required: bool = True) -> list[Path]:
+    """把保存的 LoRA 移到训练输出目录：第 final_step 步的叫 <名字>.safetensors，其余的叫 <名字>-<步数>.safetensors。
+
+    训练中每次保存后和训练结束后都会调用。"""
     collected = []
-    for adapter in sorted(checkpoint_dir.glob(f"*/epoch*/{ADAPTER_FILE}")):
-        match = EPOCH_DIR.match(adapter.parent.name)
-        if match is None:
+    for adapter in sorted(checkpoint_dir.glob(f"*/*/{ADAPTER_FILE}")):
+        match = ADAPTER_DIR.match(adapter.parent.name)
+        # diffusion-pipe 保存 LoRA 期间目录里有 tmp/，写完才删；还在写的留到下次
+        if match is None or (adapter.parent / SAVING_MARKER).exists():
             continue
-        epoch = int(match[1])
-        name = run_dir.name if epoch == final_epoch else f"{run_dir.name}-{epoch:06d}"
+        number = int(match[2])  # 步数；旧训练留下的 epoch<N> 目录是 epoch 数
+        name = run_dir.name if match[1] == "step" and number == final_step else f"{run_dir.name}-{number:06d}"
         target = run_dir / f"{name}.safetensors"
         shutil.move(adapter, target)
         collected.append(target)

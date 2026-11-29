@@ -24,7 +24,7 @@ DEFAULT_SEARCH_LIMIT = 10
 DEFAULT_PREVIEW_SAMPLES = 5
 # 续训沿用 run.json 里的设置，这些选项不能再指定（--auto-upload 是唯一能改的）
 RESUME_FIXED = frozenset({"preset_name", "trigger", "remove_tags", "exclude_images", "name", "rank", "learning_rate",
-                          "epochs", "batch_size", "resolution", "save_every", "gradient_checkpointing", "dedup"})
+                          "steps", "batch_size", "resolution", "save_every", "gradient_checkpointing", "dedup"})
 
 # --help 里的分组
 ACTION = "操作（一次只能用一个）"
@@ -139,14 +139,14 @@ def main(
         min=1, metavar="N", rich_help_panel=TRAIN, help="LoRA rank")] = None,
     learning_rate: Annotated[Optional[float], typer.Option(
         "--lr", min=0, metavar="X", rich_help_panel=TRAIN, help="学习率")] = None,
-    epochs: Annotated[Optional[int], typer.Option(
-        min=1, metavar="N", rich_help_panel=TRAIN, help="训练轮数")] = None,
+    steps: Annotated[Optional[int], typer.Option(
+        min=1, metavar="N", rich_help_panel=TRAIN, help="训练的总步数")] = None,
     batch_size: Annotated[Optional[int], typer.Option(
         min=1, metavar="N", rich_help_panel=TRAIN, help="batch 大小")] = None,
     resolution: Annotated[Optional[int], typer.Option(
         min=256, metavar="N", rich_help_panel=TRAIN, help="训练分辨率")] = None,
     save_every: Annotated[Optional[int], typer.Option(
-        min=1, metavar="N", rich_help_panel=TRAIN, help="每 N 个 epoch 保存一次 LoRA 和训练状态")] = None,
+        min=1, metavar="N", rich_help_panel=TRAIN, help="每 N 步保存一次 LoRA 和训练状态")] = None,
     gradient_checkpointing: Annotated[Optional[bool], typer.Option(
         "--gradient-checkpointing/--no-gradient-checkpointing", rich_help_panel=TRAIN,
         help="梯度检查点（省显存）")] = None,
@@ -194,8 +194,8 @@ def main(
             caption=replace(preset.caption, **given(trigger=trigger.strip() if trigger is not None else None,
                                                     remove_tags=tag_list(remove_tags))),
             train=replace(preset.train, **given(
-                rank=rank, learning_rate=learning_rate, epochs=epochs, batch_size=batch_size, resolution=resolution,
-                save_every_epochs=save_every, gradient_checkpointing=gradient_checkpointing, auto_upload=auto_upload)),
+                rank=rank, learning_rate=learning_rate, steps=steps, batch_size=batch_size, resolution=resolution,
+                save_every_steps=save_every, gradient_checkpointing=gradient_checkpointing, auto_upload=auto_upload)),
         )
         if preprocess_dataset:
             raise typer.Exit(preprocess(preprocess_dataset, preset, limit or DEFAULT_PREVIEW_SAMPLES, output,

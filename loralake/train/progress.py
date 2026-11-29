@@ -4,7 +4,7 @@
   ✓ 扫描数据集   ━━━━━━━━━━━━━━━━━━━━━━                0:00:01
   ⠋ 编码图片     ━━━━━━━━━━╸━━━━━━━━━━━  64/139 张     0:00:21  剩余 0:00:20  宽高比 0.703（864×1216）
     ……
-  ⠋ 训练         ━━━━━━━━━━━╸━━━━━━━━━━  55/160 步     0:03:40  剩余 0:07:10  epoch 7/20 · loss 0.1185 · 梯度 0.42
+  ⠋ 训练         ━━━━━━━━━━━╸━━━━━━━━━━  55/160 步     0:03:40  剩余 0:07:10  epoch 7 · loss 0.1185 · 梯度 0.42
 
 这个文件里的正则就是 llk 依赖的全部 diffusion-pipe 输出格式（diffpipe.py 也用它们判断保存的时刻）。
 
@@ -31,9 +31,9 @@ CACHE_START = re.compile(r"caching (latents|text embeddings): (?![\[(])")
 CACHE_BUCKET = re.compile(r"caching (latents|text embeddings): [\[(]([0-9.]+),(?: (\d+), (\d+),)?")
 CACHE_LENGTH = re.compile(r"\[CACHE\] Existing cache length: (\d+)")
 DATASET_START = re.compile(r"Grouped metadata is not cached|Found grouped metadata cache")
+GUARD_PAUSED = re.compile(re.escape(guard.LOG_PREFIX) + r" paused step (\d+)")
 SAVING_MODEL = re.compile(r"Saving model to directory (\S+)")
 SAVING_STATE = re.compile(r"Checkpoint (global_step\d+) is about to be saved")
-NEW_EPOCH = re.compile(r"Started new epoch: (\d+)")
 LOG_PREFIX = re.compile(r"^\s*(?:\[[^]]*\]\s*)*(?:\[?(?:INFO|WARNING|ERROR|DEBUG)\]?\s*)?(?:\[[^]]*\]\s*)*")
 STATUS_WIDTH = 50
 
@@ -69,10 +69,8 @@ class _CacheBucket:
 class TrainingProgress:
     """读 diffusion-pipe 的输出行，更新各阶段的进度条。"""
 
-    def __init__(self, console: Console, buckets: BucketPlan, epochs: int, resume_step: int = 0) -> None:
-        self.total_steps = buckets.steps_per_epoch * epochs
-        self.steps_per_epoch = buckets.steps_per_epoch
-        self.epochs = epochs
+    def __init__(self, console: Console, buckets: BucketPlan, total_steps: int, resume_step: int = 0) -> None:
+        self.total_steps = total_steps
         self.resume_step = resume_step
         self.images = sum(buckets.images)
         self.bucket_sizes = {round(ratio, 3): count for ratio, count in zip(buckets.aspect_ratios, buckets.images)}
@@ -159,6 +157,8 @@ class TrainingProgress:
             if match[2]:
                 self.epoch = int(match[2])
             self.grad_norm = match[3]
+        elif GUARD_PAUSED.search(line):
+            self._training_note("出预览图，训练暂停中")
         elif DATASET_START.search(line):
             # 第一次出现是扫描数据集；编码完 latent 之后 diffusion-pipe 会再读一遍缓存，那时已经在准备训练
             self._start(LOADING if LATENTS in self.done or self.current == LATENTS else SCAN)
@@ -227,12 +227,8 @@ class TrainingProgress:
 
     def _training_status(self) -> str:
         parts = []
-        epoch = self.epoch
-        if epoch is None and self.steps_per_epoch:  # 旧日志没有 epoch，按计划的每 epoch 步数估算
-            completed = int(self.progress.tasks[self.tasks[TRAINING]].completed)
-            epoch = min(max(-(-completed // self.steps_per_epoch), 1), self.epochs)
-        if epoch is not None:
-            parts.append(f"epoch {epoch}/{self.epochs}")
+        if self.epoch is not None:
+            parts.append(f"epoch {self.epoch}")
         if self.loss:
             parts.append(f"loss {self.loss}")
         if self.grad_norm:

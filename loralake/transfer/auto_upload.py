@@ -72,7 +72,7 @@ class AutoUploader:
         return self.hub.url(f"{RUNS_DIR}/{self.run_dir.name}")
 
     def request(self, label: str) -> None:
-        """在后台上传，label 是这次保存的说明（如「第 4 个 epoch」）。"""
+        """在后台上传，label 是这次保存的说明（如「第 400 步」）。"""
         with self._lock:
             self._pending = label
             if self._thread is None:
