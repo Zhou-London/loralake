@@ -337,7 +337,7 @@ train:
   batch_size: 4
   resolution: 1024
   save_every_steps: 200   # 每隔多少步保存 LoRA 和训练状态（用于 --resume 和 NaN 回退）；结束时总会保存
-  optimizer: adamw_optimi # 也可用 AdamW、AdamW8bit、AdamW8bitKahan、StableAdamW、Prodigy（用 Prodigy 时 learning_rate 要设为 1）
+  optimizer: adamw_optimi # 也可用 StableAdamW、AdamW8bitKahan（LoRA 权重是 bf16，只支持带 Kahan 补偿的优化器）
   weight_decay: 0.01      # 权重衰减
   warmup_steps: 0         # 开头这么多步里学习率从接近 0 线性升到 learning_rate（diffusion-pipe 的示例配置是 100）
   llm_adapter_lr: 0       # LLM adapter 的学习率，0 是不训练它（作者的建议；数据很多、全新概念很多时才值得试）

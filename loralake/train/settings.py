@@ -69,12 +69,11 @@ PAUSE_SECONDS_PER_SAMPLE = 60
 # 整数设置的下限
 MINIMUMS = {"rank": 1, "steps": 1, "batch_size": 1, "resolution": 256, "save_every_steps": 1, "warmup_steps": 0,
             "sample_count": 0, "sample_steps": 1}
-# training_config 给优化器传的是 AdamW 的参数（lr、betas、weight_decay、eps），只有这些优化器收得下。
-# 前五个是 diffusion-pipe 的 train.py 里按名字（不分大小写）认的，Prodigy 来自 pytorch-optimizer，名字区分大小写
-ADAMW_OPTIMIZERS = ("adamw_optimi", "AdamW", "AdamW8bit", "AdamW8bitKahan", "StableAdamW")
-PRODIGY = "Prodigy"
-# Prodigy 自己估计步长，learning_rate 只是乘在上面的倍率，照 AdamW 的习惯填 1e-5 量级就等于不训练
-PRODIGY_MIN_LEARNING_RATE = 0.1
+# 可用的优化器，diffusion-pipe 的 train.py 按名字（不分大小写）认。两个条件：
+# - 收得下 training_config 传的 AdamW 参数（lr、betas、weight_decay、eps）
+# - 带 Kahan 补偿。LoRA 权重是 bf16，diffusion-pipe 的文档说 bf16 训练要有 Kahan 补偿才算正确，
+#   所以不带补偿的 AdamW、AdamW8bit、Prodigy 不在这里
+OPTIMIZERS = ("adamw_optimi", "StableAdamW", "AdamW8bitKahan")
 
 
 class SettingsError(Exception):
@@ -104,13 +103,8 @@ def check_settings(settings: TrainSettings) -> None:
         raise SettingsError(f"sample_cfg 不能小于 1（现在是 {settings.sample_cfg:g}）")
     if not 0 <= settings.caption_dropout <= 1:
         raise SettingsError(f"caption_dropout 应在 0～1 之间（现在是 {settings.caption_dropout:g}）")
-    optimizer = settings.optimizer.lower()
-    if optimizer == PRODIGY.lower():
-        if settings.learning_rate < PRODIGY_MIN_LEARNING_RATE:
-            raise SettingsError(f"optimizer 用 {PRODIGY} 时 learning_rate 是步长的倍率，应设为 1"
-                                f"（现在是 {settings.learning_rate:g}）")
-    elif optimizer not in {name.lower() for name in ADAMW_OPTIMIZERS}:
-        raise SettingsError(f"不支持的 optimizer {settings.optimizer}（可用: {', '.join([*ADAMW_OPTIMIZERS, PRODIGY])}）")
+    if settings.optimizer.lower() not in {name.lower() for name in OPTIMIZERS}:
+        raise SettingsError(f"不支持的 optimizer {settings.optimizer}（可用: {', '.join(OPTIMIZERS)}）")
 
 
 def _toml_value(value: TomlValue) -> str:
@@ -176,7 +170,7 @@ def training_config(models: AnimaModels, settings: TrainSettings, buckets: Bucke
         "model": model,
         "adapter": {"type": "lora", "rank": settings.rank, "dtype": "bfloat16"},
         "optimizer": {
-            "type": PRODIGY if settings.optimizer.lower() == PRODIGY.lower() else settings.optimizer,
+            "type": settings.optimizer,
             "lr": settings.learning_rate,
             "betas": [0.9, 0.99],
             "weight_decay": settings.weight_decay,
