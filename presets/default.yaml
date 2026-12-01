@@ -18,25 +18,34 @@ preprocess:
 
 train:
   rank: 32
-  learning_rate: 4.0e-5
-  steps: 2000
+  learning_rate: 2.0e-5
+  steps: 8000
   batch_size: 4
   resolution: 1024
-  save_every_steps: 100
+  save_every_steps: 500
   optimizer: adamw_optimi
   weight_decay: 0.01
-  warmup_steps: 0
+  warmup_steps: 200
   llm_adapter_lr: 0
   timestep_shift: 1
-  caption_dropout: 0
+  caption_dropout: 0.1
   gradient_checkpointing: true
-  sample_count: 0
-  sample_prompts: []
+  sample_count: 4
+  sample_prompts:
+    [
+      "elaina (majo no tabitabi), majo no tabitabi, 1girl, blue eyes, dress, frills, from side, hair between eyes, hair over shoulder, leaf, long hair, looking at viewer, portrait, shadow, sleeveless, sleeveless dress, solo, white dress, whitehair, highres, thumbnail collage",
+
+      "1girl, le malin (azur lane), le malin (listless lapin) (azur lane), manjuu (azur lane), azur lane, animal ears, blue eyes, braid, braided ponytail, breast curtains, character name, couch, full body, grey hair, kneeling, long hair, looking at viewer, looking back, official alternate costume, rabbit ears, rabbit tail, revealing clothes, sword, tail, weapon, zoom layer",
+
+      "1girl, indomitable (azur lane), indomitable (ms. motivationless maid) (azur lane), manjuu (azur lane), azur lane, absurdly long hair, arm scrunchie, ass, black hair, breasts, cake, cake slice, cellphone, cup, food, hair flowing over, hair spread out, holding, holding phone, huge ass, indoors, large breasts, long hair, looking at viewer, lying, maid, maid headdress, official alternate costume, on side, pantyhose, phone, scrunchie, selfie, sitting, sleeveless, smartphone, tongue, tongue out, underboob, very long hair, white pantyhose",
+
+      "1girl, rio (blue archive), black hair, breasts, cloud, cross pendant, halloween, halloween costume, indoors, jack-o'-lantern, large breasts, long hair, looking at viewer, moon, night, nun, nun headdress, open mouth, red eyes, ring of light (blue archive), side slit, sky, solo, thighhighs, white thighhighs"
+    ]
   sample_positive: "masterpiece, best quality, score_7"
   sample_negative: "worst quality, low quality, score_1, score_2, score_3, artist name, blurry, jpeg artifacts, chromatic aberration"
-  sample_seeds: []
+  sample_seeds: [10000, 20000, 30000, 40000]
   sample_steps: 30
-  sample_cfg: 4.5
+  sample_cfg: 5
   sample_preload: true
   sample_pause: true
-  auto_upload: false
+  auto_upload: true

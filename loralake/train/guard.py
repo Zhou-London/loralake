@@ -3,6 +3,8 @@
 - 每一步在 train.log 里多打一行 [loralake]：loss、梯度范数、LoRA 权重最大值、这一步的时间步 t 和图片
 - 优化器更新权重之前检查梯度，出现 NaN/inf 就不让这一步生效：写下诊断信息，重放这个 batch 找出最先
   出现非有限值的模块，然后以 NAN_EXIT_CODE 退出，由 llk 回退到上一个训练状态重试（见 session.py）
+- 关掉 PyTorch 的 cuDNN 注意力后端：它在 H100/H200/B200 上是默认首选，但反向传播偶尔给 query 算出 NaN 梯度
+  （见 main 里的说明），关掉后用 flash attention
 - 每次启动用新的随机种子并记进日志；设置环境变量 LORALAKE_SEED 可以指定种子，用来复现
 - 按步数保存训练状态：diffusion-pipe 自己只能按 epoch 或分钟保存，这里读 train.toml 里 [loralake] 表的
   checkpoint_every_n_steps，到了间隔就在这一步结束时保存
@@ -348,6 +350,12 @@ def main() -> None:
     np.random.seed(seed)
     torch.manual_seed(seed)
     _say(f"seed {seed}（设置环境变量 {SEED_ENV}={seed} 可以复现）")
+    # PyTorch 在 sm90/sm100 的显卡（H100、H200、B200）上优先用 cuDNN 算 scaled_dot_product_attention。它的反向
+    # 传播有 bug：某一行 query 对所有 key 的分数都极低时，query 的梯度是 NaN，前向和 loss 都正常
+    # （pytorch/pytorch#196678）。实测约每 1200 步碰上一次，都出在底模第 26 个 block 的自注意力。
+    # 关掉后 PyTorch 改用 flash attention，消费级显卡上本来用的就是它。
+    torch.backends.cuda.enable_cudnn_sdp(False)
+    _say("已关闭 cuDNN 注意力后端，注意力用 flash attention")
 
     options = config.get(CONFIG_TABLE, {})
     Guard(seed, Path(config["output_dir"]) / EVENTS_DIR, _caption_index(config), int(options.get(CHECKPOINT_EVERY, 0)),

@@ -305,6 +305,8 @@ llk --resume miku_v1
 2. 用同一个 batch（同样的噪声和 t）重放一遍前向和反向，记下最先出现非有限值的模块；
 3. 自动回退到最近一次保存的训练状态（没有的话从头开始），换一个随机种子继续，最多重试 3 次。
 
+已知的一个来源是 PyTorch 在 H100/H200/B200 上默认使用的 cuDNN 注意力后端，它的反向传播偶尔会算出 NaN（[pytorch/pytorch#196678](https://github.com/pytorch/pytorch/issues/196678)）。训练时已经把它关掉，改用 flash attention，`train.log` 开头有一行「已关闭 cuDNN 注意力后端」。
+
 诊断信息在 `output/<name>/checkpoints/nan_events/`：`.json` 是上面这些信息，`.pt` 是出问题那一步的输入和 LoRA 权重，可以拿来离线重放。`train.log` 里每一步多一行 `[loralake]`，记录 loss、梯度范数、LoRA 权重最大值、时间步和图片；开头一行是这次的随机种子，设置环境变量 `LORALAKE_SEED=<种子>` 再训练可以复现同样的随机数。
 
 ## 预设
