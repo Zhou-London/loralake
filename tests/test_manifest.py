@@ -8,7 +8,6 @@ from loralake.manifest import ManifestError, read_manifest, write_manifest
 from loralake.presets import Preset
 from loralake.train.buckets import BucketPlan
 from loralake.train.layout import RunLayout
-from loralake.train.legacy import DEDUP_THRESHOLD_BEFORE_IT_WAS_CONFIGURABLE
 from loralake.train.models import AnimaModels
 
 BUCKETS = BucketPlan(aspect_ratios=(0.7, 1.4), images=(10, 6), batch_size=4, dropped=4, mean_crop=0.02)
@@ -29,7 +28,7 @@ def _rewritten(layout: RunLayout, **changes: object) -> None:
 
 def test_a_run_is_read_back_with_the_settings_it_was_started_with(tmp_path: Path) -> None:
     preset = Preset(source=Path("/presets/default.yaml"))
-    preset = replace(preset, select=replace(preset.select, exclude_images=frozenset({"lowres"}), dedup_threshold=12),
+    preset = replace(preset, select=replace(preset.select, exclude_images=frozenset({"lowres"})),
                      caption=replace(preset.caption, trigger="mychar"),
                      train=replace(preset.train, rank=8, sample_prompts=("1girl, solo",), sample_seeds=(1, 2, 3, 4)))
     recorded = read_manifest(_written(tmp_path, preset))
@@ -55,7 +54,7 @@ def test_runs_started_before_training_by_steps_keep_their_length(tmp_path: Path)
     recorded = read_manifest(layout)
     assert BUCKETS.steps_per_epoch == 3
     assert (recorded.preset.train.steps, recorded.preset.train.save_every_steps) == (30, 6)
-    assert recorded.preset.select.dedup_threshold == DEDUP_THRESHOLD_BEFORE_IT_WAS_CONFIGURABLE
+    assert recorded.preset.select.dedup
 
 
 @pytest.mark.parametrize("damage", [{"settings": {"rank": "big"}}, {"dedup": "yes"}, {"models": {}}])

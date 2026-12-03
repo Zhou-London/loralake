@@ -1,5 +1,5 @@
 from abc import ABC, abstractmethod
-from collections.abc import AsyncIterator, Callable, Mapping
+from collections.abc import AsyncIterator, Callable, Iterable, Mapping, Sequence
 from dataclasses import dataclass, field
 from typing import ClassVar
 
@@ -40,6 +40,7 @@ class Post:
     file_size: int | None = None
     source_url: str = ""
     created_at: str = ""
+    parent_id: int | None = None
 
     @property
     def key(self) -> str:
@@ -57,7 +58,7 @@ class Post:
             "site": self.site, "id": self.id, "md5": self.md5, "file_url": self.file_url, "file_ext": self.file_ext,
             "width": saved_size[0], "height": saved_size[1], "rating": self.rating, "score": self.score,
             "tags": self.tags, "file_size": self.file_size, "source_url": self.source_url,
-            "created_at": self.created_at, "file": saved_file, "via": via,
+            "created_at": self.created_at, "file": saved_file, "via": via, "parent_id": self.parent_id,
         }
 
 
@@ -200,7 +201,15 @@ class Booru(ABC):
     async def search_tags(self, text: str, limit: int) -> list[TagInfo]: ...
 
     @abstractmethod
+    async def parents_of(self, post_ids: Sequence[int]) -> dict[int, int | None]: ...
+
+    @abstractmethod
     async def plan_query(self, tags: str, include: frozenset[str], exclude: frozenset[str]) -> Query: ...
+
+    async def parents_not_yet_recorded(self, records: Iterable[Record]) -> dict[str, int | None]:
+        unrecorded = [record for record in records if record.site == self.name and not record.parent_is_recorded]
+        parent_of = await self.parents_of([record.id for record in unrecorded]) if unrecorded else {}
+        return {record.key: parent_of[record.id] for record in unrecorded if record.id in parent_of}
 
     async def estimate(self, query: Query) -> tuple[Estimate, Prefetched]:
         post_count = await self.count(query.server_tags)

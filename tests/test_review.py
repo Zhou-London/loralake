@@ -11,7 +11,7 @@ from PIL import Image
 
 from loralake.core.dataset import METADATA_FILE, available_records
 from loralake.preprocess.curation import Curation
-from loralake.preprocess.dedup import DEFAULT_THRESHOLD, deduplicate
+from loralake.preprocess.dedup import deduplicate
 from loralake.preprocess.review import ReviewServer, ReviewSession, bind_to_first_free_port
 
 ANY_FREE_PORT = 0
@@ -32,10 +32,11 @@ def server(tmp_path: Path) -> Iterator[ReviewServer]:
         for post_id, seed in ((1, 1), (2, 2), (3, 1)):
             _noise_image(dataset_dir / f"danbooru_{post_id}.webp", seed)
             metadata.write(json.dumps({"site": "danbooru", "id": post_id, "file": f"danbooru_{post_id}.webp",
-                                       "width": 64, "height": 96, "tags": {"general": ["1girl"]}}) + "\n")
+                                       "width": 64, "height": 96, "tags": {"general": ["1girl"]},
+                                       "parent_id": 1 if post_id == 2 else None}) + "\n")
     records = available_records(dataset_dir)
     curation = Curation.load(dataset_dir)
-    dedup = deduplicate(dataset_dir, records, curation.confirmed_pairs, curation.dropped_keys, DEFAULT_THRESHOLD)
+    dedup = deduplicate(dataset_dir, records, curation.confirmed_pairs, curation.dropped_keys)
     session = ReviewSession(dataset_dir, records, dedup, curation, tmp_path / "thumbnails")
     review_server = bind_to_first_free_port(ANY_FREE_PORT, session)
     threading.Thread(target=review_server.serve_forever, daemon=True).start()
@@ -58,6 +59,15 @@ def _post(server: ReviewServer, path: str, body: object) -> dict[str, object]:
 
 def test_identical_images_are_removed_before_review(server: ReviewServer) -> None:
     assert sorted(server.session.records) == ["danbooru_1", "danbooru_2"]
+
+
+def test_groups_say_why_they_were_grouped_until_confirmed(server: ReviewServer) -> None:
+    page = server.session.page_data()
+    assert page["groups"] == [{"keys": ["danbooru_1", "danbooru_2"], "why": ["父子帖"], "confirmed": False}]
+    assert len(server.session.unsettled_groups) == 1
+    assert _post(server, "/api/confirm", {"group": 0}) == {"ok": True}
+    assert server.session.page_data()["groups"][0]["confirmed"]
+    assert server.session.unsettled_groups == []
 
 
 def test_the_page_and_images_are_served(server: ReviewServer) -> None:

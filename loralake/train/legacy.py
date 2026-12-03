@@ -2,7 +2,6 @@ from collections.abc import Mapping
 
 REMOVED_SETTINGS = frozenset({"checkpoint_every_minutes"})
 STEP_SETTING_THAT_REPLACED = {"epochs": "steps", "save_every_epochs": "save_every_steps"}
-DEDUP_THRESHOLD_BEFORE_IT_WAS_CONFIGURABLE = 10
 
 
 def without_removed_settings(settings: Mapping[str, object]) -> dict[str, object]:

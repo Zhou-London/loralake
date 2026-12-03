@@ -5,7 +5,7 @@ from pathlib import Path
 
 from ..core.dataset import Record
 from .curation import Curation
-from .dedup import DEFAULT_THRESHOLD, DedupResult, deduplicate
+from .dedup import DedupResult, deduplicate
 from .tags import TagSet
 
 
@@ -13,7 +13,6 @@ from .tags import TagSet
 class SelectOptions:
     exclude_images: TagSet = frozenset()
     dedup: bool = True
-    dedup_threshold: int = DEFAULT_THRESHOLD
 
 
 @dataclass(frozen=True)
@@ -34,8 +33,7 @@ def select_and_dedup(dataset_dir: Path, records: Iterable[Record], options: Sele
 
     dedup = None
     if options.dedup and candidates:
-        dedup = deduplicate(dataset_dir, candidates, curation.confirmed_pairs, curation.dropped_keys,
-                            options.dedup_threshold)
+        dedup = deduplicate(dataset_dir, candidates, curation.confirmed_pairs, curation.dropped_keys)
         candidates = dedup.records
     kept = [record for record in candidates if record.key not in curation.dropped_keys]
     return Selection(

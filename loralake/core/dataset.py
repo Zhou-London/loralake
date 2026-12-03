@@ -1,11 +1,12 @@
 import json
 import re
-from collections.abc import Iterator
+from collections.abc import Iterator, Mapping
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Literal, Required, Self, TypedDict
 
 from .errors import LoralakeError
+from .jsonio import parse_json
 
 METADATA_FILE = "metadata.jsonl"
 TAG_CATEGORIES = ("artist", "copyright", "character", "general", "meta")
@@ -36,6 +37,7 @@ class RecordJson(TypedDict, total=False):
     created_at: str
     file: str
     via: DownloadSource
+    parent_id: int | None
 
 
 def dataset_name(tags: str) -> str:
@@ -60,6 +62,8 @@ class Record:
     width: int = 0
     height: int = 0
     tags: TagsByCategory = field(default_factory=dict)
+    parent_id: int | None = None
+    parent_is_recorded: bool = False
 
     @property
     def key(self) -> str:
@@ -85,19 +89,36 @@ class Record:
             width=data.get("width") or 0,
             height=data.get("height") or 0,
             tags=data.get("tags") or {},
+            parent_id=data.get("parent_id"),
+            parent_is_recorded="parent_id" in data,
         )
 
 
-def read_records(dataset_dir: Path) -> Iterator[Record]:
+def _read_parsed_lines(dataset_dir: Path) -> Iterator[tuple[RecordJson, Record]]:
     path = dataset_dir / METADATA_FILE
     if not path.exists():
         return
     with path.open(encoding="utf-8") as f:
         for line in f:
             try:
-                yield Record.from_json(json.loads(line))
-            except (ValueError, KeyError, TypeError):
+                data = parse_json(line, RecordJson)
+                yield data, Record.from_json(data)
+            except (ValueError, KeyError, TypeError, AttributeError):
                 continue
+
+
+def read_records(dataset_dir: Path) -> Iterator[Record]:
+    for _, record in _read_parsed_lines(dataset_dir):
+        yield record
+
+
+def record_parents(dataset_dir: Path, parent_of: Mapping[str, int | None]) -> None:
+    latest = {record.key: data for data, record in _read_parsed_lines(dataset_dir)}
+    with (dataset_dir / METADATA_FILE).open("a", encoding="utf-8") as metadata:
+        for key, parent_id in parent_of.items():
+            if key in latest:
+                updated: RecordJson = {**latest[key], "parent_id": parent_id}
+                metadata.write(json.dumps(updated, ensure_ascii=False) + "\n")
 
 
 def available_records(dataset_dir: Path) -> list[Record]:

@@ -15,7 +15,7 @@ from ..core.dataset import Record, TagsByCategory
 from ..core.files import replaced_atomically
 from ..core.images import has_transparency
 from .curation import Curation, normalize_tags
-from .dedup import DedupResult, ReviewGroup
+from .dedup import DedupResult, Relation, ReviewGroup
 
 DEFAULT_PORT = 8765
 PORT_ATTEMPTS = 10
@@ -35,6 +35,8 @@ TAGS_THAT_HELP_CHOOSING_BETWEEN_DUPLICATES = (
     "variant_set", "revision", "md5_mismatch", "downscaled", "resized", "jpeg_artifacts",
 )
 POST_URLS = {"danbooru": "https://danbooru.donmai.us/posts/{id}"}
+WHY_GROUPED = {Relation.SAME_PARENT_POST: "父子帖", Relation.SIMILAR_HASH: "画面几乎相同",
+               Relation.SIMILAR_FEATURES: "画面相似"}
 
 type JsonObject = dict[str, object]
 type RequestBody = Mapping[str, object]
@@ -55,6 +57,7 @@ class ImageJson(TypedDict):
 
 class GroupJson(TypedDict):
     keys: list[str]
+    why: list[str]
     confirmed: bool
 
 
@@ -121,7 +124,8 @@ class ReviewSession:
         return {
             "dataset": self.dataset_dir.name,
             "images": [self._image(record) for record in newest_first],
-            "groups": [{"keys": group.keys, "confirmed": self.curation.has_confirmed(group.pairs)}
+            "groups": [{"keys": group.keys, "confirmed": self.curation.has_confirmed(group.pairs),
+                        "why": [reason for relation, reason in WHY_GROUPED.items() if relation in group.relations]}
                        for group in self.groups],
             "infoTags": TAGS_THAT_HELP_CHOOSING_BETWEEN_DUPLICATES,
         }

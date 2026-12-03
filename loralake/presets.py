@@ -8,7 +8,6 @@ import yaml
 from .core.config import DATA_ROOT, REPO_ROOT
 from .core.errors import LoralakeError
 from .preprocess.anima import AnimaCaptionOptions
-from .preprocess.dedup import MAX_THRESHOLD
 from .preprocess.selection import SelectOptions
 from .preprocess.tags import TagSet, canonical_tags
 from .train.legacy import epoch_settings_in, without_removed_settings
@@ -23,6 +22,7 @@ PRESET_SUFFIXES = (".yaml", ".yml")
 PREPROCESS_SECTION = "preprocess"
 TRAIN_SECTION = "train"
 SECTIONS = (PREPROCESS_SECTION, TRAIN_SECTION)
+PREPROCESS_SETTINGS_NO_LONGER_USED = frozenset({"dedup_threshold"})
 
 type Values = Mapping[str, object]
 type Coercion = Callable[[object, str], object]
@@ -201,12 +201,11 @@ def _owned_by(options: "DataclassInstance", values: Values) -> dict[str, object]
 
 
 def _parse_preprocess(values: Values) -> tuple[SelectOptions, AnimaCaptionOptions]:
+    values = {key: value for key, value in values.items() if key not in PREPROCESS_SETTINGS_NO_LONGER_USED}
     select_defaults, caption_defaults = SelectOptions(), AnimaCaptionOptions()
     _check_keys(values, _field_names(select_defaults) | _field_names(caption_defaults), PREPROCESS_SECTION)
-    select = apply_options(select_defaults, _owned_by(select_defaults, values), PREPROCESS_SECTION)
-    if not 0 <= select.dedup_threshold <= MAX_THRESHOLD:
-        raise PresetError(f"{PREPROCESS_SECTION}.dedup_threshold 应在 0～{MAX_THRESHOLD} 之间")
-    return select, apply_options(caption_defaults, _owned_by(caption_defaults, values), PREPROCESS_SECTION)
+    return (apply_options(select_defaults, _owned_by(select_defaults, values), PREPROCESS_SECTION),
+            apply_options(caption_defaults, _owned_by(caption_defaults, values), PREPROCESS_SECTION))
 
 
 def _parse_train(values: Values) -> TrainSettings:

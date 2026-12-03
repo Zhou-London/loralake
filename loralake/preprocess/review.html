@@ -86,6 +86,8 @@
   .group { display: flex; gap: 12px; align-items: stretch; background: var(--pane); border: 1px solid var(--line);
            border-radius: 10px; padding: 12px; margin-bottom: 12px; transition: opacity .3s; }
   .group .members { flex: 1; display: flex; flex-wrap: wrap; gap: 12px; }
+  .group .why { flex-basis: 100%; display: flex; gap: 6px; color: var(--muted); font-size: 12px; }
+  .group .why span { background: var(--bg); border-radius: 4px; padding: 0 6px; }
   .group figure { margin: 0; width: calc(var(--cell) * 1.7); }
   .group .tile { height: calc(var(--cell) * 2); }
   .group figcaption { padding-top: 5px; color: var(--muted); font-variant-numeric: tabular-nums; }
@@ -362,7 +364,7 @@ function groupCard(g, index) {
   const best = Math.max(...g.keys.map(k => images.get(k).w * images.get(k).h));
   const confirm = el("button", {class: "confirm", "data-group": index});
   const card = el("section", {class: "group", "data-group": index},
-    el("div", {class: "members"}, g.keys.map(key => {
+    el("div", {class: "members"}, el("div", {class: "why"}, g.why.map(reason => el("span", {}, reason))), g.keys.map(key => {
       const img = images.get(key);
       const info = DATA.infoTags.filter(t => tagSet(img).has(t));
       return el("figure", {},

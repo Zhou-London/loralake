@@ -107,7 +107,7 @@ docker compose exec loralake bash     # 进入容器，在里面运行 llk -t mi
 ├── derived/<数据集>/     可以随时重新生成的内容：训练视图和 latent 缓存（anima/）、整理页面的缩略图
 ├── output/<名字>/        训练输出
 ├── models/              install_models.sh 下载的模型（用 ComfyUI 的模型时没有）
-└── .cache/              HF 镜像索引
+└── .cache/              HF 镜像索引、查重模型
 ```
 
 ### config
@@ -176,9 +176,10 @@ Danbooru 每次搜索能带的 tag 数有限（Member 账号 2 个，`id:`、`ra
 datasets/<tag>/
 ├── danbooru_<id>.webp     图片
 ├── danbooru_<id>.txt      原始 tag 列表
-├── metadata.jsonl         每张图的元数据（tag、评级、尺寸、来源 mirror/cdn 等）
+├── metadata.jsonl         每张图的元数据（tag、评级、尺寸、父帖、来源 mirror/cdn 等）
 ├── review.json            llk --review 的整理结果（整理过才有，见下文）
-└── .dedup_cache.json      查重的哈希缓存（查过重才有，可以删除）
+├── .dedup_cache.json      查重的哈希缓存（查过重才有，可以删除）
+└── .dedup_embeddings.npz  查重的画面特征缓存（--review 过才有，可以删除）
 ```
 
 中断或有失败时重新运行同一命令即可继续，已下载的会跳过。有失败项时退出码为 2。
@@ -189,18 +190,25 @@ datasets/<tag>/
 llk --review hatsune_miku
 ```
 
-在本机启动一个页面（默认 <http://localhost:8765/>，端口被占用时自动顺延，也可用 `--port` 指定），WSL 下直接用 Windows 的浏览器打开。这一步只针对数据集本身，与模型无关，在预处理之前做（预设里只用到 `dedup_threshold`，可用 `-c` 选择）；修改实时保存到 `datasets/<tag>/review.json`，之后的预处理和训练都会先应用它。完成后在终端按 Ctrl+C 退出。
+在本机启动一个页面（默认 <http://localhost:8765/>，端口被占用时自动顺延，也可用 `--port` 指定），WSL 下直接用 Windows 的浏览器打开。这一步只针对数据集本身，与训练的模型和预设无关，在预处理之前做；修改实时保存到 `datasets/<tag>/review.json`，之后的预处理和训练都会先应用它。完成后在终端按 Ctrl+C 退出。
 
 - **图片**：浏览全部图片。搜索框按 tag 筛选（空格分隔多个，`-tag` 排除，支持 `*` 通配和帖子 id），顶部可切换全部 / 保留 / 丢弃 / 已改。
-- **重复**：逐组比较疑似重复的图片，丢弃不要的后点「确认」（或按 Enter）。分辨率最高的一张加粗，下方列出 `textless version`、`watermark` 等有助于判断的 tag。
+- **重复**：逐组比较疑似重复的图片，丢弃不要的后点「确认」（或按 Enter）。每组上方标出归到一起的原因（父子帖 / 画面几乎相同 / 画面相似），分辨率最高的一张加粗，下方列出 `textless version`、`watermark` 等有助于判断的 tag。
 - **选中**：单击选中，Ctrl 单击多选，Shift 单击或 Shift+方向键连选，Ctrl+A 全选当前筛选结果。右侧面板显示选中图片的 tag：单击 tag 搜索同 tag 的图片，× 删除，输入框添加（可用 `artist:`、`character:` 等前缀指定类别）；多选时对所有选中图片生效，只有部分图片有的 tag 显示数量，点 + 补全到全部。
 - **丢弃**：按 D（或 Delete）、点面板上的按钮或缩略图右上角的按钮，丢弃 / 恢复选中的图片。单张时丢弃后自动跳到下一张。
 - **大图**：双击或按空格查看原图，方向键切换，Esc 关闭。
 
 去重分两步。Danbooru 上同一张插画常常有好几份：不同尺寸的重传、去字版、加了 logo 或标题的封面、表情差分、去背景版等，重复的图会让 LoRA 过拟合到那几张构图上。
 
-1. **自动去除**：感知哈希（pHash）相近、宽高比相同，并且缩小后逐块比较几乎没有差别的图片，视为同一张图（缩放、重新编码、轻微调色），只保留像素最多的一张。这一步只处理非常确定的情况，页面上不显示被去除的图。
-2. **人工确认**：其余相近的图片（去字版、加 logo 或签名、表情差分、去背景、裁切等）按组列出，确认前全部保留。这一步宁可多列，会有一些只是构图相似的图，点「确认」跳过即可；嫌多或嫌少可以调预设的 `dedup_threshold`。预处理和训练时会提示待确认的组数。只剩一张没丢弃的组自动算作已确认；新下载的图片和已确认的图片相近时，所在的组会重新变成待确认。
+1. **自动去除**：256 位感知哈希（pHash）相近、宽高比相同，并且缩小后逐块比较几乎没有差别的图片，视为同一张图（缩放、重新编码、轻微调色），只保留像素最多的一张。这一步只处理非常确定的情况，页面上不显示被去除的图。
+2. **人工确认**：其余有关联的图片按组列出，确认前全部保留。归组有三个依据，任何一个成立就归到一组：
+   - **父子帖**：Danbooru 上挂在同一个父帖下的帖子（差分、去字版、裁切、同一套图）。下载时记在 `metadata.jsonl` 里，旧数据集第一次 `--review` 时会向 Danbooru 补查一次。
+   - **画面几乎相同**：pHash 距离在 80 以内（共 256 位），如加了 logo 或签名、表情差分、去背景。
+   - **画面相似**：用拷贝检测模型 [SSCD](https://github.com/facebookresearch/sscd-copy-detection)（`sscd_disc_large`）提取特征，找出哈希认不出、Danbooru 上也没挂父子帖的裁切、重新排版和改动较大的版本。同一个画师的图彼此本来就像，所以比的不是相似度本身，而是它比两张图各自「第 10 像的图」高出多少；两张图各自已有父子帖亲属时，不会只因为画面相似被并成一组。
+
+   父子帖不一定是重复（也可能是同一套图里的不同图），画面相似也会列出少量只是模板或构图相同的图，点「确认」跳过即可。预处理和训练时会提示待确认的组数。只剩一张没丢弃的组自动算作已确认；新下载的图片和已确认的图片有关联时，所在的组会重新变成待确认。
+
+画面特征只在 `--review` 时提取（有显卡用显卡，几百张图十秒左右；显存不够或没有显卡时改用 CPU，要慢不少），结果缓存在数据集目录里，预处理和训练只读缓存。模型约 178MB，第一次用到时下载到 `.cache/sscd/`。查不到父子帖、下载不了模型或环境里没有 PyTorch 时会给出提示，然后按剩下的依据查重。训练用哪些图只取决于自动去除和你在页面上丢弃的图，待确认的组不影响训练。
 
 改过的 tag 会替换 `metadata.jsonl` 里的 tag，参与预处理的 `exclude_images` 判断和 caption 生成；在面板上点「还原 tag」恢复原样。缩略图缓存在 `derived/<tag>/.thumbs/`。
 
@@ -320,7 +328,6 @@ preprocess:
   trigger: ""
   exclude_images: []     # 带这些 tag 的图片不参与训练，如 [ai-generated, lowres, sketch]
   dedup: true             # 去重（自动去除像素相同的图片）
-  dedup_threshold: 16     # 疑似重复的 pHash 距离上限（0～64），越大 --review 里列出的组越多；自动去除基本不受影响
   remove_tags: []         # 从 caption 中去掉的 tag
   prefix_tags: []         # 加在 caption 前面的 tag（在触发词之后）
   meta_tags: [highres, absurdres, incredibly_absurdres, lowres, official_art, anime_screenshot,
@@ -419,8 +426,8 @@ loralake/
 ├── presets.py     预设的读取和类型检查，命令行选项对预设的覆盖
 ├── core/          公共部分：config、错误类型和退出码、终端输出、数据集记录、HTTP 请求、文件工具、后台队列
 ├── download/      -s / -d：Danbooru API（booru/）、HF 镜像（mirror）、下载器（downloader）
-├── preprocess/    --review / -p：整理结果（curation）、去重（dedup）、选图（selection）、
-│                  caption（anima）、训练视图（views）、整理页面的服务（review）
+├── preprocess/    --review / -p：整理结果（curation）、去重（dedup，用到哈希 fingerprint 和画面特征 lookalike）、
+│                  选图（selection）、caption（anima）、训练视图（views）、整理页面的服务（review）
 ├── train/         -t / -r：训练过程和 NaN 重试（session）、训练输出目录里的路径（layout）、
 │                  diffusion-pipe 的进程和文件（diffpipe）、它的输出格式（logparse）、进度显示（progress）、
 │                  训练进程里的 NaN 检查（guard）、预览图（preview、sample）、分桶（buckets）、

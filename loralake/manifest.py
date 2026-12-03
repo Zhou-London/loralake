@@ -12,11 +12,7 @@ from .presets import Preset, PresetError, apply_options
 from .train import diffpipe
 from .train.buckets import BucketPlan
 from .train.layout import RunLayout
-from .train.legacy import (
-    DEDUP_THRESHOLD_BEFORE_IT_WAS_CONFIGURABLE,
-    with_epochs_converted_to_steps,
-    without_removed_settings,
-)
+from .train.legacy import with_epochs_converted_to_steps, without_removed_settings
 from .train.models import AnimaModels
 from .train.settings import TrainSettings
 
@@ -70,7 +66,7 @@ def write_manifest(layout: RunLayout, dataset_dir: Path, images: int, preset: Pr
         "dataset": str(dataset_dir),
         "images": images,
         "exclude_images": sorted(preset.select.exclude_images),
-        "dedup": preset.select.dedup_threshold if preset.select.dedup else None,
+        "dedup": preset.select.dedup,
         "caption": _as_json(preset.caption, dict[str, object]),
         "settings": _as_json(preset.train, dict[str, object]),
         "buckets": _as_json(buckets, BucketsJson),
@@ -93,15 +89,12 @@ class RecordedRun:
 
 
 def _recorded_select(manifest: ManifestJson) -> SelectOptions:
-    exclude_images = frozenset(manifest["exclude_images"])
     dedup = manifest.get("dedup")
-    if dedup is None or dedup is False:
-        return SelectOptions(exclude_images, dedup=False)
-    if dedup is True:
-        return SelectOptions(exclude_images, dedup_threshold=DEDUP_THRESHOLD_BEFORE_IT_WAS_CONFIGURABLE)
-    if not isinstance(dedup, int):
+    if dedup is not None and not isinstance(dedup, int):
         raise TypeError(f"dedup 的值 {dedup!r} 无效")
-    return SelectOptions(exclude_images, dedup_threshold=dedup)
+    # 以前开启去重时记的是 pHash 距离上限（可以是 0），关闭时记 null
+    was_on = dedup is not None and dedup is not False
+    return SelectOptions(frozenset(manifest["exclude_images"]), dedup=was_on)
 
 
 def _recorded_settings(manifest: ManifestJson) -> TrainSettings:

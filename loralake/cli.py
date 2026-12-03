@@ -200,7 +200,7 @@ def main(
         return download(DownloadRequest(tags, _tags(include) or frozenset(), _tags(exclude) or frozenset(),
                                         output, limit, workers, use_mirror, assume_yes=yes), config)
     if review_dataset:
-        return review(review_dataset, port, _load_preset(preset_name).select.dedup_threshold, config)
+        return review(review_dataset, port, config)
     if dataset := preprocess_dataset or train_dataset:
         overrides = PresetOverrides(
             exclude_images=_tags(exclude_images), dedup=dedup,

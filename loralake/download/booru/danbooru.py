@@ -1,3 +1,4 @@
+from collections.abc import Sequence
 from typing import Required, TypedDict
 
 from ...core.net import QueryParams
@@ -7,8 +8,11 @@ DEFAULT_TAG_LIMIT = 2
 FREE_METATAGS = ("id:", "rating:")
 CATEGORY_NAMES = {0: "general", 1: "artist", 3: "copyright", 4: "character", 5: "meta"}
 RATING_NAMES = {"g": "general", "s": "sensitive", "q": "questionable", "e": "explicit"}
-POST_FIELDS = ("id,md5,file_url,file_ext,file_size,image_width,image_height,rating,score,source,created_at,"
+POST_FIELDS = ("id,md5,file_url,file_ext,file_size,image_width,image_height,rating,score,source,created_at,parent_id,"
                "tag_string_artist,tag_string_character,tag_string_copyright,tag_string_general,tag_string_meta")
+PARENT_FIELDS = "id,parent_id"
+INCLUDING_DELETED_POSTS = "status:any"
+IDS_PER_REQUEST = 100
 TAG_FIELDS = "name,post_count,category"
 
 
@@ -24,6 +28,7 @@ class PostJson(TypedDict, total=False):
     score: int | None
     source: str | None
     created_at: str | None
+    parent_id: int | None
     tag_string_artist: str | None
     tag_string_character: str | None
     tag_string_copyright: str | None
@@ -136,6 +141,15 @@ class Danbooru(Booru):
             posts += self._parse_posts(items, query)
         return Sample(raw_count, posts)
 
+    async def parents_of(self, post_ids: Sequence[int]) -> dict[int, int | None]:
+        parents: dict[int, int | None] = {}
+        for start in range(0, len(post_ids), IDS_PER_REQUEST):
+            ids = ",".join(map(str, post_ids[start:start + IDS_PER_REQUEST]))
+            items = await self._get("posts.json", {"tags": f"id:{ids} {INCLUDING_DELETED_POSTS}",
+                                                   "limit": self.page_size, "only": PARENT_FIELDS}, list[PostJson])
+            parents.update({item["id"]: item.get("parent_id") for item in items})
+        return parents
+
     async def search_tags(self, text: str, limit: int) -> list[TagInfo]:
         found: dict[str, TagInfo] = {}
 
@@ -202,4 +216,5 @@ class Danbooru(Booru):
             file_size=item.get("file_size"),
             source_url=item.get("source") or "",
             created_at=item.get("created_at") or "",
+            parent_id=item.get("parent_id"),
         )
