@@ -11,6 +11,8 @@ FROM ubuntu:24.04
 ARG TORCH_INDEX=https://download.pytorch.org/whl/cu130
 
 # CUDA_HOME：deepspeed 在 import 时要找 nvcc，用 pip 装的 nvidia-cuda-nvcc，不需要几个 GB 的 CUDA devel 镜像
+# TRITON_PTXAS_PATH：triton 自带的 ptxas 是 CUDA 12.8 的，不认识 B300（sm_103），compile = true 时会编译失败；
+# 改用 nvidia-cuda-nvcc 里 CUDA 13.0 的 ptxas
 ENV DEBIAN_FRONTEND=noninteractive \
     LANG=C.UTF-8 \
     PYTHONUNBUFFERED=1 \
@@ -18,7 +20,8 @@ ENV DEBIAN_FRONTEND=noninteractive \
     VIRTUAL_ENV=/opt/venv \
     PATH=/opt/venv/bin:$PATH \
     UV_LINK_MODE=copy \
-    CUDA_HOME=/opt/venv/lib/python3.12/site-packages/nvidia/cu13
+    CUDA_HOME=/opt/venv/lib/python3.12/site-packages/nvidia/cu13 \
+    TRITON_PTXAS_PATH=/opt/venv/lib/python3.12/site-packages/nvidia/cu13/bin/ptxas
 
 # build-essential 和 python3.12-dev：triton 运行时要编译小段 C 代码；没有 wheel 的依赖（deepspeed）也要编译
 RUN apt-get update \
