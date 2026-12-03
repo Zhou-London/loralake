@@ -39,6 +39,7 @@ class ManifestJson(TypedDict, total=False):
     images: int
     exclude_images: Required[list[str]]
     dedup: int | bool | None
+    add_missing_tags: bool
     caption: Required[dict[str, object]]
     settings: Required[dict[str, object]]
     buckets: Required[BucketsJson]
@@ -67,6 +68,7 @@ def write_manifest(layout: RunLayout, dataset_dir: Path, images: int, preset: Pr
         "images": images,
         "exclude_images": sorted(preset.select.exclude_images),
         "dedup": preset.select.dedup,
+        "add_missing_tags": preset.select.add_missing_tags,
         "caption": _as_json(preset.caption, dict[str, object]),
         "settings": _as_json(preset.train, dict[str, object]),
         "buckets": _as_json(buckets, BucketsJson),
@@ -94,7 +96,8 @@ def _recorded_select(manifest: ManifestJson) -> SelectOptions:
         raise TypeError(f"dedup 的值 {dedup!r} 无效")
     # 以前开启去重时记的是 pHash 距离上限（可以是 0），关闭时记 null
     was_on = dedup is not None and dedup is not False
-    return SelectOptions(frozenset(manifest["exclude_images"]), dedup=was_on)
+    return SelectOptions(frozenset(manifest["exclude_images"]), dedup=was_on,
+                         add_missing_tags=manifest.get("add_missing_tags", False))
 
 
 def _recorded_settings(manifest: ManifestJson) -> TrainSettings:

@@ -30,7 +30,7 @@ llk = "loralake.cli:app"
 include = ["loralake*"]
 
 [tool.setuptools.package-data]
-loralake = ["preprocess/*.html"]
+loralake = ["preprocess/review_page/*", "preprocess/review_page/steps/*"]
 
 [tool.mypy]
 strict = true

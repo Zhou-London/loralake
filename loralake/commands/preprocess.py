@@ -27,6 +27,9 @@ def _print_selection(dataset_dir: Path, available: int, selection: Selection) ->
         console.print(f"排除 {selection.excluded_count:,} 张（命中 {hits}）")
     if selection.dropped_count or selection.edited_count:
         console.print(f"人工整理: 丢弃 {selection.dropped_count:,} 张，改过 tag 的 {selection.edited_count:,} 张")
+    if selection.images_without_predicted_tags:
+        console.print(f"[yellow]{selection.images_without_predicted_tags:,} 张还没有补标，caption 里只有原来的 tag: "
+                      f"llk --review {dataset_dir.name}")
     if (dedup := selection.dedup) is None:
         return
     if dedup.auto_dropped:

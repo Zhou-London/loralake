@@ -1,7 +1,7 @@
 from dataclasses import dataclass
 
 from ..core.dataset import Record
-from .tags import TagSet, is_count_tag, readable_tag
+from .tags import TAGGER_CATEGORY, TagSet, is_count_tag, readable_tag
 
 ANIMA_RATINGS = {"general": "safe", "sensitive": "sensitive", "questionable": "nsfw", "explicit": "explicit"}
 ANIMA_META_TAGS = frozenset({
@@ -25,7 +25,7 @@ def anima_caption(record: Record, options: AnimaCaptionOptions = AnimaCaptionOpt
     def pick(category: str) -> list[str]:
         return [tag for tag in record.tags.get(category, []) if tag not in options.remove_tags]
 
-    general = pick("general")
+    general = [*pick("general"), *pick(TAGGER_CATEGORY)]
     leading = list(options.prefix_tags)
     leading += [readable_tag(tag) for tag in pick("meta") if tag in options.meta_tags]
     if options.include_year and record.year:

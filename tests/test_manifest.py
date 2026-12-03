@@ -45,6 +45,15 @@ def test_a_run_without_dedup_stays_without_dedup(tmp_path: Path) -> None:
     assert not recorded.preset.select.dedup
 
 
+def test_runs_started_before_missing_tags_were_added_stay_without_them(tmp_path: Path) -> None:
+    layout = _written(tmp_path, Preset())
+    assert read_manifest(layout).preset.select.add_missing_tags
+    manifest = json.loads(layout.manifest.read_text(encoding="utf-8"))
+    del manifest["add_missing_tags"]
+    layout.manifest.write_text(json.dumps(manifest), encoding="utf-8")
+    assert not read_manifest(layout).preset.select.add_missing_tags
+
+
 def test_runs_started_before_training_by_steps_keep_their_length(tmp_path: Path) -> None:
     layout = _written(tmp_path, Preset())
     settings = json.loads(layout.manifest.read_text(encoding="utf-8"))["settings"]

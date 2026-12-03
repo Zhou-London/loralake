@@ -1,8 +1,12 @@
 import asyncio
+import hashlib
+import os
 import random
 import re
 import time
-from collections.abc import Mapping
+from collections.abc import Callable, Iterator, Mapping
+from dataclasses import dataclass
+from pathlib import Path
 from urllib.parse import urlsplit
 
 import httpx
@@ -22,12 +26,22 @@ REQUEST_TIMEOUT = 30.0
 CONNECT_TIMEOUT = 15.0
 MAX_CONNECTIONS = 64
 MAX_KEEPALIVE_CONNECTIONS = 32
+DOWNLOAD_CHUNK_SIZE = 1 << 20
+DOWNLOAD_TIMEOUT = 60.0
+UNFINISHED_DOWNLOAD_SUFFIX = ".part"
 
 type QueryParams = Mapping[str, str | int]
+type Progress = Callable[[int, int], None]
 
 
 class RequestError(LoralakeError):
     pass
+
+
+@dataclass(frozen=True)
+class RemoteFile:
+    url: str
+    sha256: str
 
 
 def backoff_delay(attempt: int, cap: float = MAX_BACKOFF) -> float:
@@ -119,3 +133,41 @@ async def request(client: httpx.AsyncClient, method: str, url: str, *, params: Q
             continue
         return response
     raise RequestError(f"{method} {url} 失败: {last_error!r}")
+
+
+def _chunks_of(file: Path) -> Iterator[bytes]:
+    if file.exists():
+        with file.open("rb") as content:
+            while chunk := content.read(DOWNLOAD_CHUNK_SIZE):
+                yield chunk
+
+
+async def download_verified(client: httpx.AsyncClient, remote: RemoteFile, target: Path,
+                            on_progress: Progress) -> None:
+    target.parent.mkdir(parents=True, exist_ok=True)
+    unfinished = target.with_name(f"{target.name}{UNFINISHED_DOWNLOAD_SUFFIX}")
+    digest = hashlib.sha256()
+    already_downloaded = 0
+    for chunk in _chunks_of(unfinished):
+        digest.update(chunk)
+        already_downloaded += len(chunk)
+    the_rest = {"Range": f"bytes={already_downloaded}-"} if already_downloaded else {}
+    try:
+        async with client.stream("GET", remote.url, headers=the_rest, timeout=DOWNLOAD_TIMEOUT) as response:
+            if response.status_code != httpx.codes.REQUESTED_RANGE_NOT_SATISFIABLE:
+                response.raise_for_status()
+                if response.status_code != httpx.codes.PARTIAL_CONTENT:
+                    digest, already_downloaded = hashlib.sha256(), 0
+                total = already_downloaded + int(response.headers.get("Content-Length") or 0)
+                with unfinished.open("ab" if already_downloaded else "wb") as file:
+                    async for chunk in response.aiter_bytes(DOWNLOAD_CHUNK_SIZE):
+                        file.write(chunk)
+                        digest.update(chunk)
+                        on_progress(file.tell(), total)
+        if digest.hexdigest() != remote.sha256:
+            unfinished.unlink()
+            raise RequestError(f"下载到的 {target.name} 校验值不对，已丢弃", hint="重新运行会重新下载")
+        os.replace(unfinished, target)
+    except (httpx.HTTPError, OSError) as e:
+        raise RequestError(f"{target.name} 下载失败: {e!r}",
+                           hint=f"重新运行会从断点继续；也可以手动下载 {remote.url} 放到 {target}") from e

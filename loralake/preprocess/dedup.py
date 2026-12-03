@@ -39,8 +39,12 @@ class ReviewGroup:
 @dataclass(frozen=True)
 class DedupResult:
     records: list[Record]
-    auto_dropped: frozenset[str]
+    kept_instead_of: dict[str, str]
     groups: list[ReviewGroup]
+
+    @property
+    def auto_dropped(self) -> frozenset[str]:
+        return frozenset(self.kept_instead_of)
 
     @property
     def pending(self) -> list[ReviewGroup]:
@@ -168,9 +172,9 @@ def deduplicate(dataset_dir: Path, records: list[Record], confirmed_pairs: set[K
     by_key = {record.key: record for record in records}
     related = find_related_pairs(dataset_dir, records)
     keeper_of = _keepers_of_same_images(related, by_key)
-    auto_dropped = frozenset(key for key, keeper in keeper_of.items() if key != keeper)
+    kept_instead_of = {key: keeper for key, keeper in keeper_of.items() if key != keeper}
     return DedupResult(
-        records=[record for record in records if record.key not in auto_dropped],
-        auto_dropped=auto_dropped,
+        records=[record for record in records if record.key not in kept_instead_of],
+        kept_instead_of=kept_instead_of,
         groups=_review_groups(related, keeper_of, by_key, confirmed_pairs, dropped_keys),
     )

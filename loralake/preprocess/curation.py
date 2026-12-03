@@ -19,6 +19,7 @@ class ReviewJson(TypedDict, total=False):
     dropped: list[str]
     reviewed: list[list[str]]
     tags: dict[str, TagsByCategory]
+    rejected_tags: dict[str, list[str]]
 
 
 def ordered_pair(a: str, b: str) -> KeyPair:
@@ -49,6 +50,7 @@ class Curation:
     dropped_keys: set[str] = field(default_factory=set)
     confirmed_pairs: set[KeyPair] = field(default_factory=set)
     edited_tags: dict[str, TagsByCategory] = field(default_factory=dict)
+    rejected_tags: dict[str, set[str]] = field(default_factory=dict)
 
     @classmethod
     def load(cls, dataset_dir: Path) -> Self:
@@ -59,12 +61,14 @@ class Curation:
         data = parse_json(existing.read_text(encoding="utf-8"), ReviewJson)
         return cls(dropped_keys=set(data.get("dropped", [])),
                    confirmed_pairs={ordered_pair(a, b) for a, b in data.get("reviewed", [])},
-                   edited_tags={key: normalize_tags(tags) for key, tags in data.get("tags", {}).items()})
+                   edited_tags={key: normalize_tags(tags) for key, tags in data.get("tags", {}).items()},
+                   rejected_tags={key: set(tags) for key, tags in data.get("rejected_tags", {}).items()})
 
     def save(self, dataset_dir: Path) -> None:
         data: ReviewJson = {"dropped": sorted(self.dropped_keys),
                             "reviewed": sorted([a, b] for a, b in self.confirmed_pairs),
-                            "tags": dict(sorted(self.edited_tags.items()))}
+                            "tags": dict(sorted(self.edited_tags.items())),
+                            "rejected_tags": {key: sorted(tags) for key, tags in sorted(self.rejected_tags.items())}}
         write_text_atomically(dataset_dir / REVIEW_FILE, json.dumps(data, ensure_ascii=False, indent=1) + "\n")
         (dataset_dir / LEGACY_REVIEW_FILE).unlink(missing_ok=True)
 
@@ -78,6 +82,14 @@ class Curation:
             self.edited_tags.pop(original.key, None)
         else:
             self.edited_tags[original.key] = normalized
+
+    def reject_tags(self, key: str, tags: Iterable[str], rejected: bool) -> None:
+        remaining = self.rejected_tags.get(key, set()) | set(tags) if rejected else (
+            self.rejected_tags.get(key, set()) - set(tags))
+        if remaining:
+            self.rejected_tags[key] = remaining
+        else:
+            self.rejected_tags.pop(key, None)
 
     def has_confirmed(self, pairs: Iterable[KeyPair]) -> bool:
         return all(pair in self.confirmed_pairs for pair in pairs)

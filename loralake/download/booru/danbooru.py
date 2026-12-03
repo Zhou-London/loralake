@@ -14,6 +14,9 @@ PARENT_FIELDS = "id,parent_id"
 INCLUDING_DELETED_POSTS = "status:any"
 IDS_PER_REQUEST = 100
 TAG_FIELDS = "name,post_count,category"
+TAG_USE_FIELDS = "name,post_count,is_deprecated"
+ALIAS_FIELDS = "antecedent_name,consequent_name"
+TAGS_PER_REQUEST = 50
 
 
 class PostJson(TypedDict, total=False):
@@ -40,6 +43,12 @@ class TagJson(TypedDict, total=False):
     name: str | None
     category: int | None
     post_count: int | None
+    is_deprecated: bool | None
+
+
+class TagAliasJson(TypedDict):
+    antecedent_name: str
+    consequent_name: str
 
 
 class SuggestionJson(TypedDict, total=False):
@@ -149,6 +158,21 @@ class Danbooru(Booru):
                                                    "limit": self.page_size, "only": PARENT_FIELDS}, list[PostJson])
             parents.update({item["id"]: item.get("parent_id") for item in items})
         return parents
+
+    async def current_tag_names(self, tags: Sequence[str]) -> dict[str, str | None]:
+        current: dict[str, str | None] = {}
+        for start in range(0, len(tags), TAGS_PER_REQUEST):
+            batch = tags[start:start + TAGS_PER_REQUEST]
+            names = ",".join(batch)
+            found = await self._get("tags.json", {"search[name_comma]": names, "only": TAG_USE_FIELDS,
+                                                  "limit": len(batch)}, list[TagJson])
+            aliases = await self._get("tag_aliases.json", {
+                "search[antecedent_name_comma]": names, "search[status]": "active", "only": ALIAS_FIELDS,
+                "limit": len(batch)}, list[TagAliasJson])
+            in_use = {item.get("name") for item in found if item.get("post_count") and not item.get("is_deprecated")}
+            renamed_to = {alias["antecedent_name"]: alias["consequent_name"] for alias in aliases}
+            current |= {tag: tag if tag in in_use else renamed_to.get(tag) for tag in batch}
+        return current
 
     async def search_tags(self, text: str, limit: int) -> list[TagInfo]:
         found: dict[str, TagInfo] = {}

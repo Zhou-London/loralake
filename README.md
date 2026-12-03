@@ -107,7 +107,7 @@ docker compose exec loralake bash     # 进入容器，在里面运行 llk -t mi
 ├── derived/<数据集>/     可以随时重新生成的内容：训练视图和 latent 缓存（anima/）、整理页面的缩略图
 ├── output/<名字>/        训练输出
 ├── models/              install_models.sh 下载的模型（用 ComfyUI 的模型时没有）
-└── .cache/              HF 镜像索引、查重模型
+└── .cache/              HF 镜像索引、查重模型、打标模型
 ```
 
 ### config
@@ -179,7 +179,8 @@ datasets/<tag>/
 ├── metadata.jsonl         每张图的元数据（tag、评级、尺寸、父帖、来源 mirror/cdn 等）
 ├── review.json            llk --review 的整理结果（整理过才有，见下文）
 ├── .dedup_cache.json      查重的哈希缓存（查过重才有，可以删除）
-└── .dedup_embeddings.npz  查重的画面特征缓存（--review 过才有，可以删除）
+├── .dedup_embeddings.npz  查重的画面特征缓存（--review 过才有，可以删除）
+└── .tagger_cache.json     补标的预测缓存（--review 过才有，可以删除）
 ```
 
 中断或有失败时重新运行同一命令即可继续，已下载的会跳过。有失败项时退出码为 2。
@@ -192,15 +193,23 @@ llk --review hatsune_miku
 
 在本机启动一个页面（默认 <http://localhost:8765/>，端口被占用时自动顺延，也可用 `--port` 指定），WSL 下直接用 Windows 的浏览器打开。这一步只针对数据集本身，与训练的模型和预设无关，在预处理之前做；修改实时保存到 `datasets/<tag>/review.json`，之后的预处理和训练都会先应用它。完成后在终端按 Ctrl+C 退出。
 
-- **图片**：浏览全部图片。搜索框按 tag 筛选（空格分隔多个，`-tag` 排除，支持 `*` 通配和帖子 id），顶部可切换全部 / 保留 / 丢弃 / 已改。
-- **重复**：逐组比较疑似重复的图片，丢弃不要的后点「确认」（或按 Enter）。每组上方标出归到一起的原因（父子帖 / 画面几乎相同 / 画面相似），分辨率最高的一张加粗，下方列出 `textless version`、`watermark` 等有助于判断的 tag。
-- **选中**：单击选中，Ctrl 单击多选，Shift 单击或 Shift+方向键连选，Ctrl+A 全选当前筛选结果。右侧面板显示选中图片的 tag：单击 tag 搜索同 tag 的图片，× 删除，输入框添加（可用 `artist:`、`character:` 等前缀指定类别）；多选时对所有选中图片生效，只有部分图片有的 tag 显示数量，点 + 补全到全部。
+页面顶部按预处理的顺序排着三个步骤，每个步骤下面写着它现在的状态（还有几组重复待确认、补了多少个 tag、保留了多少张），点一下切换；第一次打开时停在还有事要做的那一步，之后记住上次看的步骤。每个步骤有自己的筛选和快捷键，写在步骤下面那一行。
+
+1. **去重**：逐组比较疑似重复的图片，丢弃不要的后点「确认」（或按 Enter，方向键上下在组之间跳）。每组上方标出归到一起的原因（父子帖 / 画面几乎相同 / 画面相似），分辨率最高的一张加粗，下方列出 `textless version`、`watermark` 等有助于判断的 tag。筛选里可以切到「全部」回看确认过的组，或切到「自动去除」看哪些图被当成同一张图去掉了、留下的是哪一张。
+2. **补标**：检查模型补上的 tag（见下文「补标」）。左边按出现次数列出补上的 tag，点一个，右边就是补了这个 tag 的图片，模型把握最低的排在最前，缩略图左下角是把握的百分比。不对的按 X（或点缩略图右上角的按钮）标成「不要」，再按一次恢复；整个 tag 都不想要时点「这些都不要」。不选 tag 时显示所有补过 tag 的图片和各自补了几个。这一步只显示没丢弃的图片。
+3. **图片**：浏览全部图片，筛选全部 / 保留 / 丢弃 / 改过 tag。
+
+三个步骤共用下面这些操作：
+
+- **搜索**：右上角的搜索框按 tag 筛选当前步骤里的图片（空格分隔多个，`-tag` 排除，支持 `*` 通配和帖子 id），按 `/` 跳到搜索框。
+- **选中**：单击选中，Ctrl 单击多选，Shift 单击或 Shift+方向键连选，Ctrl+A 全选当前筛选结果。
 - **丢弃**：按 D（或 Delete）、点面板上的按钮或缩略图右上角的按钮，丢弃 / 恢复选中的图片。单张时丢弃后自动跳到下一张。
+- **改 tag**：右侧面板显示选中图片的 tag。帖子的 tag 按类别分行：单击 tag 到「图片」步骤里搜索同 tag 的图片，× 删除，输入框添加（可用 `artist:`、`character:` 等前缀指定类别）。模型补的 tag 单独排在最后：× 标成「不要」（划掉后可以点 ↩ 恢复），单击跳到「补标」步骤里看这个 tag。多选时对所有选中图片生效，只有部分图片有的 tag 显示数量，点 + 补全到全部。
 - **大图**：双击或按空格查看原图，方向键切换，Esc 关闭。
 
 去重分两步。Danbooru 上同一张插画常常有好几份：不同尺寸的重传、去字版、加了 logo 或标题的封面、表情差分、去背景版等，重复的图会让 LoRA 过拟合到那几张构图上。
 
-1. **自动去除**：256 位感知哈希（pHash）相近、宽高比相同，并且缩小后逐块比较几乎没有差别的图片，视为同一张图（缩放、重新编码、轻微调色），只保留像素最多的一张。这一步只处理非常确定的情况，页面上不显示被去除的图。
+1. **自动去除**：256 位感知哈希（pHash）相近、宽高比相同，并且缩小后逐块比较几乎没有差别的图片，视为同一张图（缩放、重新编码、轻微调色），只保留像素最多的一张。这一步只处理非常确定的情况，被去除的图不参与后面的步骤，只在「去重」步骤的「自动去除」里可以回看。
 2. **人工确认**：其余有关联的图片按组列出，确认前全部保留。归组有三个依据，任何一个成立就归到一组：
    - **父子帖**：Danbooru 上挂在同一个父帖下的帖子（差分、去字版、裁切、同一套图）。下载时记在 `metadata.jsonl` 里，旧数据集第一次 `--review` 时会向 Danbooru 补查一次。
    - **画面几乎相同**：pHash 距离在 80 以内（共 256 位），如加了 logo 或签名、表情差分、去背景。
@@ -210,9 +219,22 @@ llk --review hatsune_miku
 
 画面特征只在 `--review` 时提取（有显卡用显卡，几百张图十秒左右；显存不够或没有显卡时改用 CPU，要慢不少），结果缓存在数据集目录里，预处理和训练只读缓存。模型约 178MB，第一次用到时下载到 `.cache/sscd/`。查不到父子帖、下载不了模型或环境里没有 PyTorch 时会给出提示，然后按剩下的依据查重。训练用哪些图只取决于自动去除和你在页面上丢弃的图，待确认的组不影响训练。
 
-改过的 tag 会替换 `metadata.jsonl` 里的 tag，参与预处理的 `exclude_images` 判断和 caption 生成；在面板上点「还原 tag」恢复原样。缩略图缓存在 `derived/<tag>/.thumbs/`。
+改过的 tag 会替换 `metadata.jsonl` 里的 tag，参与预处理的 `exclude_images` 判断和 caption 生成；在面板上点「还原 tag」恢复原样。模型补的 tag 不算在里面，要不要是另外记的（见下文「补标」）。缩略图缓存在 `derived/<tag>/.thumbs/`。
 
 Colab 上在同一个单元格里先运行 `from google.colab import output; output.serve_kernel_port_as_window(8765)`，再运行 `!llk --review <数据集>`，点击输出的链接打开页面；完成后中断该单元格。
+
+### 补标
+
+Danbooru 的 tag 经常漏标，漏掉的内容训练时会被当成画风学进去。`--review` 启动时用 [PixAI Tagger v1.0](https://huggingface.co/pixai-labs/pixai-tagger-v1.0) 给每张图预测一遍 tag，把模型有把握（置信度 0.5 以上）而帖子上没有的 general 类 tag 补上：
+
+- 只补，不删也不改帖子原有的 tag；角色、作品、画师、评级不用模型的结果。
+- 人数类的 tag（`1girl`、`solo`、`multiple girls` 等）不补。
+- 帖子上已经标了发色或瞳色时，不再补另一种发色、瞳色。
+- 模型的词表停在 2026 年 5 月。补上的 tag 会向 Danbooru 核对一次：之后改了名的换成现在的名字，停用的不补。
+
+补上的 tag 在页面的「补标」步骤里逐个检查，也列在右侧面板的最后一行；标成「不要」的记在 `review.json` 里，不再补到那张图上，随时可以恢复。你手动加上的 tag 不会重复补，手动删掉的帖子 tag 也不会被模型补回来。补上的 tag 在 caption 里排在原有的 general tag 之后，同样参与 `exclude_images` 和 `remove_tags`。
+
+预测只在 `--review` 时做，结果缓存在数据集目录里，预处理和训练只读缓存，还没预测过的图片会给出提示。模型约 2GB，第一次用到时下载到 `.cache/pixai_tagger/`，中断后重新运行会续传。RTX 5090 上每张图约 0.07 秒，占用显存约 2GB；没有显卡时用 CPU，会慢很多。显存不够、下载不了模型或环境里没有 PyTorch 时会给出提示，没补完的图片只用原来的 tag。预设里写 `add_missing_tags: false` 可以关掉；有这个功能之前开始的训练，续训时保持不补。
 
 ## 预处理：`-p` / `--preprocess`
 
@@ -222,7 +244,7 @@ llk -p hatsune_miku --limit 10                        # 预览 10 条
 llk -p hatsune_miku --output derived/hatsune_miku/anima   # 生成训练视图
 ```
 
-应用 `--review` 的整理结果，再按预设排除图片、去重、生成 Anima 格式的 caption。不带 `--output` 时只预览；带 `--output` 时把选中的图片以硬链接（不支持时复制）放到视图目录，并写入 caption。训练时会自动做这一步，单独运行主要是为了先看一眼 caption。
+应用 `--review` 的整理结果（包括补上的 tag），再按预设排除图片、去重、生成 Anima 格式的 caption。不带 `--output` 时只预览；带 `--output` 时把选中的图片以硬链接（不支持时复制）放到视图目录，并写入 caption。训练时会自动做这一步，单独运行主要是为了先看一眼 caption。
 
 | 选项 | 说明 |
 |---|---|
@@ -328,6 +350,7 @@ preprocess:
   trigger: ""
   exclude_images: []     # 带这些 tag 的图片不参与训练，如 [ai-generated, lowres, sketch]
   dedup: true             # 去重（自动去除像素相同的图片）
+  add_missing_tags: true  # caption 里加上 --review 时模型补的 tag
   remove_tags: []         # 从 caption 中去掉的 tag
   prefix_tags: []         # 加在 caption 前面的 tag（在触发词之后）
   meta_tags: [highres, absurdres, incredibly_absurdres, lowres, official_art, anime_screenshot,
@@ -427,7 +450,9 @@ loralake/
 ├── core/          公共部分：config、错误类型和退出码、终端输出、数据集记录、HTTP 请求、文件工具、后台队列
 ├── download/      -s / -d：Danbooru API（booru/）、HF 镜像（mirror）、下载器（downloader）
 ├── preprocess/    --review / -p：整理结果（curation）、去重（dedup，用到哈希 fingerprint 和画面特征 lookalike）、
-│                  选图（selection）、caption（anima）、训练视图（views）、整理页面的服务（review）
+│                  补标（missing_tags，用到打标模型的预测 tagger 和网络结构 tagger_model）、
+│                  选图（selection）、caption（anima）、训练视图（views）、整理页面的服务（review）和
+│                  页面本身（review_page/：每个步骤一个脚本，放在 steps/ 下）
 ├── train/         -t / -r：训练过程和 NaN 重试（session）、训练输出目录里的路径（layout）、
 │                  diffusion-pipe 的进程和文件（diffpipe）、它的输出格式（logparse）、进度显示（progress）、
 │                  训练进程里的 NaN 检查（guard）、预览图（preview、sample）、分桶（buckets）、

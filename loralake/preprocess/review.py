@@ -16,12 +16,16 @@ from ..core.files import replaced_atomically
 from ..core.images import has_transparency
 from .curation import Curation, normalize_tags
 from .dedup import DedupResult, Relation, ReviewGroup
+from .missing_tags import MissingTags
+from .tagger import Confidences
 
 DEFAULT_PORT = 8765
 PORT_ATTEMPTS = 10
 HOST = "127.0.0.1"
-PAGE_FILE = Path(__file__).with_name("review.html")
+PAGE_DIR = Path(__file__).with_name("review_page")
+PAGE_FILE = PAGE_DIR / "index.html"
 PAGE_DATA_PLACEHOLDER = "__DATA__"
+STATIC_ROUTE = "/static/"
 IMAGE_ROUTE = "/img/"
 THUMBNAIL_ROUTE = "/thumb/"
 THUMBNAIL_SIZE = 512
@@ -42,17 +46,30 @@ type JsonObject = dict[str, object]
 type RequestBody = Mapping[str, object]
 
 
-class ImageJson(TypedDict):
+class CopyJson(TypedDict):
     key: str
     id: int
     url: str
     w: int
     h: int
-    rating: str
     kb: int
+
+
+class TagsJson(TypedDict):
     tags: TagsByCategory
     edited: bool
+    suggested: Confidences | None
+    rejected: list[str]
+
+
+class ImageJson(CopyJson, TagsJson):
+    rating: str
     dropped: bool
+
+
+class AutoDroppedJson(TypedDict):
+    kept: str
+    copies: list[CopyJson]
 
 
 class GroupJson(TypedDict):
@@ -65,6 +82,7 @@ class PageJson(TypedDict):
     dataset: str
     images: list[ImageJson]
     groups: list[GroupJson]
+    autoDropped: list[AutoDroppedJson]
     infoTags: tuple[str, ...]
 
 
@@ -81,6 +99,10 @@ def _make_thumbnail(source: Path, target: Path) -> None:
         thumbnail.save(partial, "WEBP", quality=THUMBNAIL_QUALITY, method=WEBP_METHOD)
 
 
+def _is_list_of_strings(value: object) -> TypeGuard[list[str]]:
+    return isinstance(value, list) and all(isinstance(item, str) for item in value)
+
+
 def _is_tags_by_category(value: object) -> TypeGuard[TagsByCategory]:
     return isinstance(value, dict) and all(
         isinstance(category, str) and isinstance(tags, list) and all(isinstance(tag, str) for tag in tags)
@@ -88,13 +110,16 @@ def _is_tags_by_category(value: object) -> TypeGuard[TagsByCategory]:
 
 
 class ReviewSession:
-    def __init__(self, dataset_dir: Path, records: list[Record], dedup: DedupResult, curation: Curation,
+    def __init__(self, dataset_dir: Path, records: list[Record], dedup: DedupResult, missing_tags: MissingTags,
                  thumbnail_dir: Path) -> None:
         self.dataset_dir = dataset_dir
         self.thumbnail_dir = thumbnail_dir
         self.records = {record.key: record for record in records if record.key not in dedup.auto_dropped}
+        self.auto_dropped = {record.key: record for record in records if record.key in dedup.auto_dropped}
+        self.kept_instead_of = dedup.kept_instead_of
         self.groups = dedup.groups
-        self.curation = curation
+        self.missing_tags = missing_tags
+        self.curation = missing_tags.curation
         self.lock = threading.Lock()
 
     @property
@@ -107,17 +132,27 @@ class ReviewSession:
                 if not self.curation.has_confirmed(group.pairs)
                 and sum(key not in self.curation.dropped_keys for key in group.keys) > 1]
 
-    def _current_tags(self, record: Record) -> TagsByCategory:
-        return normalize_tags(self.curation.with_edited_tags(record).tags)
+    def _tags(self, record: Record) -> TagsJson:
+        return {"tags": normalize_tags(self.curation.with_edited_tags(record).tags),
+                "edited": record.key in self.curation.edited_tags,
+                "suggested": self.missing_tags.suggested_for(record),
+                "rejected": sorted(self.curation.rejected_tags.get(record.key, ()))}
+
+    def _copy(self, record: Record) -> CopyJson:
+        return {"key": record.key, "id": record.id, "url": POST_URLS.get(record.site, "").format(id=record.id),
+                "w": record.width, "h": record.height,
+                "kb": round((self.dataset_dir / record.file).stat().st_size / 1024)}
 
     def _image(self, record: Record) -> ImageJson:
-        return {
-            "key": record.key, "id": record.id, "url": POST_URLS.get(record.site, "").format(id=record.id),
-            "w": record.width, "h": record.height, "rating": record.rating,
-            "kb": round((self.dataset_dir / record.file).stat().st_size / 1024),
-            "tags": self._current_tags(record), "edited": record.key in self.curation.edited_tags,
-            "dropped": record.key in self.curation.dropped_keys,
-        }
+        return {**self._copy(record), **self._tags(record), "rating": record.rating,
+                "dropped": record.key in self.curation.dropped_keys}
+
+    def _auto_dropped(self) -> list[AutoDroppedJson]:
+        copies_of: dict[str, list[CopyJson]] = {}
+        for key, kept in sorted(self.kept_instead_of.items()):
+            copies_of.setdefault(kept, []).append(self._copy(self.auto_dropped[key]))
+        return [{"kept": kept, "copies": copies}
+                for kept, copies in sorted(copies_of.items(), key=lambda item: -self.records[item[0]].id)]
 
     def page_data(self) -> PageJson:
         newest_first = sorted(self.records.values(), key=lambda record: -record.id)
@@ -127,11 +162,12 @@ class ReviewSession:
             "groups": [{"keys": group.keys, "confirmed": self.curation.has_confirmed(group.pairs),
                         "why": [reason for relation, reason in WHY_GROUPED.items() if relation in group.relations]}
                        for group in self.groups],
+            "autoDropped": self._auto_dropped(),
             "infoTags": TAGS_THAT_HELP_CHOOSING_BETWEEN_DUPLICATES,
         }
 
     def image_path(self, key: str) -> Path | None:
-        record = self.records.get(key)
+        record = self.records.get(key) or self.auto_dropped.get(key)
         return self.dataset_dir / record.file if record else None
 
     def thumbnail_path(self, key: str) -> Path | None:
@@ -173,8 +209,17 @@ class ReviewSession:
             for key in reverted:
                 self.curation.edited_tags.pop(key, None)
             self.curation.save(self.dataset_dir)
-            return {"images": {key: {"tags": self._current_tags(self.records[key]),
-                                     "edited": key in self.curation.edited_tags} for key in [*edited, *reverted]}}
+            return {"images": {key: self._tags(self.records[key]) for key in [*edited, *reverted]}}
+
+    def reject_suggestions(self, body: RequestBody) -> JsonObject:
+        keys, tags = self._known_keys(body.get("keys")), body.get("tags")
+        if not _is_list_of_strings(tags):
+            raise BadRequest("tags")
+        with self.lock:
+            for key in keys:
+                self.curation.reject_tags(key, tags, bool(body.get("rejected")))
+            self.curation.save(self.dataset_dir)
+            return {"images": {key: self._tags(self.records[key]) for key in keys}}
 
     def confirm(self, body: RequestBody) -> JsonObject:
         index = body.get("group")
@@ -191,7 +236,10 @@ class ReviewServer(ThreadingHTTPServer):
         super().__init__((HOST, port), ReviewRequestHandler)
         self.session = session
         self.actions: dict[str, Callable[[RequestBody], JsonObject]] = {
-            "/api/drop": session.drop, "/api/tags": session.set_tags, "/api/confirm": session.confirm}
+            "/api/drop": session.drop, "/api/tags": session.set_tags, "/api/confirm": session.confirm,
+            "/api/suggestions": session.reject_suggestions}
+        self.static_files = {file.relative_to(PAGE_DIR).as_posix(): file
+                             for file in PAGE_DIR.rglob("*") if file.is_file() and file != PAGE_FILE}
 
     @property
     def port(self) -> int:
@@ -218,12 +266,17 @@ class ReviewRequestHandler(BaseHTTPRequestHandler):
     def _send_not_found(self) -> None:
         self._send(HTTPStatus.NOT_FOUND, b"not found", "text/plain")
 
-    def _send_image(self, file: Path | None) -> None:
+    def _send_file(self, file: Path | None, cacheable: bool) -> None:
         if file is None or not file.is_file():
             self._send_not_found()
             return
-        self._send(HTTPStatus.OK, file.read_bytes(), mimetypes.guess_type(file.name)[0] or "image/webp",
-                   cacheable=True)
+        content_type = mimetypes.guess_type(file.name)[0] or "application/octet-stream"
+        is_text = content_type.startswith("text/")
+        self._send(HTTPStatus.OK, file.read_bytes(), f"{content_type}; charset=utf-8" if is_text else content_type,
+                   cacheable)
+
+    def _send_image(self, file: Path | None) -> None:
+        self._send_file(file, cacheable=True)
 
     def _send_page(self) -> None:
         data = json.dumps(self.server.session.page_data(), ensure_ascii=False).replace("</", "<\\/")
@@ -239,6 +292,8 @@ class ReviewRequestHandler(BaseHTTPRequestHandler):
             self._send_image(session.image_path(path.removeprefix(IMAGE_ROUTE)))
         elif path.startswith(THUMBNAIL_ROUTE):
             self._send_image(session.thumbnail_path(path.removeprefix(THUMBNAIL_ROUTE)))
+        elif path.startswith(STATIC_ROUTE):
+            self._send_file(self.server.static_files.get(path.removeprefix(STATIC_ROUTE)), cacheable=False)
         else:
             self._send_not_found()
 

@@ -204,6 +204,9 @@ class Booru(ABC):
     async def parents_of(self, post_ids: Sequence[int]) -> dict[int, int | None]: ...
 
     @abstractmethod
+    async def current_tag_names(self, tags: Sequence[str]) -> dict[str, str | None]: ...
+
+    @abstractmethod
     async def plan_query(self, tags: str, include: frozenset[str], exclude: frozenset[str]) -> Query: ...
 
     async def parents_not_yet_recorded(self, records: Iterable[Record]) -> dict[str, int | None]:

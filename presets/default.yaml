@@ -10,6 +10,7 @@ preprocess:
     - bad_feet
     - bad_proportions
     - bad_perspective
+  add_missing_tags: true
   remove_tags: ["absurdres", "highres", "novel illustration", "official art"]
   prefix_tags: []
   include_rating: false

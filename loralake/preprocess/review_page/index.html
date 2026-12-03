@@ -1,0 +1,42 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Review</title>
+<link rel="stylesheet" href="/static/style.css">
+</head>
+<body>
+<header>
+  <span class="dataset" id="dataset"></span>
+  <nav class="steps" id="steps"></nav>
+  <span class="grow"></span>
+  <div class="search" id="searchBox">
+    <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.4"><circle cx="11" cy="11" r="7"/><path d="m20 20-4-4"/></svg>
+    <input id="search" placeholder="tag  -tag" autocomplete="off" spellcheck="false">
+    <ul class="suggest"></ul>
+  </div>
+  <input type="range" id="size" min="100" max="360" step="10" title="缩略图大小">
+</header>
+<div class="toolbar">
+  <div class="seg" id="filters"></div>
+  <div class="tools" id="tools"></div>
+  <span class="grow"></span>
+  <span class="hint" id="hint"></span>
+</div>
+<div class="body">
+  <main id="main" tabindex="-1"></main>
+  <aside id="panel"></aside>
+</div>
+<div id="viewer" hidden>
+  <div class="bar"><span class="pos"></span><a target="_blank" rel="noreferrer"></a><span class="dims"></span>
+    <span class="note"></span><span class="flag"></span><span class="grow"></span>
+    <button class="close" title="Esc">✕</button></div>
+  <div class="stage"><img alt=""></div>
+  <button class="nav prev" title="←">‹</button><button class="nav next" title="→">›</button>
+</div>
+<div id="toast" hidden></div>
+<script>window.DATA = __DATA__;</script>
+<script type="module" src="/static/main.js"></script>
+</body>
+</html>

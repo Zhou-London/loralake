@@ -1,0 +1,171 @@
+import {toggleDrop} from "./actions.js";
+import {$, el, keyHints} from "./dom.js";
+import "./panel.js";
+import {clickSelect, keepSelectionWithin, move, moveTo, selectAll, setSelection} from "./selection.js";
+import {DATA, S, emit, on, selectedInOrder} from "./state.js";
+import dedup from "./steps/dedup.js";
+import allImages from "./steps/images.js";
+import tagger from "./steps/tagger.js";
+import {attachSuggest} from "./suggest.js";
+import {rebuildTagIndex} from "./tags.js";
+import {forgetTiles} from "./tiles.js";
+import {closeViewer, openViewer, toggleViewer, viewerIsOpen} from "./viewer.js";
+
+const STEPS_IN_PIPELINE_ORDER = [dedup, tagger, allImages];
+const REMEMBERED_STEP = "llkStep:" + DATA.dataset;
+const REMEMBERED_SIZE = "llkCell";
+const SEARCH_DELAY_MILLISECONDS = 180;
+const main = $("main");
+const search = $("search");
+
+function renderSteps() {
+  const tabs = STEPS_IN_PIPELINE_ORDER.flatMap((step, index) => {
+    const {text, pending = false} = step.status();
+    const tab = el("button", {class: (step === S.step ? "on" : "") + (pending ? " pending" : ""),
+                              onclick: () => show(step)},
+      el("span", {class: "number"}, index + 1), el("span", {class: "label"}, step.label),
+      el("span", {class: "status"}, text));
+    return index ? [el("span", {class: "arrow"}, "›"), tab] : [tab];
+  });
+  $("steps").replaceChildren(...tabs);
+}
+
+function renderToolbar() {
+  $("filters").replaceChildren(...S.step.filters().map(([key, label, count]) =>
+    el("button", {class: key === S.step.filter ? "on" : "", onclick: () => { S.step.filter = key; refresh(); }},
+       label, el("b", {}, count.toLocaleString()))));
+  $("tools").replaceChildren(...(S.step.tools?.() ?? []));
+  $("hint").replaceChildren(...keyHints(S.step.hints));
+}
+
+function renderMain() {
+  main.className = "";
+  forgetTiles(image => S.step.decorate?.(image) ?? {});
+  keepSelectionWithin(S.step.render(main));
+}
+
+function refresh() {
+  renderSteps();
+  renderToolbar();
+  renderMain();
+}
+
+function show(step, destination = {}) {
+  S.step = step;
+  localStorage.setItem(REMEMBERED_STEP, step.id);
+  step.goTo?.(destination);
+  if (destination.query !== undefined) {
+    search.value = S.query = destination.query;
+    step.filter = "all";
+  }
+  refresh();
+  (main.querySelector(".content") ?? main).scrollTop = 0;
+}
+
+function columns() {
+  const grid = main.querySelector(".grid");
+  return grid ? getComputedStyle(grid).gridTemplateColumns.split(" ").length : 1;
+}
+
+function moveVertically(direction, extend) {
+  const current = S.visible.indexOf(S.focus);
+  moveTo(S.step.indexAfterMovingVertically?.(direction) ?? (current < 0 ? 0 : current + direction * columns()), extend);
+}
+
+main.addEventListener("click", event => {
+  const clicked = event.target.closest(".tile");
+  if (!clicked) {
+    if (event.target === main || event.target.matches(".grid, .content")) setSelection([]);
+    return;
+  }
+  const key = clicked.dataset.key;
+  if (event.target.closest(".x")) {
+    const keys = S.selected.has(key) ? selectedInOrder() : [key];
+    if (!S.step.onCornerButton?.(keys)) toggleDrop(keys, false);
+    return;
+  }
+  clickSelect(key, event);
+});
+
+main.addEventListener("dblclick", event => {
+  const clicked = event.target.closest(".tile");
+  if (!clicked || event.target.closest(".x")) return;
+  setSelection([clicked.dataset.key], clicked.dataset.key);
+  openViewer();
+});
+
+let searchTimer;
+const applySearch = () => { S.query = search.value; refresh(); };
+search.addEventListener("input", () => {
+  clearTimeout(searchTimer);
+  searchTimer = setTimeout(applySearch, SEARCH_DELAY_MILLISECONDS);
+});
+attachSuggest(search, {
+  token: text => text.split(/\s+/).pop().replace(/^-/, ""),
+  keepText: true,
+  raw: applySearch,
+  pick: ({tag}) => {
+    const words = search.value.split(/\s+/);
+    const last = words.pop() || "";
+    search.value = [...words, (last.startsWith("-") ? "-" : "") + tag].join(" ") + " ";
+    applySearch();
+  },
+});
+
+const size = $("size");
+size.value = localStorage.getItem(REMEMBERED_SIZE) || 180;
+const applySize = () => {
+  document.documentElement.style.setProperty("--cell", size.value + "px");
+  localStorage.setItem(REMEMBERED_SIZE, size.value);
+};
+size.addEventListener("input", applySize);
+size.addEventListener("change", () => size.blur());
+
+document.addEventListener("keydown", event => {
+  if (event.target.matches("input:not([type=range])")) return;
+  const key = event.key;
+  const horizontal = {ArrowRight: 1, ArrowLeft: -1}[key];
+  const vertical = {ArrowDown: 1, ArrowUp: -1}[key];
+  if (key === "Escape") {
+    if (viewerIsOpen()) closeViewer(); else setSelection([]);
+  } else if (key === "/") {
+    event.preventDefault();
+    search.focus();
+    search.select();
+  } else if ((event.ctrlKey || event.metaKey) && key.toLowerCase() === "a") {
+    event.preventDefault();
+    selectAll();
+  } else if (event.ctrlKey || event.metaKey || event.altKey) {
+    return;
+  } else if (horizontal) {
+    event.preventDefault();
+    move(horizontal, event.shiftKey);
+  } else if (vertical) {
+    if (viewerIsOpen()) return;
+    event.preventDefault();
+    moveVertically(vertical, event.shiftKey);
+  } else if (S.step.onKey?.(event)) {
+    event.preventDefault();
+  } else if (["d", "D", "Delete", "Backspace"].includes(key) && S.selected.size) {
+    event.preventDefault();
+    toggleDrop(selectedInOrder(), true);
+  } else if (key === " " || key === "Enter") {
+    event.preventDefault();
+    toggleViewer();
+  }
+});
+
+on("viewChanged", refresh);
+on("imagesChanged", keys => {
+  renderSteps();
+  renderToolbar();
+  S.step.imagesChanged?.(keys);
+});
+on("goTo", ({step: id, ...destination}) => show(STEPS_IN_PIPELINE_ORDER.find(step => step.id === id), destination));
+
+$("dataset").textContent = DATA.dataset;
+document.title = DATA.dataset + " · Review";
+applySize();
+rebuildTagIndex();
+const remembered = STEPS_IN_PIPELINE_ORDER.find(step => step.id === localStorage.getItem(REMEMBERED_STEP));
+show(remembered ?? STEPS_IN_PIPELINE_ORDER.find(step => step.status().pending) ?? allImages);
