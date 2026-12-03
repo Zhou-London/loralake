@@ -1,4 +1,4 @@
-from dataclasses import fields
+from dataclasses import fields, replace
 from pathlib import Path
 from typing import get_type_hints
 
@@ -7,9 +7,11 @@ import pytest
 from loralake.preprocess.anima import AnimaCaptionOptions
 from loralake.preprocess.selection import SelectOptions
 from loralake.presets import COERCION_OF_FIELD_TYPE, Preset, PresetError, PresetOverrides, load_preset
-from loralake.train.settings import TrainSettings
+from loralake.train.settings import (AdapterSettings, DatasetSettings, ModelSettings, OptimizerSettings,
+                                     TrainSettings)
 
-OPTION_CLASSES = (SelectOptions, AnimaCaptionOptions, TrainSettings)
+OPTION_CLASSES = (SelectOptions, AnimaCaptionOptions, TrainSettings, DatasetSettings, ModelSettings,
+                  AdapterSettings, OptimizerSettings)
 
 
 def _preset(tmp_path: Path, yaml_text: str) -> Preset:
@@ -24,30 +26,38 @@ preprocess:
   exclude_images: Bad Hands, lowres
   prefix_tags: [masterpiece, best quality]
 train:
-  learning_rate: "2e-4"
-  rank: 16
+  optimizer:
+    lr: "2e-4"
+  adapter:
+    rank: 16
+  dataset:
+    resolutions: 768
   sample_prompts: 1girl, solo
   sample_seeds: 1,2
 """)
     assert preset.select.exclude_images == {"bad_hands", "lowres"}
     assert preset.caption.prefix_tags == ("masterpiece", "best quality")
-    assert preset.train.learning_rate == 2e-4
-    assert preset.train.rank == 16
+    assert preset.train.optimizer == OptimizerSettings(lr=2e-4)
+    assert preset.train.adapter.rank == 16
+    assert preset.train.dataset.resolutions == (768,)
     assert preset.train.sample_prompts == ("1girl, solo",)
     assert preset.train.sample_seeds == (1, 2)
 
 
 def test_unwritten_keys_keep_their_defaults(tmp_path: Path) -> None:
-    assert _preset(tmp_path, "train:\n  rank: 4\n").train == TrainSettings(rank=4)
+    assert _preset(tmp_path, "train:\n  max_steps: 4\n").train == TrainSettings(max_steps=4)
 
 
 @pytest.mark.parametrize(("yaml_text", "complaint"), [
     ("train:\n  rnak: 4\n", "未知的键 rnak"),
-    ("train:\n  rank: big\n", "应为 int"),
-    ("train:\n  gradient_checkpointing: 1\n", "应为 bool"),
+    ("train:\n  adapter:\n    rank: big\n", "train.adapter.rank 的值 'big' 类型错误，应为 int"),
+    ("train:\n  adapter:\n    rnak: 4\n", "train.adapter 中有未知的键 rnak"),
+    ("train:\n  adapter: 4\n", "train.adapter 应为键值映射"),
+    ("train:\n  activation_checkpointing: 1\n", "应为 bool"),
     ("train:\n  sample_seeds: [1, x]\n", "应为整数列表"),
     ("preprocess:\n  remove_tags: 5\n", "应为字符串列表"),
-    ("train:\n  epochs: 10\n", "epochs 改成 steps"),
+    ("train:\n  epochs: 10\n", "epochs 改成 max_steps"),
+    ("train:\n  rank: 4\n  optimizer: adamw_optimi\n", "rank 改成 adapter.rank、optimizer 改成 optimizer.type"),
     ("model:\n  rank: 4\n", "未知的节 model"),
     ("- rank\n", "顶层应为键值映射"),
     ("train: [1\n", "不是合法的 YAML"),
@@ -81,6 +91,7 @@ def test_every_override_belongs_to_exactly_one_option_class_with_the_same_type()
 
 def test_overrides_replace_only_what_was_given() -> None:
     overridden = PresetOverrides(rank=8, trigger="mychar", dedup=False).apply_to(Preset())
-    assert (overridden.train.rank, overridden.caption.trigger, overridden.select.dedup) == (8, "mychar", False)
-    assert overridden.train.steps == TrainSettings().steps
+    assert (overridden.train.adapter.rank, overridden.caption.trigger, overridden.select.dedup) == (
+        8, "mychar", False)
+    assert replace(overridden.train, adapter=AdapterSettings()) == TrainSettings()
     assert {field.name for field in fields(Preset)} == {"source", "select", "caption", "train"}

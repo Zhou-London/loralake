@@ -1,5 +1,5 @@
 from collections.abc import Callable, Mapping
-from dataclasses import dataclass, field, fields, replace
+from dataclasses import dataclass, field, fields, is_dataclass, replace
 from pathlib import Path
 from typing import TYPE_CHECKING, TypeGuard, get_type_hints
 
@@ -10,8 +10,9 @@ from .core.errors import LoralakeError
 from .preprocess.anima import AnimaCaptionOptions
 from .preprocess.selection import SelectOptions
 from .preprocess.tags import TagSet, canonical_tags
-from .train.legacy import epoch_settings_in, without_removed_settings
-from .train.settings import Prompts, TrainSettings
+from .train.legacy import epoch_settings_in, renamed_settings_in, without_removed_settings
+from .train.settings import (AdapterSettings, DatasetSettings, ModelSettings, OptimizerSettings, Prompts,
+                             TrainSettings)
 
 if TYPE_CHECKING:
     from _typeshed import DataclassInstance
@@ -48,6 +49,11 @@ def _with_fields_changed[Options: "DataclassInstance"](options: Options, changes
     return replace(options, **changes)
 
 
+def _tables_in(options: "DataclassInstance") -> dict[str, "DataclassInstance"]:
+    values = {name: getattr(options, name) for name in _field_names(options)}
+    return {name: value for name, value in values.items() if is_dataclass(value) and not isinstance(value, type)}
+
+
 @dataclass(frozen=True)
 class PresetOverrides:
     exclude_images: TagSet | None = None
@@ -55,23 +61,21 @@ class PresetOverrides:
     trigger: str | None = None
     remove_tags: TagSet | None = None
     rank: int | None = None
-    learning_rate: float | None = None
-    steps: int | None = None
-    batch_size: int | None = None
-    resolution: int | None = None
-    save_every_steps: int | None = None
-    gradient_checkpointing: bool | None = None
+    lr: float | None = None
+    max_steps: int | None = None
+    micro_batch_size_per_gpu: int | None = None
+    resolutions: tuple[int, ...] | None = None
+    save_every_n_steps: int | None = None
+    activation_checkpointing: bool | None = None
     auto_upload: bool | None = None
 
     def _given_for(self, options: "DataclassInstance") -> dict[str, object]:
         given = {f.name: getattr(self, f.name) for f in fields(self)}
         return {name: value for name, value in given.items() if value is not None and name in _field_names(options)}
 
-    def apply_to(self, preset: Preset) -> Preset:
-        return replace(preset,
-                       select=_with_fields_changed(preset.select, self._given_for(preset.select)),
-                       caption=_with_fields_changed(preset.caption, self._given_for(preset.caption)),
-                       train=_with_fields_changed(preset.train, self._given_for(preset.train)))
+    def apply_to[Options: "DataclassInstance"](self, options: Options) -> Options:
+        tables = {name: self.apply_to(table) for name, table in _tables_in(options).items()}
+        return _with_fields_changed(options, {**tables, **self._given_for(options)})
 
 
 def _candidates_in(directory: Path, name_or_path: str) -> list[Path]:
@@ -169,9 +173,22 @@ def _prompts_that_may_contain_commas(value: object, where: str) -> Prompts:
     raise PresetError(f"{where} 应为字符串列表")
 
 
+def _mapping(value: object, where: str) -> dict[str, object]:
+    mapping = value or {}
+    if not isinstance(mapping, dict):
+        raise PresetError(f"{where} 应为键值映射")
+    return mapping
+
+
+def _table[Options: "DataclassInstance"](defaults: Options) -> Coercion:
+    return lambda value, where: apply_options(defaults, _mapping(value, where), where)
+
+
 COERCION_OF_FIELD_TYPE: dict[object, Coercion] = {
     bool: _bool, int: _int, float: _float, str: _str, tuple[int, ...]: _integers, tuple[str, ...]: _strings,
     TagSet: _tags, Prompts: _prompts_that_may_contain_commas,
+    DatasetSettings: _table(DatasetSettings()), ModelSettings: _table(ModelSettings()),
+    AdapterSettings: _table(AdapterSettings()), OptimizerSettings: _table(OptimizerSettings()),
 }
 
 
@@ -180,20 +197,12 @@ def _check_keys(values: Values, known: set[str], section: str) -> None:
         raise PresetError(f"{section} 中有未知的键 {', '.join(unknown)}（可用: {', '.join(sorted(known))}）")
 
 
-def apply_options[Options: (SelectOptions, AnimaCaptionOptions, TrainSettings)](
-        options: Options, values: Values, section: str) -> Options:
+def apply_options[Options: "DataclassInstance"](options: Options, values: Values, section: str) -> Options:
     _check_keys(values, _field_names(options), section)
     field_types = get_type_hints(type(options))
     changes = {key: COERCION_OF_FIELD_TYPE[field_types[key]](value, f"{section}.{key}")
                for key, value in values.items()}
     return _with_fields_changed(options, changes)
-
-
-def _section(document: Values, name: str) -> dict[str, object]:
-    section = document.get(name) or {}
-    if not isinstance(section, dict):
-        raise PresetError(f"{name} 应为键值映射")
-    return section
 
 
 def _owned_by(options: "DataclassInstance", values: Values) -> dict[str, object]:
@@ -212,12 +221,15 @@ def _parse_train(values: Values) -> TrainSettings:
     if replaced := epoch_settings_in(values):
         renames = "、".join(f"{epoch_setting} 改成 {step_setting}" for epoch_setting, step_setting in replaced.items())
         raise PresetError(f"{TRAIN_SECTION} 现在按步数而不是 epoch 设置，请把 {renames}（值是步数）")
+    if renamed := renamed_settings_in(values):
+        renames = "、".join(f"{old} 改成 {new}" for old, new in renamed.items())
+        raise PresetError(f"{TRAIN_SECTION} 的键现在和 diffusion-pipe 的配置文件一样，请把 {renames}")
     return apply_options(TrainSettings(), without_removed_settings(values), TRAIN_SECTION)
 
 
 def _parse(document: Values, source: Path) -> Preset:
-    select, caption = _parse_preprocess(_section(document, PREPROCESS_SECTION))
-    return Preset(source, select, caption, _parse_train(_section(document, TRAIN_SECTION)))
+    select, caption = _parse_preprocess(_mapping(document.get(PREPROCESS_SECTION), PREPROCESS_SECTION))
+    return Preset(source, select, caption, _parse_train(_mapping(document.get(TRAIN_SECTION), TRAIN_SECTION)))
 
 
 def load_preset(name_or_path: str | None) -> Preset:

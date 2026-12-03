@@ -22,8 +22,8 @@ DEFAULT_SEARCH_LIMIT = 10
 DEFAULT_PREVIEW_COUNT = 5
 USAGE_ERROR_EXIT_CODE = 2
 PARAMETERS_FIXED_WHEN_RESUMING = frozenset({
-    "preset_name", "trigger", "remove_tags", "exclude_images", "name", "rank", "learning_rate", "steps",
-    "batch_size", "resolution", "save_every", "gradient_checkpointing", "dedup"})
+    "preset_name", "trigger", "remove_tags", "exclude_images", "name", "rank", "lr", "max_steps",
+    "micro_batch_size_per_gpu", "resolutions", "save_every_n_steps", "activation_checkpointing", "dedup"})
 
 ACTION = "操作（一次只能用一个）"
 COMMON = "通用选项"
@@ -151,19 +151,19 @@ def main(
         metavar="名字", rich_help_panel=TRAIN, help="输出目录名，默认 <数据集>_<时间>")] = None,
     rank: Annotated[int | None, typer.Option(
         min=1, metavar="N", rich_help_panel=TRAIN, help="LoRA rank")] = None,
-    learning_rate: Annotated[float | None, typer.Option(
-        "--lr", min=0, metavar="X", rich_help_panel=TRAIN, help="学习率")] = None,
-    steps: Annotated[int | None, typer.Option(
+    lr: Annotated[float | None, typer.Option(
+        min=0, metavar="X", rich_help_panel=TRAIN, help="学习率")] = None,
+    max_steps: Annotated[int | None, typer.Option(
         min=1, metavar="N", rich_help_panel=TRAIN, help="训练的总步数")] = None,
-    batch_size: Annotated[int | None, typer.Option(
+    micro_batch_size_per_gpu: Annotated[int | None, typer.Option(
         min=1, metavar="N", rich_help_panel=TRAIN, help="batch 大小")] = None,
-    resolution: Annotated[int | None, typer.Option(
+    resolutions: Annotated[int | None, typer.Option(
         min=256, metavar="N", rich_help_panel=TRAIN, help="训练分辨率")] = None,
-    save_every: Annotated[int | None, typer.Option(
+    save_every_n_steps: Annotated[int | None, typer.Option(
         min=1, metavar="N", rich_help_panel=TRAIN, help="每 N 步保存一次 LoRA 和训练状态")] = None,
-    gradient_checkpointing: Annotated[bool | None, typer.Option(
-        "--gradient-checkpointing/--no-gradient-checkpointing", rich_help_panel=TRAIN,
-        help="梯度检查点（省显存）")] = None,
+    activation_checkpointing: Annotated[bool | None, typer.Option(
+        "--activation-checkpointing/--no-activation-checkpointing", rich_help_panel=TRAIN,
+        help="激活检查点（省显存）")] = None,
     auto_upload: Annotated[bool | None, typer.Option(
         "--auto-upload/--no-auto-upload", rich_help_panel=TRAIN,
         help="每次保存后自动上传训练输出（-r 也可用）")] = None,
@@ -205,8 +205,9 @@ def main(
         overrides = PresetOverrides(
             exclude_images=_tags(exclude_images), dedup=dedup,
             trigger=None if trigger is None else trigger.strip(), remove_tags=_tags(remove_tags),
-            rank=rank, learning_rate=learning_rate, steps=steps, batch_size=batch_size, resolution=resolution,
-            save_every_steps=save_every, gradient_checkpointing=gradient_checkpointing, auto_upload=auto_upload)
+            rank=rank, lr=lr, max_steps=max_steps, micro_batch_size_per_gpu=micro_batch_size_per_gpu,
+            resolutions=None if resolutions is None else (resolutions,), save_every_n_steps=save_every_n_steps,
+            activation_checkpointing=activation_checkpointing, auto_upload=auto_upload)
         preset = overrides.apply_to(_load_preset(preset_name))
         if preprocess_dataset:
             return preprocess(dataset, preset, limit or DEFAULT_PREVIEW_COUNT, output, config)

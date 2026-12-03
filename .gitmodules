@@ -1,3 +1,4 @@
 [submodule "third_party/diffusion-pipe"]
 	path = third_party/diffusion-pipe
-	url = https://github.com/tdrussell/diffusion-pipe.git
+	url = https://github.com/Zhou-London/diffusion-pipe.git
+	branch = reduce-step-overhead

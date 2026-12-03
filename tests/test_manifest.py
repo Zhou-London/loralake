@@ -9,6 +9,7 @@ from loralake.presets import Preset
 from loralake.train.buckets import BucketPlan
 from loralake.train.layout import RunLayout
 from loralake.train.models import AnimaModels
+from loralake.train.settings import AdapterSettings, DatasetSettings, ModelSettings, OptimizerSettings, TrainSettings
 
 BUCKETS = BucketPlan(aspect_ratios=(0.7, 1.4), images=(10, 6), batch_size=4, dropped=4, mean_crop=0.02)
 MODELS = AnimaModels(Path("/models/anima-base.safetensors"), Path("/models/qwen.safetensors"),
@@ -30,7 +31,8 @@ def test_a_run_is_read_back_with_the_settings_it_was_started_with(tmp_path: Path
     preset = Preset(source=Path("/presets/default.yaml"))
     preset = replace(preset, select=replace(preset.select, exclude_images=frozenset({"lowres"})),
                      caption=replace(preset.caption, trigger="mychar"),
-                     train=replace(preset.train, rank=8, sample_prompts=("1girl, solo",), sample_seeds=(1, 2, 3, 4)))
+                     train=replace(preset.train, adapter=AdapterSettings(rank=8), sample_prompts=("1girl, solo",),
+                                   sample_seeds=(1, 2, 3, 4)))
     recorded = read_manifest(_written(tmp_path, preset))
     assert recorded.preset == preset
     assert (recorded.dataset, recorded.images, recorded.dit_name) == (
@@ -57,16 +59,29 @@ def test_runs_started_before_missing_tags_were_added_stay_without_them(tmp_path:
 def test_runs_started_before_training_by_steps_keep_their_length(tmp_path: Path) -> None:
     layout = _written(tmp_path, Preset())
     settings = json.loads(layout.manifest.read_text(encoding="utf-8"))["settings"]
-    del settings["steps"], settings["save_every_steps"]
+    del settings["max_steps"], settings["save_every_n_steps"]
     _rewritten(layout, dedup=True,
                settings={**settings, "epochs": 10, "save_every_epochs": 2, "checkpoint_every_minutes": 30})
     recorded = read_manifest(layout)
     assert BUCKETS.steps_per_epoch == 3
-    assert (recorded.preset.train.steps, recorded.preset.train.save_every_steps) == (30, 6)
+    assert (recorded.preset.train.max_steps, recorded.preset.train.save_every_n_steps) == (30, 6)
     assert recorded.preset.select.dedup
 
 
-@pytest.mark.parametrize("damage", [{"settings": {"rank": "big"}}, {"dedup": "yes"}, {"models": {}}])
+def test_runs_started_before_the_settings_took_the_names_diffusion_pipe_uses_keep_them(tmp_path: Path) -> None:
+    layout = _written(tmp_path, Preset())
+    _rewritten(layout, settings={
+        "rank": 8, "learning_rate": 1e-4, "steps": 300, "batch_size": 2, "resolution": 768, "save_every_steps": 50,
+        "optimizer": "StableAdamW", "weight_decay": 0.1, "warmup_steps": 10, "llm_adapter_lr": 1e-6,
+        "timestep_shift": 3.0, "caption_dropout": 0.1, "gradient_checkpointing": False, "sample_count": 2})
+    assert read_manifest(layout).preset.train == TrainSettings(
+        max_steps=300, micro_batch_size_per_gpu=2, warmup_steps=10, save_every_n_steps=50,
+        activation_checkpointing=False, uncond_fraction=0.1, dataset=DatasetSettings(resolutions=(768,)),
+        model=ModelSettings(llm_adapter_lr=1e-6, shift=3.0), adapter=AdapterSettings(rank=8),
+        optimizer=OptimizerSettings(type="StableAdamW", lr=1e-4, weight_decay=0.1), sample_count=2)
+
+
+@pytest.mark.parametrize("damage", [{"settings": {"max_steps": "many"}}, {"dedup": "yes"}, {"models": {}}])
 def test_an_unreadable_manifest_names_the_file(tmp_path: Path, damage: dict[str, object]) -> None:
     layout = _written(tmp_path, Preset())
     _rewritten(layout, **damage)

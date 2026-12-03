@@ -45,15 +45,18 @@ class TrainingJob:
         table.add_column(overflow="fold")
         table.add_row("图片", f"{len(self.selection.records):,} 张")
         table.add_row("触发词", self.preset.caption.trigger or "[dim]无[/]")
-        table.add_row("训练量", f"{settings.steps:,} 步 × batch {settings.batch_size}"
-                                f"（约 {settings.steps / buckets.steps_per_epoch:.1f} 个 epoch，"
+        table.add_row("训练量", f"{settings.max_steps:,} 步 × batch {settings.micro_batch_size_per_gpu}"
+                                f"（约 {settings.max_steps / buckets.steps_per_epoch:.1f} 个 epoch，"
                                 f"每个 epoch {buckets.steps_per_epoch:,} 步）")
         table.add_row("分桶", f"{len(buckets.aspect_ratios)} 种宽高比，每个 epoch 丢弃 {buckets.dropped} 张，"
                               f"平均裁切 {buckets.mean_crop:.1%}")
         warmup = f"，预热 {settings.warmup_steps:,} 步" if settings.warmup_steps else ""
-        table.add_row("LoRA", f"rank {settings.rank}，学习率 {settings.learning_rate:g}{warmup}，{settings.optimizer}")
-        table.add_row("分辨率", f"{settings.resolution}" + ("，梯度检查点" if settings.gradient_checkpointing else ""))
-        table.add_row("保存", f"每 {settings.save_every_steps:,} 步保存 LoRA 和训练状态（用于续训和 NaN 回退）")
+        table.add_row("LoRA", f"rank {settings.adapter.rank}，学习率 {settings.optimizer.lr:g}{warmup}，"
+                              f"{settings.optimizer.type}")
+        table.add_row("分辨率", f"{settings.dataset.resolution}"
+                                + ("，激活检查点" if settings.activation_checkpointing else "")
+                                + ("，编译" if settings.compile else ""))
+        table.add_row("保存", f"每 {settings.save_every_n_steps:,} 步保存 LoRA 和训练状态（用于续训和 NaN 回退）")
         table.add_row("底模", self.models.dit.name)
         table.add_row("输出", str(self.layout.root))
         if self.previewer is not None:
@@ -81,7 +84,7 @@ class TrainingJob:
 
         layout, settings = self.layout, self.preset.train
         layout.checkpoints.mkdir(parents=True, exist_ok=True)
-        layout.dataset_config.write_text(dataset_config(view.path, settings, self.buckets), encoding="utf-8")
+        layout.dataset_config.write_text(dataset_config(view.path, settings.dataset, self.buckets), encoding="utf-8")
         layout.train_config.write_text(
             to_toml(training_config(self.models, settings, self.buckets, layout.dataset_config, layout.checkpoints)),
             encoding="utf-8")
@@ -102,9 +105,9 @@ def _locate_models(config: Config) -> AnimaModels:
 def _select_and_bucket(dataset_dir: Path, preset: Preset) -> tuple[Selection, BucketPlan]:
     selection = select_images(dataset_dir, preset.select)
     buckets = plan_buckets((image_aspect_ratio(dataset_dir / record.file) for record in selection.records),
-                           preset.train.batch_size)
+                           preset.train.micro_batch_size_per_gpu)
     if buckets.steps_per_epoch == 0:
-        raise CommandError(f"图片数少于 batch 大小 {preset.train.batch_size}，请用 --batch-size 调小")
+        raise CommandError(f"图片数少于 batch 大小 {preset.train.micro_batch_size_per_gpu}，请用 --micro-batch-size-per-gpu 调小")
     return selection, buckets
 
 
@@ -113,7 +116,7 @@ def _previewer(layout: RunLayout, preset: Preset, selection: Selection, buckets:
     preview.ensure_installed()
     settings = preset.train
     captions = [anima_caption(record, preset.caption) for record in selection.records]
-    return Previewer(layout, models, settings, preview.preview_size(buckets, settings.resolution),
+    return Previewer(layout, models, settings, preview.preview_size(buckets, settings.dataset.resolution),
                      preview.pick_prompts(settings, captions), on_rendered=uploader.request if uploader else None)
 
 
@@ -191,6 +194,6 @@ def resume(run: str, auto_upload: bool | None, assume_yes: bool, config: Config)
     preset = PresetOverrides(auto_upload=auto_upload).apply_to(recorded.preset)
     job = _job(layout, dataset_dir, preset, selection, buckets, models, config)
     job.print_plan()
-    console.print(f"从第 {state.step:,} / {preset.train.steps:,} 步继续")
+    console.print(f"从第 {state.step:,} / {preset.train.max_steps:,} 步继续")
     confirm_or_cancel("是否继续训练?", assume_yes)
     return job.run(config, state)

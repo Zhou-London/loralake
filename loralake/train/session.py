@@ -30,7 +30,7 @@ def print_loras(layout: RunLayout) -> None:
 def _print_resume_hint(layout: RunLayout, settings: TrainSettings) -> None:
     state = diffpipe.latest_training_state(layout)
     if state is None:
-        console.print(f"[dim]还没有保存训练状态（每 {settings.save_every_steps:,} 步保存一次），无法续训")
+        console.print(f"[dim]还没有保存训练状态（每 {settings.save_every_n_steps:,} 步保存一次），无法续训")
     else:
         console.print(f"已保存第 {state.step:,} 步的训练状态，继续训练: [bold]llk --resume {layout.name}")
 
@@ -80,7 +80,7 @@ def _after_each_save(layout: RunLayout, final_step: int, upload: diffpipe.SavedC
 def _run_once(layout: RunLayout, settings: TrainSettings, buckets: BucketPlan,
               resume_from: diffpipe.TrainingState | None, keep_existing_log: bool,
               on_saved: diffpipe.SavedCallback) -> int:
-    display = TrainingProgress(console, buckets, settings.steps, resume_from.step if resume_from else 0)
+    display = TrainingProgress(console, buckets, settings.max_steps, resume_from.step if resume_from else 0)
     watcher = diffpipe.SaveWatcher(layout, on_saved)
 
     def on_event(event: LogEvent | None) -> None:
@@ -104,7 +104,7 @@ def _train_retrying_after_nan(layout: RunLayout, settings: TrainSettings, bucket
                 break
             _print_nan_event(events[-1])
             if attempt == MAX_NAN_RETRIES:
-                diffpipe.collect_adapters(layout, settings.steps)
+                diffpipe.collect_adapters(layout, settings.max_steps)
                 console.print(f"[red]重试 {MAX_NAN_RETRIES} 次后仍然出现 NaN，停止训练。诊断信息在 {layout.nan_events}")
                 print_loras(layout)
                 _print_resume_hint(layout, settings)
@@ -113,19 +113,19 @@ def _train_retrying_after_nan(layout: RunLayout, settings: TrainSettings, bucket
             where = f"第 {resume_from.step:,} 步的训练状态" if resume_from else "开头（还没有保存训练状态）"
             console.print(f"[yellow]回退到{where}，换一个随机种子重试（{attempt + 1}/{MAX_NAN_RETRIES}）")
     except KeyboardInterrupt:
-        diffpipe.collect_adapters(layout, settings.steps)
+        diffpipe.collect_adapters(layout, settings.max_steps)
         console.print(f"\n[yellow]训练已中断，已保存的 LoRA 在 {layout.root}")
         print_loras(layout)
         _print_resume_hint(layout, settings)
         return ExitCode.INTERRUPTED
     if exit_code != ExitCode.OK:
-        diffpipe.collect_adapters(layout, settings.steps)
+        diffpipe.collect_adapters(layout, settings.max_steps)
         console.print(f"[red]训练失败 (exit {exit_code})，日志: {layout.log}")
         console.print(Text(diffpipe.log_tail(layout.log), style="dim"))
         _print_resume_hint(layout, settings)
         return exit_code
 
-    if not diffpipe.collect_adapters(layout, settings.steps):
+    if not diffpipe.collect_adapters(layout, settings.max_steps):
         console.print(f"[red]在 {layout.checkpoints} 中没有找到训练好的 LoRA")
         return ExitCode.FAILED
     diffpipe.remove_training_states(layout)
@@ -151,7 +151,7 @@ def run_session(layout: RunLayout, settings: TrainSettings, buckets: BucketPlan,
         previewer.start()
     try:
         exit_code = _train_retrying_after_nan(layout, settings, buckets, resume_from,
-                                              _after_each_save(layout, settings.steps, upload, previewer))
+                                              _after_each_save(layout, settings.max_steps, upload, previewer))
         if previewer is not None:
             previewer.stop_notifying()  # 之后统一上传最终结果
             if exit_code == ExitCode.OK:

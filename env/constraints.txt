@@ -21,7 +21,7 @@ comfy-aimdo==0.6.0
 comfy-kitchen==0.2.40
 cwevals==0.0.1b1
 datasets==5.1.0
-deepspeed==0.18.4
+deepspeed==0.19.9
 diffusers==0.42.1
 dill==0.4.1
 distro==1.9.0

@@ -1,7 +1,8 @@
 import json
 import math
 from collections.abc import Mapping
-from dataclasses import dataclass
+from dataclasses import dataclass, field
+from operator import attrgetter
 from pathlib import Path
 
 from ..core.errors import LoralakeError
@@ -16,20 +17,46 @@ type Prompts = tuple[str, ...]
 
 
 @dataclass(frozen=True)
-class TrainSettings:
-    rank: int = 32
-    learning_rate: float = 2e-5
-    steps: int = 2000
-    batch_size: int = 4
-    resolution: int = 1024
-    save_every_steps: int = 200
-    optimizer: str = "adamw_optimi"
-    weight_decay: float = 0.01
-    warmup_steps: int = 0
+class DatasetSettings:
+    resolutions: tuple[int, ...] = (1024,)
+
+    @property
+    def resolution(self) -> int:
+        return self.resolutions[0]
+
+
+@dataclass(frozen=True)
+class ModelSettings:
     llm_adapter_lr: float = 0.0
-    timestep_shift: float = 1.0
-    caption_dropout: float = 0.0
-    gradient_checkpointing: bool = True
+    shift: float = 1.0
+
+
+@dataclass(frozen=True)
+class AdapterSettings:
+    rank: int = 32
+
+
+@dataclass(frozen=True)
+class OptimizerSettings:
+    type: str = "adamw_optimi"
+    lr: float = 2e-5
+    weight_decay: float = 0.01
+
+
+# 除了 sample_* 和 auto_upload，键名和所在的表都和 diffusion-pipe 的配置文件一样（dataset 对应它的数据集配置）
+@dataclass(frozen=True)
+class TrainSettings:
+    max_steps: int = 2000
+    micro_batch_size_per_gpu: int = 4
+    warmup_steps: int = 0
+    save_every_n_steps: int = 200
+    activation_checkpointing: bool = True
+    uncond_fraction: float = 0.0
+    compile: bool = False
+    dataset: DatasetSettings = field(default_factory=DatasetSettings)
+    model: ModelSettings = field(default_factory=ModelSettings)
+    adapter: AdapterSettings = field(default_factory=AdapterSettings)
+    optimizer: OptimizerSettings = field(default_factory=OptimizerSettings)
     sample_count: int = 0
     sample_prompts: Prompts = ()
     sample_positive: str = "masterpiece, best quality, score_7"
@@ -58,12 +85,15 @@ class TrainSettings:
 MAX_SEED = 2**32
 PAUSE_BASE_SECONDS = 120
 PAUSE_SECONDS_PER_SAMPLE = 60
-NO_TIMESTEP_SHIFT = 1.0
-MINIMUM_OF_INTEGER_SETTING = {"rank": 1, "steps": 1, "batch_size": 1, "resolution": 256, "save_every_steps": 1,
-                              "warmup_steps": 0, "sample_count": 0, "sample_steps": 1}
+NO_SHIFT = 1.0
+MINIMUM_RESOLUTION = 256
+MINIMUM_OF_INTEGER_SETTING = {"adapter.rank": 1, "max_steps": 1, "micro_batch_size_per_gpu": 1,
+                              "save_every_n_steps": 1, "warmup_steps": 0, "sample_count": 0, "sample_steps": 1}
 # diffusion-pipe 的 train.py 按名字（不分大小写）认优化器。这里只列带 Kahan 补偿、并且收得下 AdamW 参数
 # （lr、betas、weight_decay、eps）的：LoRA 权重是 bf16，diffusion-pipe 的文档说 bf16 训练要有 Kahan 补偿才算正确
 OPTIMIZERS = ("adamw_optimi", "StableAdamW", "AdamW8bitKahan")
+# 这两个是 optimi 的优化器，有 foreach 参数：对全部参数成批更新，结果和逐个更新逐位相同
+OPTIMIZERS_WITH_FOREACH = ("adamw_optimi", "StableAdamW")
 ADAMW_BETAS: list[TomlScalar] = [0.9, 0.99]
 ADAMW_EPS = 1e-8
 GRADIENT_CLIPPING = 1.0
@@ -78,19 +108,28 @@ def _is_finite_and(value: float, at_least: float, exclusive: bool = False) -> bo
     return math.isfinite(value) and (value > at_least if exclusive else value >= at_least)
 
 
+def _is_same_optimizer(name: str, other: str) -> bool:
+    return name.lower() == other.lower()
+
+
 def check_settings(settings: TrainSettings) -> None:
     for name, minimum in MINIMUM_OF_INTEGER_SETTING.items():
-        if (value := getattr(settings, name)) < minimum:
+        if (value := attrgetter(name)(settings)) < minimum:
             raise SettingsError(f"{name} 不能小于 {minimum}（现在是 {value}）")
-    if not _is_finite_and(settings.learning_rate, 0, exclusive=True):
-        raise SettingsError(f"learning_rate 应大于 0（现在是 {settings.learning_rate:g}）")
-    if settings.warmup_steps >= settings.steps:
-        raise SettingsError(f"warmup_steps（{settings.warmup_steps}）应小于 steps（{settings.steps}）")
-    for name in ("weight_decay", "llm_adapter_lr"):
-        if not _is_finite_and(value := getattr(settings, name), 0):
+    resolutions = settings.dataset.resolutions
+    if len(resolutions) != 1:
+        raise SettingsError(f"dataset.resolutions 只支持一个分辨率（现在是 {list(resolutions)}）")
+    if settings.dataset.resolution < MINIMUM_RESOLUTION:
+        raise SettingsError(f"dataset.resolutions 不能小于 {MINIMUM_RESOLUTION}（现在是 {settings.dataset.resolution}）")
+    if not _is_finite_and(settings.optimizer.lr, 0, exclusive=True):
+        raise SettingsError(f"optimizer.lr 应大于 0（现在是 {settings.optimizer.lr:g}）")
+    if settings.warmup_steps >= settings.max_steps:
+        raise SettingsError(f"warmup_steps（{settings.warmup_steps}）应小于 max_steps（{settings.max_steps}）")
+    for name in ("optimizer.weight_decay", "model.llm_adapter_lr"):
+        if not _is_finite_and(value := attrgetter(name)(settings), 0):
             raise SettingsError(f"{name} 不能小于 0（现在是 {value:g}）")
-    if not _is_finite_and(settings.timestep_shift, 0, exclusive=True):
-        raise SettingsError(f"timestep_shift 应大于 0（现在是 {settings.timestep_shift:g}）")
+    if not _is_finite_and(settings.model.shift, 0, exclusive=True):
+        raise SettingsError(f"model.shift 应大于 0（现在是 {settings.model.shift:g}）")
     if settings.sample_seeds and len(settings.sample_seeds) != settings.sample_count:
         raise SettingsError(f"sample_seeds 写了 {len(settings.sample_seeds)} 个种子，应和 sample_count"
                             f"（{settings.sample_count}）一样多；不写就是 1, 2, 3, ...")
@@ -98,10 +137,10 @@ def check_settings(settings: TrainSettings) -> None:
         raise SettingsError(f"sample_seeds 里的种子应在 0～{MAX_SEED - 1} 之间（现在有 {out_of_range[0]}）")
     if not _is_finite_and(settings.sample_cfg, 1):
         raise SettingsError(f"sample_cfg 不能小于 1（现在是 {settings.sample_cfg:g}）")
-    if not 0 <= settings.caption_dropout <= 1:
-        raise SettingsError(f"caption_dropout 应在 0～1 之间（现在是 {settings.caption_dropout:g}）")
-    if settings.optimizer.lower() not in {name.lower() for name in OPTIMIZERS}:
-        raise SettingsError(f"不支持的 optimizer {settings.optimizer}（可用: {', '.join(OPTIMIZERS)}）")
+    if not 0 <= settings.uncond_fraction <= 1:
+        raise SettingsError(f"uncond_fraction 应在 0～1 之间（现在是 {settings.uncond_fraction:g}）")
+    if not any(_is_same_optimizer(settings.optimizer.type, name) for name in OPTIMIZERS):
+        raise SettingsError(f"不支持的 optimizer.type {settings.optimizer.type}（可用: {', '.join(OPTIMIZERS)}）")
 
 
 def _toml_value(value: TomlValue) -> str:
@@ -121,9 +160,9 @@ def to_toml(table: TomlTable) -> str:
     return "\n".join([scalars, *sections])
 
 
-def dataset_config(view_dir: Path, settings: TrainSettings, buckets: BucketPlan) -> str:
+def dataset_config(view_dir: Path, settings: DatasetSettings, buckets: BucketPlan) -> str:
     general: dict[str, TomlValue] = {
-        "resolutions": [settings.resolution],
+        "resolutions": list(settings.resolutions),
         "enable_ar_bucket": True,
         "ar_buckets": list(buckets.aspect_ratios),
     }
@@ -131,7 +170,7 @@ def dataset_config(view_dir: Path, settings: TrainSettings, buckets: BucketPlan)
     return to_toml(general) + "\n[[directory]]\n" + to_toml(directory)
 
 
-def _model_table(models: AnimaModels, settings: TrainSettings) -> dict[str, TomlValue]:
+def _model_table(models: AnimaModels, settings: ModelSettings) -> dict[str, TomlValue]:
     table: dict[str, TomlValue] = {
         "type": "anima",
         "transformer_path": models.dit.as_posix(),
@@ -140,13 +179,26 @@ def _model_table(models: AnimaModels, settings: TrainSettings) -> dict[str, Toml
         "dtype": WEIGHT_DTYPE,
         "llm_adapter_lr": settings.llm_adapter_lr,
     }
-    if settings.timestep_shift != NO_TIMESTEP_SHIFT:
-        table["shift"] = settings.timestep_shift
+    if settings.shift != NO_SHIFT:
+        table["shift"] = settings.shift
+    return table
+
+
+def _optimizer_table(settings: OptimizerSettings) -> dict[str, TomlValue]:
+    table: dict[str, TomlValue] = {
+        "type": settings.type,
+        "lr": settings.lr,
+        "betas": ADAMW_BETAS,
+        "weight_decay": settings.weight_decay,
+        "eps": ADAMW_EPS,
+    }
+    if any(_is_same_optimizer(settings.type, name) for name in OPTIMIZERS_WITH_FOREACH):
+        table["foreach"] = True
     return table
 
 
 def _guard_table(settings: TrainSettings) -> dict[str, TomlValue]:
-    table: dict[str, TomlValue] = {guard.CHECKPOINT_EVERY_N_STEPS: settings.save_every_steps}
+    table: dict[str, TomlValue] = {guard.CHECKPOINT_EVERY_N_STEPS: settings.save_every_n_steps}
     if settings.pauses_training_for_previews:
         table[guard.PAUSE_AFTER_SAVE_SECONDS] = PAUSE_BASE_SECONDS + PAUSE_SECONDS_PER_SAMPLE * settings.sample_count
     return table
@@ -158,28 +210,23 @@ def training_config(models: AnimaModels, settings: TrainSettings, buckets: Bucke
         "output_dir": checkpoint_dir.as_posix(),
         "dataset": dataset_config_file.as_posix(),
         # 训练到 max_steps 结束。diffusion-pipe 还要求填 epochs，练满也会停，所以填一个 max_steps 之前到不了的数
-        "epochs": settings.steps // buckets.steps_per_epoch + 1,
-        "max_steps": settings.steps,
-        "micro_batch_size_per_gpu": settings.batch_size,
+        "epochs": settings.max_steps // buckets.steps_per_epoch + 1,
+        "max_steps": settings.max_steps,
+        "micro_batch_size_per_gpu": settings.micro_batch_size_per_gpu,
         "pipeline_stages": 1,
         "gradient_accumulation_steps": 1,
         "gradient_clipping": GRADIENT_CLIPPING,
         "warmup_steps": settings.warmup_steps,
-        "save_every_n_steps": settings.save_every_steps,
-        "activation_checkpointing": settings.gradient_checkpointing,
-        "uncond_fraction": settings.caption_dropout,
+        "save_every_n_steps": settings.save_every_n_steps,
+        "activation_checkpointing": settings.activation_checkpointing,
+        "uncond_fraction": settings.uncond_fraction,
+        "compile": settings.compile,
         "save_dtype": WEIGHT_DTYPE,
-        "caching_batch_size": settings.batch_size,
+        "caching_batch_size": settings.micro_batch_size_per_gpu,
         "steps_per_print": 1,
-        "model": _model_table(models, settings),
-        "adapter": {"type": "lora", "rank": settings.rank, "dtype": WEIGHT_DTYPE},
-        "optimizer": {
-            "type": settings.optimizer,
-            "lr": settings.learning_rate,
-            "betas": ADAMW_BETAS,
-            "weight_decay": settings.weight_decay,
-            "eps": ADAMW_EPS,
-        },
+        "model": _model_table(models, settings.model),
+        "adapter": {"type": "lora", "rank": settings.adapter.rank, "dtype": WEIGHT_DTYPE},
+        "optimizer": _optimizer_table(settings.optimizer),
         # diffusion-pipe 自己只能按 epoch 或分钟保存训练状态，按步数保存和出预览图时的暂停由 guard.py 做
         guard.CONFIG_TABLE: _guard_table(settings),
     }

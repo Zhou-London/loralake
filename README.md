@@ -258,23 +258,23 @@ llk -p hatsune_miku --output derived/hatsune_miku/anima   # 生成训练视图
 
 ```bash
 llk -t hatsune_miku
-llk -t hatsune_miku --trigger miku --steps 1500 --name miku_v1
+llk -t hatsune_miku --trigger miku --max-steps 1500 --name miku_v1
 ```
 
 自动生成训练视图和 diffusion-pipe 配置，然后开始训练。开始前会显示图片数、训练量、分桶等，确认后才开始。
 
-| 选项 | 说明 | 内置默认 |
-|---|---|---|
-| `--name NAME` | 输出目录名 | `<数据集>_<时间>` |
-| `--rank N` | LoRA rank | 32 |
-| `--lr X` | 学习率 | 2e-5 |
-| `--steps N` | 训练的总步数（一步是一个 batch 的一次权重更新） | 2000 |
-| `--batch-size N` | batch 大小 | 4 |
-| `--resolution N` | 训练分辨率 | 1024 |
-| `--save-every N` | 每 N 步保存一次 LoRA 和训练状态 | 200 |
-| `--gradient-checkpointing` / `--no-gradient-checkpointing` | 梯度检查点 | 开 |
-| `--auto-upload` / `--no-auto-upload` | 每次保存后自动上传训练输出（见下文） | 关 |
-| `-y` / `--yes` | 跳过确认 | |
+| 选项 | 说明 | 预设里的键 | 内置默认 |
+|---|---|---|---|
+| `--name NAME` | 输出目录名 | | `<数据集>_<时间>` |
+| `--rank N` | LoRA rank | `adapter.rank` | 32 |
+| `--lr X` | 学习率 | `optimizer.lr` | 2e-5 |
+| `--max-steps N` | 训练的总步数（一步是一个 batch 的一次权重更新） | `max_steps` | 2000 |
+| `--micro-batch-size-per-gpu N` | batch 大小 | `micro_batch_size_per_gpu` | 4 |
+| `--resolutions N` | 训练分辨率 | `dataset.resolutions` | 1024 |
+| `--save-every-n-steps N` | 每 N 步保存一次 LoRA 和训练状态 | `save_every_n_steps` | 200 |
+| `--activation-checkpointing` / `--no-activation-checkpointing` | 激活检查点 | `activation_checkpointing` | 开 |
+| `--auto-upload` / `--no-auto-upload` | 每次保存后自动上传训练输出（见下文） | `auto_upload` | 关 |
+| `-y` / `--yes` | 跳过确认 | | |
 
 优先级：命令行参数 > [预设](#预设)（默认 `presets/default.yaml`）> 内置默认。预处理的选项（`-c`、`--trigger`、`--remove-tags`、`--exclude-images`、`--dedup`/`--no-dedup`）同样适用于训练。
 
@@ -291,7 +291,7 @@ output/<name>/
 └── checkpoints/                 训练状态（训练成功后删掉）、配置副本、TensorBoard 日志、NaN 诊断信息
 ```
 
-latent 和文本缓存在训练视图目录（`derived/<数据集>/anima/`）的 `cache/` 下。选中的图片、caption 和分桶都没变时，再次训练直接用缓存，不重新编码；变了的桶会重新编码（几百张图一分钟左右）。分桶变了以后原来那些桶的缓存不会再用到，下次开始训练时自动清掉（另一个训练正在用这个数据集时不清）。LLM adapter 默认不参与训练（`llm_adapter_lr: 0`，Anima 作者的建议，与官方示例一致）。底模、Qwen3 文本编码器和 VAE 默认在 ComfyUI 的 `models/diffusion_models`、`models/text_encoders`、`models/vae` 下查找。
+latent 和文本缓存在训练视图目录（`derived/<数据集>/anima/`）的 `cache/` 下。选中的图片、caption 和分桶都没变时，再次训练直接用缓存，不重新编码；变了的桶会重新编码（几百张图一分钟左右）。分桶变了以后原来那些桶的缓存不会再用到，下次开始训练时自动清掉（另一个训练正在用这个数据集时不清）。LLM adapter 默认不参与训练（`model.llm_adapter_lr: 0`，Anima 作者的建议，与官方示例一致）。底模、Qwen3 文本编码器和 VAE 默认在 ComfyUI 的 `models/diffusion_models`、`models/text_encoders`、`models/vae` 下查找。
 
 ### 分桶
 
@@ -303,7 +303,7 @@ diffusion-pipe 按宽高比分桶，每个桶只保留 batch 大小整数倍的�
 llk --resume miku_v1
 ```
 
-训练中每次保存的 LoRA 会马上放到 `output/<name>/`，不用等训练结束就能拿去试；可以随时按 Ctrl+C 中断。训练状态（优化器、数据进度）和 LoRA 一起每 `save_every_steps` 步保存一次，只保留最新一份；中断后用 `--resume <name>` 从最近一次保存的状态继续，最多重练这么多步。续训沿用 `run.json` 里的全部设置，不能再改 `--steps`、`--lr` 等选项；数据集、筛选结果或底模和开始时不同则拒绝续训。训练成功结束后会删掉训练状态。
+训练中每次保存的 LoRA 会马上放到 `output/<name>/`，不用等训练结束就能拿去试；可以随时按 Ctrl+C 中断。训练状态（优化器、数据进度）和 LoRA 一起每 `save_every_n_steps` 步保存一次，只保留最新一份；中断后用 `--resume <name>` 从最近一次保存的状态继续，最多重练这么多步。续训沿用 `run.json` 里的全部设置，不能再改 `--max-steps`、`--lr` 等选项；数据集、筛选结果或底模和开始时不同则拒绝续训。训练成功结束后会删掉训练状态。
 
 ### 训练中出预览图：`sample_count`
 
@@ -319,7 +319,7 @@ llk --resume miku_v1
 
 ### 训练时自动上传：`auto_upload`
 
-在预设的 `train` 里写 `auto_upload: true`（或者训练时加 `--auto-upload`），每次保存 LoRA 和训练状态（每 `save_every_steps` 步）后，llk 会在后台把整个训练输出目录同步到 `HF_REPO` 的 `output/<name>/`，效果和 [`llk --upload <name>`](#经-hugging-face-中转--upload----fetch) 相同，训练不用停下来等上传。中途保存的 LoRA 在仓库里就是 `output/<name>/<name>-<步数>.safetensors`，可以直接下载使用。训练结束后会再上传一次最终结果（整理好的 LoRA，删掉训练状态）。在计算中心训练时，中途断掉也能用 `llk --fetch <name>` 取回最近一次保存的结果，在别的机器上 `llk --resume` 续训。
+在预设的 `train` 里写 `auto_upload: true`（或者训练时加 `--auto-upload`），每次保存 LoRA 和训练状态（每 `save_every_n_steps` 步）后，llk 会在后台把整个训练输出目录同步到 `HF_REPO` 的 `output/<name>/`，效果和 [`llk --upload <name>`](#经-hugging-face-中转--upload----fetch) 相同，训练不用停下来等上传。中途保存的 LoRA 在仓库里就是 `output/<name>/<name>-<步数>.safetensors`，可以直接下载使用。训练结束后会再上传一次最终结果（整理好的 LoRA，删掉训练状态）。在计算中心训练时，中途断掉也能用 `llk --fetch <name>` 取回最近一次保存的结果，在别的机器上 `llk --resume` 续训。
 
 - 开始训练前会先连接 Hugging Face，检查 `HF_API_KEY`（需要 write 权限）；连不上就不开始训练，用 `--no-auto-upload` 关掉即可。
 - 上传失败（比如网络断了）只会提示，不影响训练，下次保存后会再同步一次。上一次还没传完又保存了，会等它传完再传最新的。
@@ -341,7 +341,7 @@ llk --resume miku_v1
 
 ## 预设
 
-预设是数据目录的 `presets/` 下的 YAML 文件，分 `preprocess` 和 `train` 两节，只需写要改的键，没写的用内置默认。命令行参数优先于预设。用 `-c 预设名` 选择，例如 `presets/style.yaml` 对应 `-c style`；不加 `-c` 时用 `presets/default.yaml`。
+预设是数据目录的 `presets/` 下的 YAML 文件，分 `preprocess` 和 `train` 两节，只需写要改的键，没写的用内置默认。`train` 里除了 `sample_*` 和 `auto_upload`，键名和所在的表（`model`、`adapter`、`optimizer`）都和 diffusion-pipe 的配置文件一样，含义也一样；`dataset` 对应它的数据集配置文件。命令行参数优先于预设。用 `-c 预设名` 选择，例如 `presets/style.yaml` 对应 `-c style`；不加 `-c` 时用 `presets/default.yaml`。
 
 下面列出全部键及其内置默认值：
 
@@ -361,19 +361,24 @@ preprocess:
   include_artist: true    # 加入 "@画师名"
 
 train:
-  rank: 32
-  learning_rate: 2.0e-5   # Anima 作者的建议：rank 32 的 LoRA 从 2e-5 起步，再按效果增减
-  steps: 2000             # 训练的总步数，一步是一个 batch 的一次权重更新
-  batch_size: 4
-  resolution: 1024
-  save_every_steps: 200   # 每隔多少步保存 LoRA 和训练状态（用于 --resume 和 NaN 回退）；结束时总会保存
-  optimizer: adamw_optimi # 也可用 StableAdamW、AdamW8bitKahan（LoRA 权重是 bf16，只支持带 Kahan 补偿的优化器）
-  weight_decay: 0.01      # 权重衰减
-  warmup_steps: 0         # 开头这么多步里学习率从接近 0 线性升到 learning_rate（diffusion-pipe 的示例配置是 100）
-  llm_adapter_lr: 0       # LLM adapter 的学习率，0 是不训练它（作者的建议；数据很多、全新概念很多时才值得试）
-  timestep_shift: 1       # 时间步偏移，大于 1 时多训练噪声大的时间步（diffusion-pipe 的 shift），1 是不偏移
-  caption_dropout: 0      # 以空 caption 训练的比例（diffusion-pipe 的 uncond_fraction）
-  gradient_checkpointing: true
+  max_steps: 2000         # 训练的总步数，一步是一个 batch 的一次权重更新
+  micro_batch_size_per_gpu: 4   # batch 大小
+  warmup_steps: 0         # 开头这么多步里学习率从接近 0 线性升到 optimizer.lr（diffusion-pipe 的示例配置是 100）
+  save_every_n_steps: 200 # 每隔多少步保存 LoRA，llk 同时保存训练状态（用于 --resume 和 NaN 回退）；结束时总会保存
+  activation_checkpointing: true   # 激活检查点，省显存
+  uncond_fraction: 0      # 以空 caption 训练的比例
+  compile: false          # 用 torch.compile 编译模型：第一步要多等半分钟左右，之后每步更快；结果和不编译不是逐位相同
+  dataset:
+    resolutions: [1024]   # 训练分辨率，只支持写一个
+  model:
+    llm_adapter_lr: 0     # LLM adapter 的学习率，0 是不训练它（作者的建议；数据很多、全新概念很多时才值得试）
+    shift: 1              # 时间步偏移，大于 1 时多训练噪声大的时间步，1 是不偏移
+  adapter:
+    rank: 32
+  optimizer:
+    type: adamw_optimi    # 也可用 StableAdamW、AdamW8bitKahan（LoRA 权重是 bf16，只支持带 Kahan 补偿的优化器）
+    lr: 2.0e-5            # Anima 作者的建议：rank 32 的 LoRA 从 2e-5 起步，再按效果增减
+    weight_decay: 0.01    # 权重衰减
   sample_count: 0         # 每次保存 LoRA 后用它出几张预览图，0 是不出图（见「训练中出预览图」）
   sample_prompts: []      # 预览图的正向提示词（列表），轮流使用；不写就从训练集的 caption 里固定挑几条
   sample_positive: "masterpiece, best quality, score_7"

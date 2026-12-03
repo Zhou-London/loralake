@@ -12,7 +12,7 @@ from .presets import Preset, PresetError, apply_options
 from .train import diffpipe
 from .train.buckets import BucketPlan
 from .train.layout import RunLayout
-from .train.legacy import with_epochs_converted_to_steps, without_removed_settings
+from .train.legacy import with_diffusion_pipe_keys, with_epochs_converted_to_steps, without_removed_settings
 from .train.models import AnimaModels
 from .train.settings import TrainSettings
 
@@ -103,8 +103,8 @@ def _recorded_select(manifest: ManifestJson) -> SelectOptions:
 def _recorded_settings(manifest: ManifestJson) -> TrainSettings:
     buckets = manifest["buckets"]
     steps_per_epoch_when_recorded = sum(count // buckets["batch_size"] for count in buckets["images"])
-    settings = with_epochs_converted_to_steps(without_removed_settings(manifest["settings"]),
-                                              steps_per_epoch_when_recorded)
+    settings = with_epochs_converted_to_steps(
+        with_diffusion_pipe_keys(without_removed_settings(manifest["settings"])), steps_per_epoch_when_recorded)
     return apply_options(TrainSettings(), settings, "settings")
 
 
