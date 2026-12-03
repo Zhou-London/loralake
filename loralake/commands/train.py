@@ -8,6 +8,7 @@ from ..core.config import Config
 from ..core.console import confirm_or_cancel, console
 from ..core.dataset import METADATA_FILE, dataset_name, find_dataset, require_dataset
 from ..core.errors import CommandError, ExitCode
+from ..core.files import human_size
 from ..manifest import read_manifest, write_manifest
 from ..preprocess.anima import anima_caption
 from ..preprocess.selection import Selection
@@ -63,12 +64,20 @@ class TrainingJob:
             table.add_row("自动上传", f"每次保存后上传到 {self.uploader.url}")
         console.print(table)
 
-    def write_configs(self, config: Config) -> None:
+    def _remove_caches_no_longer_used(self, view_dir: Path) -> None:
+        removed = diffpipe.remove_caches_of_other_buckets(view_dir, self.buckets)
+        if removed is None:
+            console.print("[dim]另一个训练正在用这个数据集的编码缓存，这次不清理旧缓存")
+        elif removed.directories:
+            console.print(f"[dim]清理了分桶变化后不再用到的编码缓存: {human_size(removed.size)}")
+
+    def write_configs(self, config: Config) -> Path:
         with console.status("正在生成训练视图 ..."):
             view = materialize_view(self.dataset_dir, self.selection.records,
                                     training_view_dir(self.dataset_dir, config),
                                     lambda record: anima_caption(record, self.preset.caption))
         console.print(f"训练视图: {view.path}（更新 caption {view.captions_written:,} 个）")
+        self._remove_caches_no_longer_used(view.path)
 
         layout, settings = self.layout, self.preset.train
         layout.checkpoints.mkdir(parents=True, exist_ok=True)
@@ -76,10 +85,13 @@ class TrainingJob:
         layout.train_config.write_text(
             to_toml(training_config(self.models, settings, self.buckets, layout.dataset_config, layout.checkpoints)),
             encoding="utf-8")
+        return view.path
 
     def run(self, config: Config, resume_from: diffpipe.TrainingState | None) -> int:
-        self.write_configs(config)
-        return run_session(self.layout, self.preset.train, self.buckets, resume_from, self.uploader, self.previewer)
+        view_dir = self.write_configs(config)
+        with diffpipe.caches_in_use(view_dir):
+            return run_session(self.layout, self.preset.train, self.buckets, resume_from, self.uploader,
+                               self.previewer)
 
 
 def _locate_models(config: Config) -> AnimaModels:

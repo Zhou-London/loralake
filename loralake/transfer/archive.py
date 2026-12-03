@@ -1,7 +1,7 @@
 import os
 import shutil
 import sys
-from collections.abc import Iterator
+from collections.abc import Callable, Iterator
 from contextlib import contextmanager
 from dataclasses import dataclass
 from pathlib import Path
@@ -23,6 +23,10 @@ COMPRESSION_LEVEL = 10
 UNFINISHED_FILE_SUFFIXES = (".part", PARTIAL_SUFFIX)
 NOT_A_DIRECTORY_NAME = frozenset({"", ".", ".."})
 CORRUPT_ARCHIVE_ERRORS = (tarfile.TarError, zstd.ZstdError, EOFError)
+# tar 里的修改时间是浮点秒，精确不到纳秒；数据集里的缓存靠文件大小和纳秒修改时间认图片，差一点就全部失效
+EXACT_MTIME_HEADER = "LORALAKE.mtime_ns"
+
+type MemberEdit = Callable[[tarfile.TarInfo], tarfile.TarInfo]
 
 
 class ArchiveError(LoralakeError):
@@ -58,10 +62,13 @@ def _compression_options() -> dict[int, int]:
     return options
 
 
-def _without_owner(info: tarfile.TarInfo) -> tarfile.TarInfo:
-    info.uid = info.gid = 0
-    info.uname = info.gname = ""
-    return info
+def _without_owner_and_with_exact_mtime_of(path: Path) -> MemberEdit:
+    def edit(info: tarfile.TarInfo) -> tarfile.TarInfo:
+        info.uid = info.gid = 0
+        info.uname = info.gname = ""
+        info.pax_headers = {EXACT_MTIME_HEADER: str(path.stat().st_mtime_ns)}
+        return info
+    return edit
 
 
 def pack_dataset(dataset_dir: Path, archive: Path) -> PackedArchive:
@@ -74,7 +81,8 @@ def pack_dataset(dataset_dir: Path, archive: Path) -> PackedArchive:
         task = progress.add_task("打包", total=total_bytes)
         for path in files:
             name_in_archive = f"{dataset_dir.name}/{path.relative_to(dataset_dir).as_posix()}"
-            tar.add(path, arcname=name_in_archive, recursive=False, filter=_without_owner)
+            tar.add(path, arcname=name_in_archive, recursive=False,
+                    filter=_without_owner_and_with_exact_mtime_of(path))
             progress.advance(task, path.stat().st_size)
     return PackedArchive(archive, len(files), total_bytes)
 
@@ -97,15 +105,22 @@ def packed_dataset_name(archive: Path) -> str:
 
 
 def _extract(archive: Path, dataset_name: str, target: Path) -> None:
+    exact_mtime_of: dict[str, int] = {}
+
     def only_inside_dataset(member: tarfile.TarInfo, destination: str) -> tarfile.TarInfo | None:
         if not member.name.startswith(f"{dataset_name}/"):
             raise ArchiveError(f"{archive} 里有数据集目录之外的文件：{member.name}")
-        return tarfile.data_filter(member, destination)
+        checked = tarfile.data_filter(member, destination)
+        if checked.isreg() and (mtime := checked.pax_headers.get(EXACT_MTIME_HEADER, "")).isdecimal():
+            exact_mtime_of[checked.name] = int(mtime)
+        return checked
 
     with (_reporting_corruption(), byte_progress() as progress,
           progress.wrap_file(archive.open("rb"), total=archive.stat().st_size, description="解压") as compressed,
           tarfile.open(fileobj=compressed, mode="r|zst") as tar):
         tar.extractall(target, filter=only_inside_dataset)
+    for name, mtime in exact_mtime_of.items():
+        os.utime(target / name, ns=(mtime, mtime))
 
 
 def unpack_dataset(archive: Path, dataset_name: str, datasets_dir: Path) -> Path:

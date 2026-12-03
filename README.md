@@ -291,7 +291,7 @@ output/<name>/
 └── checkpoints/                 训练状态（训练成功后删掉）、配置副本、TensorBoard 日志、NaN 诊断信息
 ```
 
-latent 和文本缓存在训练视图目录（`derived/<数据集>/anima/`）的 `cache/` 下。LLM adapter 默认不参与训练（`llm_adapter_lr: 0`，Anima 作者的建议，与官方示例一致）。底模、Qwen3 文本编码器和 VAE 默认在 ComfyUI 的 `models/diffusion_models`、`models/text_encoders`、`models/vae` 下查找。
+latent 和文本缓存在训练视图目录（`derived/<数据集>/anima/`）的 `cache/` 下。选中的图片、caption 和分桶都没变时，再次训练直接用缓存，不重新编码；变了的桶会重新编码（几百张图一分钟左右）。分桶变了以后原来那些桶的缓存不会再用到，下次开始训练时自动清掉（另一个训练正在用这个数据集时不清）。LLM adapter 默认不参与训练（`llm_adapter_lr: 0`，Anima 作者的建议，与官方示例一致）。底模、Qwen3 文本编码器和 VAE 默认在 ComfyUI 的 `models/diffusion_models`、`models/text_encoders`、`models/vae` 下查找。
 
 ### 分桶
 
@@ -402,6 +402,8 @@ llk --unpack /path/to/hatsune_miku.tar.zst      # 也可以直接给压缩包路
 
 把整个数据集目录（图片、caption、`metadata.jsonl`、`review.json` 等，跳过下载到一半的 `.part` 文件）打成一个 tar + zstd 压缩包，放在 `datasets/` 下。图片本身是 WebP，基本压不小，打包主要是方便拷贝和上传；压缩包带校验和，传输损坏会在解压时报错。
 
+`--review` 的结果和缓存（`review.json`、查重的哈希和画面特征、补标的预测）都在数据集目录里，跟着压缩包走。这些缓存靠文件大小和修改时间认图片，压缩包里记了精确到纳秒的修改时间，解压后原样恢复，所以在另一台机器上训练不用重新查重和补标，也不需要再下载那两个模型。训练视图和 latent 缓存（`derived/` 下）不在压缩包里，换机器后第一次训练会重新编码一次。
+
 解压时数据集名取自压缩包内容。目标已存在时会先询问，确认后整个替换（`-y` 跳过询问）；解压失败不会动原有的数据集。
 
 `llk --upload` 会自动打包上传，`llk --fetch` 会自动下载解压，经 Hugging Face 中转时不需要手动打包。
@@ -433,7 +435,7 @@ llk --fetch kincora                  # 仓库的 datasets/kincora.tar.zst → da
 在新机器上 `git clone` + `./install.sh`（或 Docker）之后，按[数据目录](#数据目录)里的内容逐项处理：
 
 - `config`：复制旧机器的，按新机器改 `COMFY_MODELS_PATH` 等路径；或者重新从 `config.example` 填写
-- `datasets/`：需要继续用的数据集复制 `datasets/<tag>/`，或者在旧机器上 `llk --upload`、新机器上 `llk --fetch`；下载中断的数据集复制过去后重新运行 `llk -d` 可以续传
+- `datasets/`：需要继续用的数据集复制 `datasets/<tag>/`（用 `cp -a`、`rsync -a` 这类保留修改时间的方式，否则查重和补标的缓存会失效），或者在旧机器上 `llk --upload`、新机器上 `llk --fetch`；下载中断的数据集复制过去后重新运行 `llk -d` 可以续传
 - `presets/`：自己改过的 `presets/*.yaml` 记得提交或一并复制
 - `output/`：要保留或要续训的训练输出，复制或经 `--upload` / `--fetch` 中转
 - `derived/` 和 `.cache/` 不用复制：前者训练时会重新生成，后者会自动重新下载

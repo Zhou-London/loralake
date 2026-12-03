@@ -1,17 +1,21 @@
+import fcntl
 import importlib.util
 import os
 import re
 import shutil
 import subprocess
 import sys
-from collections.abc import Callable
+from collections.abc import Callable, Iterator
+from contextlib import contextmanager
 from dataclasses import dataclass
 from pathlib import Path
 
 from ..core.config import REPO_ROOT
 from ..core.errors import LoralakeError
+from ..core.files import folder_size
 from ..core.jsonio import parse_json
 from . import guard
+from .buckets import BucketPlan
 from .layout import RunLayout
 from .logparse import (GuardStepLogged, LogEvent, PausedForPreviews, SavingLora, SavingState, StepFinished,
                        parse_line, strip_ansi)
@@ -30,6 +34,13 @@ STATE_DIR = re.compile(r"^global_step(\d+)$")
 STATE_DIR_GLOB = "global_step*"
 # 内容是最新一份训练状态的目录名，新状态写完后 DeepSpeed 才更新它
 LATEST_FILE = "latest"
+CACHE_DIR = "cache"
+CACHE_LOCK_FILE = "in_use.lock"
+CACHE_METADATA_DIR = "metadata"
+# 每个桶的缓存目录名里带着三位小数的宽高比：ar_frames_0.703_1、cache_0.703x864x1216x1、grouped_metadata_0.703_1
+ASPECT_RATIO_DIGITS_IN_CACHE_NAMES = 3
+CACHE_OF_A_BUCKET = re.compile(
+    rf"^(?:ar_frames|cache|grouped_metadata)_(\d+\.\d{{{ASPECT_RATIO_DIGITS_IN_CACHE_NAMES}}})[_x]")
 READ_CHUNK = 1 << 16
 LOG_TAIL_LINES = 25
 UNKNOWN_COMMIT = "unknown"
@@ -131,6 +142,50 @@ def _save_label(adapter_dir_name: str) -> str:
     if match and match[1] == STEP_ADAPTER_DIR_PREFIX:
         return f"第 {int(match[2]):,} 步"
     return adapter_dir_name
+
+
+@dataclass(frozen=True)
+class RemovedCaches:
+    directories: int
+    size: int
+
+
+def _cache_lock_file(view_dir: Path) -> Path:
+    lock_file = view_dir / CACHE_DIR / CACHE_LOCK_FILE
+    lock_file.parent.mkdir(parents=True, exist_ok=True)
+    return lock_file
+
+
+@contextmanager
+def caches_in_use(view_dir: Path) -> Iterator[None]:
+    with _cache_lock_file(view_dir).open("a") as lock:
+        fcntl.flock(lock, fcntl.LOCK_SH)
+        yield
+
+
+def _aspect_ratio_in_cache_names(aspect_ratio: float) -> str:
+    digits = ASPECT_RATIO_DIGITS_IN_CACHE_NAMES
+    return f"{round(aspect_ratio, digits):.{digits}f}"
+
+
+def _caches_of_other_buckets(view_dir: Path, buckets: BucketPlan) -> list[Path]:
+    used = set(map(_aspect_ratio_in_cache_names, buckets.aspect_ratios))
+    candidates = [*(view_dir / CACHE_DIR).glob("*/*"), *(view_dir / CACHE_DIR).glob(f"*/{CACHE_METADATA_DIR}/*")]
+    return [directory for directory in candidates
+            if directory.is_dir() and (bucket := CACHE_OF_A_BUCKET.match(directory.name)) and bucket[1] not in used]
+
+
+def remove_caches_of_other_buckets(view_dir: Path, buckets: BucketPlan) -> RemovedCaches | None:
+    with _cache_lock_file(view_dir).open("a") as lock:
+        try:
+            fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        except BlockingIOError:
+            return None
+        unused = _caches_of_other_buckets(view_dir, buckets)
+        size = sum(map(folder_size, unused))
+        for directory in unused:
+            shutil.rmtree(directory)
+        return RemovedCaches(len(unused), size)
 
 
 class SaveWatcher:
