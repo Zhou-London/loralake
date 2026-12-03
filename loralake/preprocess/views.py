@@ -5,10 +5,10 @@ from collections.abc import Callable, Iterable
 from dataclasses import dataclass
 from pathlib import Path
 
-from ..core.dataset import Record
+from ..core.dataset import RECORD_KEY_PATTERN, Record
 
 CAPTION_SUFFIX = ".txt"
-OWNED_FILE = re.compile(r"^([a-z0-9]+_\d+)[._]")
+FILE_OF_A_RECORD = re.compile(rf"^({RECORD_KEY_PATTERN})[._]")
 
 
 @dataclass
@@ -21,20 +21,18 @@ class ViewSummary:
     removed: int = 0
 
 
-def _same_content(src: Path, dst: Path) -> bool:
+def _is_same_file_or_same_size(src: Path, dst: Path) -> bool:
     try:
         return os.path.samefile(src, dst) or src.stat().st_size == dst.stat().st_size
     except OSError:
         return False
 
 
-def _link_or_copy(src: Path, dst: Path) -> bool:
-    dst.unlink(missing_ok=True)
+def _try_hard_link(src: Path, dst: Path) -> bool:
     try:
         os.link(src, dst)
         return True
     except OSError:
-        shutil.copy2(src, dst)
         return False
 
 
@@ -45,8 +43,8 @@ def _write_if_changed(path: Path, text: str) -> bool:
     return True
 
 
-def _owner_stem(file: Path) -> str | None:
-    match = OWNED_FILE.match(file.name)
+def _record_key_of(file: Path) -> str | None:
+    match = FILE_OF_A_RECORD.match(file.name)
     return match.group(1) if match else None
 
 
@@ -59,16 +57,18 @@ def materialize_view(dataset_dir: Path, records: Iterable[Record], view_dir: Pat
         source = dataset_dir / record.file
         image = view_dir / record.file
         expected_stems.add(image.stem)
-        if not _same_content(source, image):
-            if _link_or_copy(source, image):
+        if not _is_same_file_or_same_size(source, image):
+            image.unlink(missing_ok=True)
+            if _try_hard_link(source, image):
                 summary.linked += 1
             else:
+                shutil.copy2(source, image)
                 summary.copied += 1
         summary.captions_written += _write_if_changed(image.with_suffix(CAPTION_SUFFIX), caption(record))
         summary.images += 1
     for file in view_dir.iterdir():
-        stem = _owner_stem(file)
-        if file.is_file() and stem is not None and stem not in expected_stems:
+        key = _record_key_of(file)
+        if file.is_file() and key is not None and key not in expected_stems:
             file.unlink()
             summary.removed += 1
     return summary

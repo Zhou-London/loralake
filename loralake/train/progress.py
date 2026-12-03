@@ -1,49 +1,40 @@
-"""训练时终端里的进度显示：把 diffusion-pipe 的输出分成几个阶段，每个阶段一行。
-
-  ✓ 启动                                              0:00:12
-  ✓ 扫描数据集   ━━━━━━━━━━━━━━━━━━━━━━                0:00:01
-  ⠋ 编码图片     ━━━━━━━━━━╸━━━━━━━━━━━  64/139 张     0:00:21  剩余 0:00:20  宽高比 0.703（864×1216）
-    ……
-  ⠋ 训练         ━━━━━━━━━━━╸━━━━━━━━━━  55/160 步     0:03:40  剩余 0:07:10  epoch 7 · loss 0.1185 · 梯度 0.42
-
-这个文件里的正则就是 llk 依赖的全部 diffusion-pipe 输出格式（diffpipe.py 也用它们判断保存的时刻）。
-
-diffusion-pipe 编码 latent / caption 时的 tqdm 只按单个宽高比桶里的 batch 计数，这里结合 BucketPlan 里
-每个桶的图片数，换算成全部图片的总进度。
-"""
-
-import re
 from dataclasses import dataclass
+from enum import Enum
+from types import TracebackType
+from typing import Self
 
 from rich.console import Console
 from rich.progress import (BarColumn, Progress, ProgressColumn, SpinnerColumn, Task, TaskID, TextColumn,
                            TimeElapsedColumn)
 from rich.text import Text
 
-from . import guard
 from .buckets import BucketPlan
+from .logparse import (CacheLengthReported, DatasetLoading, Encoded, EncodingBucket, EncodingStarted,
+                       GuardStepLogged, LogEvent, PausedForPreviews, SavingLora, SavingState, StatusText,
+                       StepFinished, TqdmBar)
 
-ANSI_ESCAPE = re.compile(r"\x1b\[[0-9;]*[A-Za-z]")
-STEP_PROGRESS = re.compile(r"steps: (\d+) loss: (\S+)")
-TQDM_PROGRESS = re.compile(r"(\d+)/(\d+) \[")
-GUARD_STEP = re.compile(re.escape(guard.LOG_PREFIX) + r" step (\d+) (?:epoch (\d+) )?.*?grad_norm (\S+)")
-CACHE_START = re.compile(r"caching (latents|text embeddings): (?![\[(])")
-CACHE_BUCKET = re.compile(r"caching (latents|text embeddings): [\[(]([0-9.]+),(?: (\d+), (\d+),)?")
-CACHE_LENGTH = re.compile(r"\[CACHE\] Existing cache length: (\d+)")
-DATASET_START = re.compile(r"Grouped metadata is not cached|Found grouped metadata cache")
-GUARD_PAUSED = re.compile(re.escape(guard.LOG_PREFIX) + r" paused step (\d+)")
-SAVING_MODEL = re.compile(r"Saving model to directory (\S+)")
-SAVING_STATE = re.compile(r"Checkpoint (global_step\d+) is about to be saved")
-LOG_PREFIX = re.compile(r"^\s*(?:\[[^]]*\]\s*)*(?:\[?(?:INFO|WARNING|ERROR|DEBUG)\]?\s*)?(?:\[[^]]*\]\s*)*")
 STATUS_WIDTH = 50
+SCAN_LABEL_WIDTH = STATUS_WIDTH - 12
+BAR_WIDTH = 28
+ASPECT_RATIO_DIGITS = 3
+ASPECT_RATIO_TOLERANCE = 1e-3
+UNLABELLED_SCAN_BAR = "列出文件"
 
-LAUNCH, SCAN, LATENTS, CAPTIONS, LOADING, TRAINING = "启动", "扫描数据集", "编码图片", "编码 caption", "加载模型", "训练"
-CACHE_PHASES = {"latents": LATENTS, "text embeddings": CAPTIONS}
+
+class Phase(Enum):
+    LAUNCH = "启动"
+    SCAN = "扫描数据集"
+    ENCODE_IMAGES = "编码图片"
+    ENCODE_CAPTIONS = "编码 caption"
+    LOAD = "加载模型"
+    TRAIN = "训练"
+
+
+ENCODING_PHASES = {Encoded.IMAGES: Phase.ENCODE_IMAGES, Encoded.CAPTIONS: Phase.ENCODE_CAPTIONS}
+PHASES_SHOWING_LOG_TEXT = (Phase.LAUNCH, Phase.LOAD, Phase.SCAN)
 
 
 class RemainingColumn(ProgressColumn):
-    """只给知道总量、还没完成的阶段显示剩余时间。"""
-
     def render(self, task: Task) -> Text:
         if task.finished or task.total is None or task.time_remaining is None:
             return Text("")
@@ -52,177 +43,170 @@ class RemainingColumn(ProgressColumn):
         return Text(f"剩余 {hours}:{minutes:02d}:{seconds:02d}", style="progress.remaining")
 
 
-def readable_status(line: str) -> str:
-    """普通日志行去掉时间戳和级别前缀后的内容；进度条和每步的诊断行返回空。"""
-    if guard.LOG_PREFIX in line:
-        return ""
-    text = LOG_PREFIX.sub("", line).strip()
-    return "" if "%|" in text or "it/s]" in text or "s/it]" in text else text[:STATUS_WIDTH]
-
-
 @dataclass
-class _CacheBucket:
-    size: int  # 这个桶的图片数，不知道时为 0
+class _EncodingBucketProgress:
+    aspect_ratio: float
+    planned_images: int
     fraction: float = 0.0
+
+    @property
+    def encoded_images(self) -> int:
+        return round(self.planned_images * self.fraction)
 
 
 class TrainingProgress:
-    """读 diffusion-pipe 的输出行，更新各阶段的进度条。"""
-
     def __init__(self, console: Console, buckets: BucketPlan, total_steps: int, resume_step: int = 0) -> None:
         self.total_steps = total_steps
         self.resume_step = resume_step
         self.images = sum(buckets.images)
-        self.bucket_sizes = {round(ratio, 3): count for ratio, count in zip(buckets.aspect_ratios, buckets.images)}
+        self.planned_images_by_ratio = {round(ratio, ASPECT_RATIO_DIGITS): count
+                                        for ratio, count in zip(buckets.aspect_ratios, buckets.images)}
         self.progress = Progress(
             SpinnerColumn(finished_text="[green]✓"),
             TextColumn("[bold]{task.description}"),
-            BarColumn(bar_width=28),
+            BarColumn(bar_width=BAR_WIDTH),
             TextColumn("{task.fields[count]}"),
             TimeElapsedColumn(),
             RemainingColumn(),
             TextColumn("[dim]{task.fields[status]}"),
             console=console,
         )
-        self.tasks: dict[str, TaskID] = {}
-        self.current: str | None = None
-        self.done: set[str] = set()
-        # 正在编码的阶段：已完成的桶的图片数，和当前桶
-        self.cached_images = 0
-        self.bucket: _CacheBucket | None = None
-        self.bucket_ratio: float | None = None
+        self.tasks: dict[Phase, TaskID] = {}
+        self.current: Phase | None = None
+        self.done: set[Phase] = set()
+        self.images_in_finished_buckets = 0
+        self.bucket: _EncodingBucketProgress | None = None
         self.loss = ""
         self.grad_norm = ""
-        self.epoch: int | None = None  # diffusion-pipe 数据加载器的 epoch（guard 每步打印）
+        self.epoch: int | None = None
 
-    def __enter__(self) -> "TrainingProgress":
+    def __enter__(self) -> Self:
         self.progress.__enter__()
-        self._start(LAUNCH)
+        self._start(Phase.LAUNCH)
         return self
 
-    def __exit__(self, *exc: object) -> None:
-        self.progress.__exit__(*exc)
+    def __exit__(self, exc_type: type[BaseException] | None, exc: BaseException | None,
+                 traceback: TracebackType | None) -> None:
+        self.progress.__exit__(exc_type, exc, traceback)
 
-    # ---- 阶段 ----
+    @property
+    def _is_encoding(self) -> bool:
+        return self.current in ENCODING_PHASES.values()
 
-    def _start(self, phase: str) -> None:
+    def _start(self, phase: Phase) -> None:
         if phase == self.current or phase in self.done:
             return
         if self.current is not None:
             self._finish(self.current)
         self.current = phase
-        if phase in (LATENTS, CAPTIONS):
-            self.cached_images, self.bucket, self.bucket_ratio = 0, None, None
-            self.tasks[phase] = self.progress.add_task(phase, total=self.images or None, count=self._count(0, "张"),
-                                                       status="")
-        elif phase == TRAINING:
-            self.tasks[phase] = self.progress.add_task(phase, total=self.total_steps, completed=self.resume_step,
-                                                       count=self._count(self.resume_step, "步"), status="")
+        if phase in ENCODING_PHASES.values():
+            self.images_in_finished_buckets, self.bucket = 0, None
+            self.tasks[phase] = self.progress.add_task(phase.value, total=self.images or None,
+                                                       count=self._images_text(0), status="")
+        elif phase == Phase.TRAIN:
+            self.tasks[phase] = self.progress.add_task(phase.value, total=self.total_steps,
+                                                       completed=self.resume_step,
+                                                       count=self._steps_text(self.resume_step), status="")
         else:
-            self.tasks[phase] = self.progress.add_task(phase, total=None, count="", status="")
+            self.tasks[phase] = self.progress.add_task(phase.value, total=None, count="", status="")
 
-    def _finish(self, phase: str) -> None:
+    def _finish(self, phase: Phase) -> None:
         task_id = self.tasks[phase]
         task = self.progress.tasks[task_id]
         if task.total is None:
             self.progress.update(task_id, total=1, completed=1, status="")
-        elif phase in (LATENTS, CAPTIONS):
-            self.progress.update(task_id, completed=task.total, count=self._count(int(task.total), "张"), status="")
-        elif phase == TRAINING:
+        elif phase in ENCODING_PHASES.values():
+            self.progress.update(task_id, completed=task.total, count=self._images_text(int(task.total)), status="")
+        elif phase == Phase.TRAIN:
             self.progress.update(task_id, status=self._training_status())
         self.done.add(phase)
 
     def finish(self, success: bool) -> None:
-        """训练进程退出后调用：成功时把最后一个阶段标成完成。"""
         if success and self.current is not None and self.current not in self.done:
-            if self.current == TRAINING:
-                task_id = self.tasks[TRAINING]
+            if self.current == Phase.TRAIN:
+                task_id = self.tasks[Phase.TRAIN]
                 completed = int(self.progress.tasks[task_id].completed)
                 self.total_steps = completed
-                self.progress.update(task_id, total=completed, count=self._count(completed, "步"))
+                self.progress.update(task_id, total=completed, count=self._steps_text(completed))
             self._finish(self.current)
 
-    def _count(self, done: int, unit: str) -> str:
-        if unit == "步":
-            return f"{done:,}/{self.total_steps:,} 步"
+    def _steps_text(self, done: int) -> str:
+        return f"{done:,}/{self.total_steps:,} 步"
+
+    def _images_text(self, done: int) -> str:
         return f"{done:,}/{self.images:,} 张" if self.images else ""
 
-    # ---- 读取一行输出 ----
+    def handle(self, event: LogEvent | None) -> None:
+        match event:
+            case StepFinished(step, loss):
+                self._on_step(step, loss)
+            case GuardStepLogged(epoch, grad_norm):
+                self.epoch = self.epoch if epoch is None else epoch
+                self.grad_norm = grad_norm
+            case PausedForPreviews():
+                self._note_while_training("出预览图，训练暂停中")
+            case DatasetLoading():
+                # 第一次出现是扫描数据集；编码完 latent 之后 diffusion-pipe 会再读一遍缓存，那时已经在准备训练
+                images_encoded = Phase.ENCODE_IMAGES in self.done or self.current == Phase.ENCODE_IMAGES
+                self._start(Phase.LOAD if images_encoded else Phase.SCAN)
+            case EncodingStarted(encoded):
+                self._start(ENCODING_PHASES[encoded] if self._is_before_loading() else Phase.LOAD)
+            case EncodingBucket(aspect_ratio, width, height) if self._is_encoding:
+                self._on_bucket(aspect_ratio, width, height)
+            case CacheLengthReported(length) if self._is_encoding and self.bucket and self.bucket.planned_images:
+                self._on_bucket_fraction(min(length / self.bucket.planned_images, 1.0))
+            case SavingLora(directory):
+                self._note_while_training(f"保存 LoRA {directory}")
+            case SavingState(directory):
+                self._note_while_training(f"保存训练状态 {directory}")
+            case TqdmBar():
+                self._on_tqdm(event)
+            case StatusText(text) if self.current in PHASES_SHOWING_LOG_TEXT:
+                self.progress.update(self.tasks[self.current], status=text[:STATUS_WIDTH])
 
-    def feed(self, raw_line: str) -> None:
-        line = ANSI_ESCAPE.sub("", raw_line)
-        if match := STEP_PROGRESS.search(line):
-            self._on_step(int(match[1]), match[2])
-        elif match := GUARD_STEP.search(line):
-            if match[2]:
-                self.epoch = int(match[2])
-            self.grad_norm = match[3]
-        elif GUARD_PAUSED.search(line):
-            self._training_note("出预览图，训练暂停中")
-        elif DATASET_START.search(line):
-            # 第一次出现是扫描数据集；编码完 latent 之后 diffusion-pipe 会再读一遍缓存，那时已经在准备训练
-            self._start(LOADING if LATENTS in self.done or self.current == LATENTS else SCAN)
-        elif match := CACHE_START.search(line):
-            phase = CACHE_PHASES[match[1]]
-            self._start(phase if self._before_loading() else LOADING)
-        elif match := CACHE_BUCKET.search(line):
-            if self.current in (LATENTS, CAPTIONS):
-                self._on_bucket(float(match[2]), match[3], match[4])
-        elif match := CACHE_LENGTH.search(line):
-            if self.current in (LATENTS, CAPTIONS) and self.bucket and self.bucket.size:
-                self._on_bucket_fraction(min(int(match[1]) / self.bucket.size, 1.0))
-        elif match := SAVING_MODEL.search(line):
-            self._training_note(f"保存 LoRA {match[1]}")
-        elif match := SAVING_STATE.search(line):
-            self._training_note(f"保存训练状态 {match[1]}")
-        elif match := TQDM_PROGRESS.search(line):
-            self._on_tqdm(int(match[1]), int(match[2]), line)
-        elif status := readable_status(line):
-            if self.current in (LAUNCH, LOADING, SCAN):
-                self.progress.update(self.tasks[self.current], status=status)
+    def _is_before_loading(self) -> bool:
+        return (Phase.LOAD not in self.done and self.current != Phase.LOAD
+                and Phase.ENCODE_CAPTIONS not in self.done)
 
-    def _before_loading(self) -> bool:
-        return LOADING not in self.done and self.current != LOADING and CAPTIONS not in self.done
-
-    def _on_bucket(self, ratio: float, width: str | None, height: str | None) -> None:
-        if ratio != self.bucket_ratio:
+    def _on_bucket(self, aspect_ratio: float, width: str | None, height: str | None) -> None:
+        if self.bucket is None or aspect_ratio != self.bucket.aspect_ratio:
             if self.bucket is not None:
-                self.cached_images += self.bucket.size
-            self.bucket_ratio = ratio
-            self.bucket = _CacheBucket(self._bucket_size(ratio))
-        where = f"宽高比 {ratio:g}" + (f"（{width}×{height}）" if width and height else "")
-        self._update_cache(status=where)
+                self.images_in_finished_buckets += self.bucket.planned_images
+            self.bucket = _EncodingBucketProgress(aspect_ratio, self._planned_images_with(aspect_ratio))
+        size = f"（{width}×{height}）" if width and height else ""
+        self._show_encoded_images(status=f"宽高比 {aspect_ratio:g}{size}")
 
-    def _bucket_size(self, ratio: float) -> int:
-        return next((count for key, count in self.bucket_sizes.items() if abs(key - ratio) < 1e-3), 0)
+    def _planned_images_with(self, aspect_ratio: float) -> int:
+        return next((count for planned_ratio, count in self.planned_images_by_ratio.items()
+                     if abs(planned_ratio - aspect_ratio) < ASPECT_RATIO_TOLERANCE), 0)
 
     def _on_bucket_fraction(self, fraction: float) -> None:
         if self.bucket is not None:
             self.bucket.fraction = max(self.bucket.fraction, fraction)
-            self._update_cache()
+            self._show_encoded_images()
 
-    def _update_cache(self, status: str | None = None) -> None:
-        bucket = self.bucket
-        done = self.cached_images + (round(bucket.size * bucket.fraction) if bucket else 0)
-        done = min(done, self.images)
-        fields = {"status": status} if status is not None else {}
-        self.progress.update(self.tasks[self.current], completed=done, count=self._count(done, "张"), **fields)
+    def _show_encoded_images(self, status: str | None = None) -> None:
+        if self.current is None:
+            return
+        task_id = self.tasks[self.current]
+        encoded = self.images_in_finished_buckets + (self.bucket.encoded_images if self.bucket else 0)
+        encoded = min(encoded, self.images)
+        self.progress.update(task_id, completed=encoded, count=self._images_text(encoded))
+        if status is not None:
+            self.progress.update(task_id, status=status)
 
-    def _on_tqdm(self, done: int, total: int, line: str) -> None:
-        if self.current in (LATENTS, CAPTIONS):
-            # 编码时的 tqdm 没有前缀，按 batch 计数；Map / Adding size bucket 等带前缀的是准备工作，跳过
-            if total and not line.lstrip().split("%")[0].strip(" 0123456789"):
-                self._on_bucket_fraction(done / total)
-        elif self.current == SCAN:
-            # 扫描时有好几个小进度条（列文件、读图片尺寸、分组、保存），只显示正在做哪一步
-            head = line.split("|")[0]
-            label = head.rsplit(":", 1)[0].strip() if ":" in head else "列出文件"
-            self.progress.update(self.tasks[SCAN], status=f"{label[:STATUS_WIDTH - 12]} {done:,}/{total:,}")
+    def _on_tqdm(self, bar: TqdmBar) -> None:
+        if self._is_encoding:
+            if bar.total and bar.counts_batches_of_one_bucket:
+                self._on_bucket_fraction(bar.done / bar.total)
+        elif self.current == Phase.SCAN:
+            label = (bar.label or UNLABELLED_SCAN_BAR)[:SCAN_LABEL_WIDTH]
+            self.progress.update(self.tasks[Phase.SCAN], status=f"{label} {bar.done:,}/{bar.total:,}")
 
     def _on_step(self, step: int, loss: str) -> None:
-        self._start(TRAINING)
+        self._start(Phase.TRAIN)
         self.loss = loss
-        self.progress.update(self.tasks[TRAINING], completed=step, count=self._count(step, "步"),
+        self.progress.update(self.tasks[Phase.TRAIN], completed=step, count=self._steps_text(step),
                              status=self._training_status())
 
     def _training_status(self) -> str:
@@ -235,6 +219,6 @@ class TrainingProgress:
             parts.append(f"梯度 {self.grad_norm}")
         return " · ".join(parts)
 
-    def _training_note(self, note: str) -> None:
-        if self.current == TRAINING:
-            self.progress.update(self.tasks[TRAINING], status=f"{self._training_status()} · {note}")
+    def _note_while_training(self, note: str) -> None:
+        if self.current == Phase.TRAIN:
+            self.progress.update(self.tasks[Phase.TRAIN], status=f"{self._training_status()} · {note}")

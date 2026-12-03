@@ -1,41 +1,68 @@
-"""llk --review：在浏览器里整理数据集本身（与模型无关，先于预处理）。
-
-浏览全部图片、批量丢弃、校对修改 tag、确认疑似重复。结果保存在数据集目录的 review.json（见 curation.py），
-预处理和训练会先应用它。
-"""
-
 import errno
 import json
 import mimetypes
-import os
 import threading
+from collections.abc import Callable, Mapping
 from http import HTTPStatus
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
-from typing import Any
+from typing import TypedDict, TypeGuard
 from urllib.parse import unquote
 
 from PIL import Image
 
-from ..core.config import Config
-from ..core.console import console
-from ..core.dataset import Record, available_records, locate_dataset
-from .curation import REVIEW_FILE, Curation, normalize_tags
-from .dedup import DedupResult, deduplicate
+from ..core.dataset import Record, TagsByCategory
+from ..core.files import replaced_atomically
+from ..core.images import has_transparency
+from .curation import Curation, normalize_tags
+from .dedup import DedupResult, ReviewGroup
 
 DEFAULT_PORT = 8765
 PORT_ATTEMPTS = 10
 HOST = "127.0.0.1"
 PAGE_FILE = Path(__file__).with_name("review.html")
-THUMB_DIR = ".thumbs"
-THUMB_SIZE = 512
-# 比较疑似重复时显示在图片下方、有助于判断该留哪张的 tag
-INFO_TAGS = (
+PAGE_DATA_PLACEHOLDER = "__DATA__"
+IMAGE_ROUTE = "/img/"
+THUMBNAIL_ROUTE = "/thumb/"
+THUMBNAIL_SIZE = 512
+THUMBNAIL_DECODE_SIZE = THUMBNAIL_SIZE * 2
+THUMBNAIL_QUALITY = 82
+WEBP_METHOD = 4
+CACHE_SECONDS = 3600
+TAGS_THAT_HELP_CHOOSING_BETWEEN_DUPLICATES = (
     "textless_version", "english_text", "japanese_text", "chinese_text", "korean_text", "speech_bubble", "logo",
     "watermark", "sample_watermark", "signature", "artist_name", "copyright_notice", "dated", "cropped",
     "variant_set", "revision", "md5_mismatch", "downscaled", "resized", "jpeg_artifacts",
 )
 POST_URLS = {"danbooru": "https://danbooru.donmai.us/posts/{id}"}
+
+type JsonObject = dict[str, object]
+type RequestBody = Mapping[str, object]
+
+
+class ImageJson(TypedDict):
+    key: str
+    id: int
+    url: str
+    w: int
+    h: int
+    rating: str
+    kb: int
+    tags: TagsByCategory
+    edited: bool
+    dropped: bool
+
+
+class GroupJson(TypedDict):
+    keys: list[str]
+    confirmed: bool
+
+
+class PageJson(TypedDict):
+    dataset: str
+    images: list[ImageJson]
+    groups: list[GroupJson]
+    infoTags: tuple[str, ...]
 
 
 class BadRequest(ValueError):
@@ -44,43 +71,59 @@ class BadRequest(ValueError):
 
 def _make_thumbnail(source: Path, target: Path) -> None:
     target.parent.mkdir(parents=True, exist_ok=True)
-    with Image.open(source) as image:
-        image.draft("RGB", (THUMB_SIZE * 2, THUMB_SIZE * 2))
-        image.thumbnail((THUMB_SIZE, THUMB_SIZE), Image.Resampling.LANCZOS)
-        has_alpha = image.mode in ("RGBA", "LA", "PA") or (image.mode == "P" and "transparency" in image.info)
-        image = image.convert("RGBA" if has_alpha else "RGB")
-        tmp = target.with_name(f"{target.name}.{threading.get_ident()}.tmp")
-        image.save(tmp, "WEBP", quality=82, method=4)
-    os.replace(tmp, target)
+    with Image.open(source) as image, replaced_atomically(target) as partial:
+        image.draft("RGB", (THUMBNAIL_DECODE_SIZE, THUMBNAIL_DECODE_SIZE))
+        image.thumbnail((THUMBNAIL_SIZE, THUMBNAIL_SIZE), Image.Resampling.LANCZOS)
+        thumbnail = image.convert("RGBA" if has_transparency(image) else "RGB")
+        thumbnail.save(partial, "WEBP", quality=THUMBNAIL_QUALITY, method=WEBP_METHOD)
+
+
+def _is_tags_by_category(value: object) -> TypeGuard[TagsByCategory]:
+    return isinstance(value, dict) and all(
+        isinstance(category, str) and isinstance(tags, list) and all(isinstance(tag, str) for tag in tags)
+        for category, tags in value.items())
 
 
 class ReviewSession:
     def __init__(self, dataset_dir: Path, records: list[Record], dedup: DedupResult, curation: Curation,
-                 thumb_dir: Path) -> None:
+                 thumbnail_dir: Path) -> None:
         self.dataset_dir = dataset_dir
-        self.thumb_dir = thumb_dir
+        self.thumbnail_dir = thumbnail_dir
         self.records = {record.key: record for record in records if record.key not in dedup.auto_dropped}
         self.groups = dedup.groups
         self.curation = curation
         self.lock = threading.Lock()
 
-    def _image(self, record: Record) -> dict[str, Any]:
-        tags = normalize_tags(self.curation.apply(record).tags)
+    @property
+    def kept_count(self) -> int:
+        return sum(key not in self.curation.dropped_keys for key in self.records)
+
+    @property
+    def unsettled_groups(self) -> list[ReviewGroup]:
+        return [group for group in self.groups
+                if not self.curation.has_confirmed(group.pairs)
+                and sum(key not in self.curation.dropped_keys for key in group.keys) > 1]
+
+    def _current_tags(self, record: Record) -> TagsByCategory:
+        return normalize_tags(self.curation.with_edited_tags(record).tags)
+
+    def _image(self, record: Record) -> ImageJson:
         return {
             "key": record.key, "id": record.id, "url": POST_URLS.get(record.site, "").format(id=record.id),
             "w": record.width, "h": record.height, "rating": record.rating,
             "kb": round((self.dataset_dir / record.file).stat().st_size / 1024),
-            "tags": tags, "edited": record.key in self.curation.tags, "dropped": record.key in self.curation.dropped,
+            "tags": self._current_tags(record), "edited": record.key in self.curation.edited_tags,
+            "dropped": record.key in self.curation.dropped_keys,
         }
 
-    def page_data(self) -> dict[str, Any]:
-        records = sorted(self.records.values(), key=lambda record: -record.id)
+    def page_data(self) -> PageJson:
+        newest_first = sorted(self.records.values(), key=lambda record: -record.id)
         return {
             "dataset": self.dataset_dir.name,
-            "images": [self._image(record) for record in records],
-            "groups": [{"keys": group.keys, "confirmed": self.curation.confirmed(group.pairs)}
+            "images": [self._image(record) for record in newest_first],
+            "groups": [{"keys": group.keys, "confirmed": self.curation.has_confirmed(group.pairs)}
                        for group in self.groups],
-            "infoTags": INFO_TAGS,
+            "infoTags": TAGS_THAT_HELP_CHOOSING_BETWEEN_DUPLICATES,
         }
 
     def image_path(self, key: str) -> Path | None:
@@ -91,7 +134,7 @@ class ReviewSession:
         source = self.image_path(key)
         if source is None or not source.is_file():
             return None
-        target = self.thumb_dir / f"{key}.webp"
+        target = self.thumbnail_dir / f"{key}.webp"
         if not target.exists() or target.stat().st_mtime_ns < source.stat().st_mtime_ns:
             try:
                 _make_thumbnail(source, target)
@@ -99,151 +142,126 @@ class ReviewSession:
                 return source
         return target
 
-    def _keys(self, value: Any) -> list[str]:
+    def _known_keys(self, value: object) -> list[str]:
         if not isinstance(value, list) or not all(isinstance(key, str) and key in self.records for key in value):
             raise BadRequest("keys")
         return value
 
-    def _save(self) -> None:
-        self.curation.save(self.dataset_dir)
-
-    def drop(self, body: dict[str, Any]) -> dict[str, Any]:
-        keys, dropped = self._keys(body.get("keys")), bool(body.get("dropped"))
+    def drop(self, body: RequestBody) -> JsonObject:
+        keys, dropped = set(self._known_keys(body.get("keys"))), bool(body.get("dropped"))
         with self.lock:
-            self.curation.dropped = (self.curation.dropped | set(keys)) if dropped else (self.curation.dropped - set(keys))
-            self._save()
+            if dropped:
+                self.curation.dropped_keys |= keys
+            else:
+                self.curation.dropped_keys -= keys
+            self.curation.save(self.dataset_dir)
         return {}
 
-    def set_tags(self, body: dict[str, Any]) -> dict[str, Any]:
+    def set_tags(self, body: RequestBody) -> JsonObject:
         edits = body.get("tags") or {}
-        revert = self._keys(body.get("revert") or [])
-        if not isinstance(edits, dict):
+        reverted = self._known_keys(body.get("revert") or [])
+        if not isinstance(edits, dict) or not all(map(_is_tags_by_category, edits.values())):
             raise BadRequest("tags")
-        self._keys(list(edits))
-        for tags in edits.values():
-            if not (isinstance(tags, dict) and all(isinstance(category, str) and isinstance(values, list)
-                                                   and all(isinstance(tag, str) for tag in values)
-                                                   for category, values in tags.items())):
-                raise BadRequest("tags")
+        edited = self._known_keys(list(edits))
         with self.lock:
-            for key, tags in edits.items():
-                self.curation.set_tags(self.records[key], tags)
-            for key in revert:
-                self.curation.tags.pop(key, None)
-            self._save()
-            changed = [*edits, *revert]
-            return {"images": {key: {"tags": normalize_tags(self.curation.apply(self.records[key]).tags),
-                                     "edited": key in self.curation.tags} for key in changed}}
+            for key in edited:
+                self.curation.edit_tags(self.records[key], edits[key])
+            for key in reverted:
+                self.curation.edited_tags.pop(key, None)
+            self.curation.save(self.dataset_dir)
+            return {"images": {key: {"tags": self._current_tags(self.records[key]),
+                                     "edited": key in self.curation.edited_tags} for key in [*edited, *reverted]}}
 
-    def confirm(self, body: dict[str, Any]) -> dict[str, Any]:
+    def confirm(self, body: RequestBody) -> JsonObject:
         index = body.get("group")
         if not isinstance(index, int) or not 0 <= index < len(self.groups):
             raise BadRequest("group")
         with self.lock:
-            self.curation.reviewed |= set(self.groups[index].pairs)
-            self._save()
+            self.curation.confirmed_pairs |= set(self.groups[index].pairs)
+            self.curation.save(self.dataset_dir)
         return {}
 
 
-def _handler(session: ReviewSession) -> type[BaseHTTPRequestHandler]:
-    actions = {"/api/drop": session.drop, "/api/tags": session.set_tags, "/api/confirm": session.confirm}
+class ReviewServer(ThreadingHTTPServer):
+    def __init__(self, port: int, session: ReviewSession) -> None:
+        super().__init__((HOST, port), ReviewRequestHandler)
+        self.session = session
+        self.actions: dict[str, Callable[[RequestBody], JsonObject]] = {
+            "/api/drop": session.drop, "/api/tags": session.set_tags, "/api/confirm": session.confirm}
 
-    class Handler(BaseHTTPRequestHandler):
-        def log_message(self, format: str, *args: Any) -> None:
-            pass
-
-        def _send(self, status: int, body: bytes, content_type: str, cache: bool = False) -> None:
-            self.send_response(status)
-            self.send_header("Content-Type", content_type)
-            self.send_header("Content-Length", str(len(body)))
-            self.send_header("Cache-Control", "max-age=3600" if cache else "no-store")
-            self.end_headers()
-            self.wfile.write(body)
-
-        def _json(self, status: int, data: dict[str, Any]) -> None:
-            self._send(status, json.dumps(data, ensure_ascii=False).encode(), "application/json; charset=utf-8")
-
-        def _file(self, file: Path | None) -> None:
-            if file is None or not file.is_file():
-                self._send(HTTPStatus.NOT_FOUND, b"not found", "text/plain")
-                return
-            self._send(HTTPStatus.OK, file.read_bytes(), mimetypes.guess_type(file.name)[0] or "image/webp", True)
-
-        def do_GET(self) -> None:
-            path = unquote(self.path.split("?", 1)[0])
-            if path == "/":
-                data = json.dumps(session.page_data(), ensure_ascii=False).replace("</", "<\\/")
-                page = PAGE_FILE.read_text(encoding="utf-8").replace("__DATA__", data)
-                self._send(HTTPStatus.OK, page.encode(), "text/html; charset=utf-8")
-            elif path.startswith("/img/"):
-                self._file(session.image_path(path[5:]))
-            elif path.startswith("/thumb/"):
-                self._file(session.thumbnail_path(path[7:]))
-            else:
-                self._send(HTTPStatus.NOT_FOUND, b"not found", "text/plain")
-
-        def do_POST(self) -> None:
-            if (action := actions.get(self.path)) is None:
-                self._send(HTTPStatus.NOT_FOUND, b"not found", "text/plain")
-                return
-            try:
-                body = json.loads(self.rfile.read(int(self.headers.get("Content-Length") or 0)))
-                if not isinstance(body, dict):
-                    raise BadRequest("body")
-                result = action(body)
-            except (ValueError, TypeError) as e:
-                self._json(HTTPStatus.BAD_REQUEST, {"ok": False, "error": str(e)})
-                return
-            except OSError as e:
-                self._json(HTTPStatus.INTERNAL_SERVER_ERROR, {"ok": False, "error": str(e)})
-                return
-            self._json(HTTPStatus.OK, {"ok": True, **result})
-
-    return Handler
+    @property
+    def port(self) -> int:
+        return self.server_port
 
 
-def _bind(port: int, handler: type[BaseHTTPRequestHandler]) -> ThreadingHTTPServer:
-    for candidate in range(port, port + PORT_ATTEMPTS):
+class ReviewRequestHandler(BaseHTTPRequestHandler):
+    server: ReviewServer
+
+    def log_message(self, format: str, *args: object) -> None:
+        pass
+
+    def _send(self, status: int, body: bytes, content_type: str, cacheable: bool = False) -> None:
+        self.send_response(status)
+        self.send_header("Content-Type", content_type)
+        self.send_header("Content-Length", str(len(body)))
+        self.send_header("Cache-Control", f"max-age={CACHE_SECONDS}" if cacheable else "no-store")
+        self.end_headers()
+        self.wfile.write(body)
+
+    def _send_json(self, status: int, data: JsonObject) -> None:
+        self._send(status, json.dumps(data, ensure_ascii=False).encode(), "application/json; charset=utf-8")
+
+    def _send_not_found(self) -> None:
+        self._send(HTTPStatus.NOT_FOUND, b"not found", "text/plain")
+
+    def _send_image(self, file: Path | None) -> None:
+        if file is None or not file.is_file():
+            self._send_not_found()
+            return
+        self._send(HTTPStatus.OK, file.read_bytes(), mimetypes.guess_type(file.name)[0] or "image/webp",
+                   cacheable=True)
+
+    def _send_page(self) -> None:
+        data = json.dumps(self.server.session.page_data(), ensure_ascii=False).replace("</", "<\\/")
+        page = PAGE_FILE.read_text(encoding="utf-8").replace(PAGE_DATA_PLACEHOLDER, data)
+        self._send(HTTPStatus.OK, page.encode(), "text/html; charset=utf-8")
+
+    def do_GET(self) -> None:
+        session = self.server.session
+        path = unquote(self.path.split("?", 1)[0])
+        if path == "/":
+            self._send_page()
+        elif path.startswith(IMAGE_ROUTE):
+            self._send_image(session.image_path(path.removeprefix(IMAGE_ROUTE)))
+        elif path.startswith(THUMBNAIL_ROUTE):
+            self._send_image(session.thumbnail_path(path.removeprefix(THUMBNAIL_ROUTE)))
+        else:
+            self._send_not_found()
+
+    def do_POST(self) -> None:
+        if (action := self.server.actions.get(self.path)) is None:
+            self._send_not_found()
+            return
         try:
-            return ThreadingHTTPServer((HOST, candidate), handler)
+            body = json.loads(self.rfile.read(int(self.headers.get("Content-Length") or 0)))
+            if not isinstance(body, dict):
+                raise BadRequest("body")
+            result = action(body)
+        except (ValueError, TypeError) as e:
+            self._send_json(HTTPStatus.BAD_REQUEST, {"ok": False, "error": str(e)})
+            return
+        except OSError as e:
+            self._send_json(HTTPStatus.INTERNAL_SERVER_ERROR, {"ok": False, "error": str(e)})
+            return
+        self._send_json(HTTPStatus.OK, {"ok": True, **result})
+
+
+def bind_to_first_free_port(first_port: int, session: ReviewSession) -> ReviewServer:
+    last_port = first_port + PORT_ATTEMPTS - 1
+    for port in range(first_port, last_port + 1):
+        try:
+            return ReviewServer(port, session)
         except OSError as e:
             if e.errno != errno.EADDRINUSE:
                 raise
-    raise OSError(errno.EADDRINUSE, f"端口 {port}-{port + PORT_ATTEMPTS - 1} 都被占用，请用 --port 指定其他端口")
-
-
-def review(dataset: str, port: int, dedup_threshold: int, config: Config) -> int:
-    dataset_dir = locate_dataset(dataset, config.dataset_dir)
-    if dataset_dir is None:
-        return 1
-    records = available_records(dataset_dir)
-    if not records:
-        console.print("[yellow]没有可用的图片")
-        return 1
-    curation = Curation.load(dataset_dir)
-    with console.status("正在查重 ..."):
-        dedup = deduplicate(dataset_dir, [curation.apply(record) for record in records], curation.reviewed,
-                            curation.dropped, dedup_threshold)
-    session = ReviewSession(dataset_dir, records, dedup, curation, config.derived_dir / dataset_dir.name / THUMB_DIR)
-    try:
-        server = _bind(port, _handler(session))
-    except OSError as e:
-        console.print(f"[red]无法启动审核页面: {e}")
-        return 1
-    url = f"http://localhost:{server.server_address[1]}/"
-    console.print(f"数据集: {dataset_dir}（{len(session.records):,} 张，像素相同的 {len(dedup.auto_dropped):,} 张已自动去除）")
-    console.print(f"疑似重复 {len(dedup.groups):,} 组，其中 {len(dedup.pending):,} 组待确认")
-    console.print(f"在浏览器中打开 [bold]{url}[/]")
-    console.print(f"[dim]修改实时保存到 {dataset_dir / REVIEW_FILE}，完成后按 Ctrl+C 退出")
-    try:
-        server.serve_forever()
-    except KeyboardInterrupt:
-        pass
-    finally:
-        server.server_close()
-    kept = sum(key not in curation.dropped for key in session.records)
-    pending = sum(not curation.confirmed(group.pairs) and sum(key not in curation.dropped for key in group.keys) > 1
-                  for group in session.groups)
-    console.print(f"\n保留 {kept:,} 张，丢弃 {len(session.records) - kept:,} 张，改过 tag 的 {len(curation.tags):,} 张，"
-                  f"疑似重复还有 {pending:,} 组待确认")
-    return 0
+    raise OSError(errno.EADDRINUSE, f"端口 {first_port}-{last_port} 都被占用，请用 --port 指定其他端口")

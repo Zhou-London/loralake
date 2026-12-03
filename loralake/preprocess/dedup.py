@@ -1,78 +1,92 @@
-"""查重：自动去掉像素级相同的图片，其余疑似重复交给人工确认（llk --review）。
-
-1. 64 位感知哈希（pHash）距离不超过阈值（预设的 preprocess.dedup_threshold，默认 DEFAULT_THRESHOLD）的两张图是候选。
-2. 宽高比相同、并且缩到 THUMB_SIZE 后逐块比较的最大差异不超过 SAME_MAX_BLOCK_DIFF 的，
-   视为同一张图（缩放、重新编码、轻微调色），自动只保留一张。
-3. 其余候选（去字版、加 logo、表情差分、去背景等）按连通关系分组，等待人工确认；
-   确认结果保存在数据集目录的 review.json 中（见 curation.py），没确认之前全部保留。
-"""
-
 import json
 import os
+from collections.abc import Callable
 from concurrent.futures import ProcessPoolExecutor
 from dataclasses import dataclass
 from pathlib import Path
-from typing import Any
+from typing import TypedDict
 
 import numpy as np
+import numpy.typing as npt
 from PIL import Image
 
 from ..core.dataset import Record
-from .tags import all_tags
+from ..core.files import write_text_atomically
+from ..core.images import has_transparency
+from ..core.jsonio import parse_json
+from .curation import KeyPair
 
 CACHE_FILE = ".dedup_cache.json"
+CACHE_VERSION = 1
 # 只决定哪些图交给人工确认，自动去除另有逐块比较把关，所以放宽一些。
 # 中位数二值化的哈希恰好一半位为 1，距离总是偶数；实测 12～14 大多是真的差分，16 约三分之一，18 起基本是无关的图
 DEFAULT_THRESHOLD = 16
 MAX_THRESHOLD = 64
-SAME_ASPECT_TOLERANCE = 0.02
-SAME_MAX_BLOCK_DIFF = 10.0
-THUMB_SIZE = 128
+SAME_IMAGE_ASPECT_TOLERANCE = 0.02
+SAME_IMAGE_MAX_BLOCK_DIFF = 10.0
+COMPARED_SIZE = 128
 BLOCK_SIZE = 8
-HASH_INPUT = 32
+HASH_INPUT_SIZE = 32
 HASH_SIDE = 8
 DEGRADED_TAGS = frozenset({"md5_mismatch", "downscaled", "resized", "jpeg_artifacts"})
-CACHE_VERSION = 1
+MIN_IMAGES_WORTH_A_PROCESS_POOL = 16
+MAX_POOL_WORKERS = 16
+POOL_CHUNK_SIZE = 8
+OPAQUE_WHITE = (255, 255, 255, 255)
+
+type Pixels = npt.NDArray[np.float32]
 
 
-def _dct_matrix(size: int, rows: int) -> np.ndarray:
+class CachedFingerprint(TypedDict):
+    sig: str
+    phash: str
+    aspect: float
+
+
+class DedupCache(TypedDict):
+    version: int
+    images: dict[str, CachedFingerprint]
+    pairs: dict[str, float]
+
+
+def _dct_matrix(size: int, rows: int) -> npt.NDArray[np.float64]:
     k = np.arange(rows)[:, None]
     n = np.arange(size)[None, :]
     return np.cos(np.pi * (2 * n + 1) * k / (2 * size))
 
 
-DCT = _dct_matrix(HASH_INPUT, HASH_SIDE)
+DCT = _dct_matrix(HASH_INPUT_SIZE, HASH_SIDE)
 
 
-def _open_rgb(path: Path) -> Image.Image:
+def _open_on_white(path: Path) -> Image.Image:
     with Image.open(path) as image:
-        if image.mode in ("RGBA", "LA", "PA") or (image.mode == "P" and "transparency" in image.info):
+        if has_transparency(image):
             rgba = image.convert("RGBA")
-            background = Image.new("RGBA", rgba.size, (255, 255, 255, 255))
-            return Image.alpha_composite(background, rgba).convert("RGB")
+            return Image.alpha_composite(Image.new("RGBA", rgba.size, OPAQUE_WHITE), rgba).convert("RGB")
         return image.convert("RGB")
 
 
-def _fingerprint(path: Path) -> tuple[int, float]:
-    image = _open_rgb(path)
-    gray = np.asarray(image.convert("L").resize((HASH_INPUT, HASH_INPUT), Image.Resampling.LANCZOS), dtype=np.float64)
-    low = (DCT @ gray @ DCT.T).flatten()
-    bits = low > np.median(low[1:])
+def _phash_and_aspect(path: Path) -> tuple[int, float]:
+    image = _open_on_white(path)
+    gray = np.asarray(image.convert("L").resize((HASH_INPUT_SIZE, HASH_INPUT_SIZE), Image.Resampling.LANCZOS),
+                      dtype=np.float64)
+    low_frequencies = (DCT @ gray @ DCT.T).flatten()
+    bits = low_frequencies > np.median(low_frequencies[1:])
     return int(np.packbits(bits).view(">u8")[0]), image.width / image.height
 
 
-def _thumbnail(path: Path) -> np.ndarray:
-    image = _open_rgb(path).resize((THUMB_SIZE, THUMB_SIZE), Image.Resampling.BOX)
+def _downscaled_pixels(path: Path) -> Pixels:
+    image = _open_on_white(path).resize((COMPARED_SIZE, COMPARED_SIZE), Image.Resampling.BOX)
     return np.asarray(image, dtype=np.float32)
 
 
-def max_block_diff(a: np.ndarray, b: np.ndarray) -> float:
-    blocks = THUMB_SIZE // BLOCK_SIZE
+def max_block_diff(a: Pixels, b: Pixels) -> float:
+    blocks = COMPARED_SIZE // BLOCK_SIZE
     diff = np.abs(a - b).mean(axis=-1)
     return float(diff.reshape(blocks, BLOCK_SIZE, blocks, BLOCK_SIZE).mean(axis=(1, 3)).max())
 
 
-def _signature(path: Path) -> str:
+def _file_signature(path: Path) -> str:
     stat = path.stat()
     return f"{stat.st_size}-{stat.st_mtime_ns}"
 
@@ -81,27 +95,25 @@ def _signature(path: Path) -> str:
 class Candidate:
     a: str
     b: str
-    distance: int
-    block_diff: float | None
-    same: bool
+    is_same_image: bool
 
 
-@dataclass
+@dataclass(frozen=True)
 class ReviewGroup:
     keys: list[str]
-    pairs: list[tuple[str, str]]
-    reviewed: bool
+    pairs: list[KeyPair]
+    settled: bool
 
 
-@dataclass
+@dataclass(frozen=True)
 class DedupResult:
     records: list[Record]
-    auto_dropped: dict[str, str]
+    auto_dropped: frozenset[str]
     groups: list[ReviewGroup]
 
     @property
     def pending(self) -> list[ReviewGroup]:
-        return [group for group in self.groups if not group.reviewed]
+        return [group for group in self.groups if not group.settled]
 
 
 class _UnionFind:
@@ -125,20 +137,17 @@ class _UnionFind:
         return list(groups.values())
 
 
-def _workers(jobs: int) -> int:
-    return max(1, min(jobs, os.cpu_count() or 1, 16))
-
-
-def _map(function: Any, paths: list[Path]) -> list[Any]:
-    if len(paths) < 16:
+def _map_over_images[Result](function: Callable[[Path], Result], paths: list[Path]) -> list[Result]:
+    if len(paths) < MIN_IMAGES_WORTH_A_PROCESS_POOL:
         return [function(path) for path in paths]
-    with ProcessPoolExecutor(_workers(len(paths))) as pool:
-        return list(pool.map(function, paths, chunksize=8))
+    workers = max(1, min(len(paths), os.cpu_count() or 1, MAX_POOL_WORKERS))
+    with ProcessPoolExecutor(workers) as pool:
+        return list(pool.map(function, paths, chunksize=POOL_CHUNK_SIZE))
 
 
-def _load_cache(dataset_dir: Path) -> dict[str, Any]:
+def _load_cache(dataset_dir: Path) -> DedupCache:
     try:
-        cache = json.loads((dataset_dir / CACHE_FILE).read_text(encoding="utf-8"))
+        cache = parse_json((dataset_dir / CACHE_FILE).read_text(encoding="utf-8"), DedupCache)
         if cache.get("version") == CACHE_VERSION:
             return cache
     except (OSError, ValueError):
@@ -146,100 +155,109 @@ def _load_cache(dataset_dir: Path) -> dict[str, Any]:
     return {"version": CACHE_VERSION, "images": {}, "pairs": {}}
 
 
-def _save_cache(dataset_dir: Path, cache: dict[str, Any]) -> None:
-    path = dataset_dir / CACHE_FILE
-    tmp = path.with_suffix(".tmp")
-    tmp.write_text(json.dumps(cache, separators=(",", ":")), encoding="utf-8")
-    os.replace(tmp, path)
+def _fingerprints(paths: dict[str, Path], signatures: dict[str, str],
+                  cached: dict[str, CachedFingerprint]) -> dict[str, CachedFingerprint]:
+    fingerprints = {key: cached[key] for key in paths if key in cached and cached[key]["sig"] == signatures[key]}
+    if stale := [key for key in paths if key not in fingerprints]:
+        for key, (phash, aspect) in zip(stale, _map_over_images(_phash_and_aspect, [paths[key] for key in stale])):
+            fingerprints[key] = {"sig": signatures[key], "phash": f"{phash:016x}", "aspect": aspect}
+    return fingerprints
 
 
-def find_candidates(dataset_dir: Path, records: list[Record], threshold: int) -> list[Candidate]:
-    cache = _load_cache(dataset_dir)
-    paths = {record.key: dataset_dir / record.file for record in records}
-    signatures = {key: _signature(path) for key, path in paths.items()}
-    cached = cache["images"]
-    images = {key: cached[key] for key in paths
-              if key in cached and cached[key]["sig"] == signatures[key]}
-    if missing := [key for key in paths if key not in images]:
-        for key, (phash, aspect) in zip(missing, _map(_fingerprint, [paths[key] for key in missing])):
-            images[key] = {"sig": signatures[key], "phash": f"{phash:016x}", "aspect": aspect}
-
-    keys = sorted(paths)
-    hashes = np.array([int(images[key]["phash"], 16) for key in keys], dtype=np.uint64)
-    near: list[tuple[str, str, int]] = []
+def _pairs_within_phash_distance(fingerprints: dict[str, CachedFingerprint], max_distance: int) -> list[KeyPair]:
+    keys = sorted(fingerprints)
+    hashes = np.array([int(fingerprints[key]["phash"], 16) for key in keys], dtype=np.uint64)
+    near: list[KeyPair] = []
     for i in range(len(keys) - 1):
         distances = np.bitwise_count(hashes[i] ^ hashes[i + 1:])
-        for j in np.nonzero(distances <= threshold)[0]:
-            near.append((keys[i], keys[i + 1 + j], int(distances[j])))
-
-    pair_cache = cache["pairs"]
-    pairs: dict[str, float | None] = {}
-    to_compare: list[tuple[str, str, str]] = []
-    for a, b, _ in near:
-        pair_id = f"{a}:{signatures[a]}|{b}:{signatures[b]}"
-        if abs(np.log(images[a]["aspect"] / images[b]["aspect"])) > SAME_ASPECT_TOLERANCE:
-            pairs[pair_id] = None
-        elif pair_id in pair_cache:
-            pairs[pair_id] = pair_cache[pair_id]
-        else:
-            to_compare.append((a, b, pair_id))
-    if to_compare:
-        needed = sorted({key for a, b, _ in to_compare for key in (a, b)})
-        thumbs = dict(zip(needed, _map(_thumbnail, [paths[key] for key in needed])))
-        for a, b, pair_id in to_compare:
-            pairs[pair_id] = round(max_block_diff(thumbs[a], thumbs[b]), 2)
-
-    _save_cache(dataset_dir, {"version": CACHE_VERSION, "images": {**cached, **images},
-                              "pairs": {**pair_cache, **{k: v for k, v in pairs.items() if v is not None}}})
-    candidates = []
-    for a, b, distance in near:
-        block_diff = pairs[f"{a}:{signatures[a]}|{b}:{signatures[b]}"]
-        candidates.append(Candidate(a, b, distance, block_diff,
-                                    block_diff is not None and block_diff <= SAME_MAX_BLOCK_DIFF))
-    return candidates
+        near += [(keys[i], keys[i + 1 + j]) for j in np.nonzero(distances <= max_distance)[0]]
+    return near
 
 
-def _keeper_rank(record: Record) -> tuple[int, int, int]:
-    return (-record.width * record.height, bool(all_tags(record) & DEGRADED_TAGS), record.id)
+def _block_diffs_of_same_aspect_pairs(near: list[KeyPair], paths: dict[str, Path], signatures: dict[str, str],
+                                      fingerprints: dict[str, CachedFingerprint],
+                                      cached: dict[str, float]) -> dict[str, float]:
+    def pair_id(a: str, b: str) -> str:
+        return _pair_id(a, b, signatures)
+
+    def same_aspect(a: str, b: str) -> bool:
+        ratio = fingerprints[a]["aspect"] / fingerprints[b]["aspect"]
+        return bool(abs(np.log(ratio)) <= SAME_IMAGE_ASPECT_TOLERANCE)
+
+    same_aspect_pairs = [(a, b) for a, b in near if same_aspect(a, b)]
+    block_diffs = {pair_id(a, b): cached[pair_id(a, b)] for a, b in same_aspect_pairs if pair_id(a, b) in cached}
+    if uncompared := [(a, b) for a, b in same_aspect_pairs if pair_id(a, b) not in block_diffs]:
+        needed = sorted({key for pair in uncompared for key in pair})
+        pixels = dict(zip(needed, _map_over_images(_downscaled_pixels, [paths[key] for key in needed])))
+        for a, b in uncompared:
+            block_diffs[pair_id(a, b)] = round(max_block_diff(pixels[a], pixels[b]), 2)
+    return block_diffs
 
 
-def deduplicate(dataset_dir: Path, records: list[Record], reviewed: set[tuple[str, str]],
-                dropped: set[str], threshold: int) -> DedupResult:
-    """reviewed: 已确认的图片对；dropped: 已丢弃的图片；threshold: 候选的 pHash 距离上限。至多只剩一张没丢弃的组也算已确认。"""
-    by_key = {record.key: record for record in records}
-    candidates = find_candidates(dataset_dir, records, threshold)
+def _pair_id(a: str, b: str, signatures: dict[str, str]) -> str:
+    return f"{a}:{signatures[a]}|{b}:{signatures[b]}"
 
+
+def find_candidates(dataset_dir: Path, records: list[Record], max_phash_distance: int) -> list[Candidate]:
+    cache = _load_cache(dataset_dir)
+    paths = {record.key: dataset_dir / record.file for record in records}
+    signatures = {key: _file_signature(path) for key, path in paths.items()}
+    fingerprints = _fingerprints(paths, signatures, cache["images"])
+    near = _pairs_within_phash_distance(fingerprints, max_phash_distance)
+    block_diffs = _block_diffs_of_same_aspect_pairs(near, paths, signatures, fingerprints, cache["pairs"])
+
+    updated_cache: DedupCache = {"version": CACHE_VERSION, "images": {**cache["images"], **fingerprints},
+                                 "pairs": {**cache["pairs"], **block_diffs}}
+    write_text_atomically(dataset_dir / CACHE_FILE, json.dumps(updated_cache, separators=(",", ":")))
+    return [Candidate(a, b, block_diffs.get(_pair_id(a, b, signatures), np.inf) <= SAME_IMAGE_MAX_BLOCK_DIFF)
+            for a, b in near]
+
+
+def _preference_as_keeper(record: Record) -> tuple[int, bool, int]:
+    return (-record.width * record.height, bool(record.all_tags & DEGRADED_TAGS), record.id)
+
+
+def _keepers_of_same_images(candidates: list[Candidate], by_key: dict[str, Record]) -> dict[str, str]:
     same = _UnionFind()
     for candidate in candidates:
-        if candidate.same:
+        if candidate.is_same_image:
             same.union(candidate.a, candidate.b)
-    keeper: dict[str, str] = {}
-    auto_dropped: dict[str, str] = {}
-    for members in same.groups():
-        best = min(members, key=lambda key: _keeper_rank(by_key[key]))
-        for key in members:
-            keeper[key] = best
-            if key != best:
-                auto_dropped[key] = best
+    return {key: min(members, key=lambda member: _preference_as_keeper(by_key[member]))
+            for members in same.groups() for key in members}
 
-    review = _UnionFind()
-    review_pairs: set[tuple[str, str]] = set()
+
+def _review_groups(candidates: list[Candidate], keeper_of: dict[str, str], by_key: dict[str, Record],
+                   confirmed_pairs: set[KeyPair], dropped_keys: set[str]) -> list[ReviewGroup]:
+    connected = _UnionFind()
+    review_pairs: set[KeyPair] = set()
     for candidate in candidates:
-        if candidate.same:
+        if candidate.is_same_image:
             continue
-        a, b = sorted((keeper.get(candidate.a, candidate.a), keeper.get(candidate.b, candidate.b)))
+        a, b = sorted((keeper_of.get(candidate.a, candidate.a), keeper_of.get(candidate.b, candidate.b)))
         if a != b:
-            review.union(a, b)
+            connected.union(a, b)
             review_pairs.add((a, b))
-    pairs_by_root: dict[str, list[tuple[str, str]]] = {}
+    pairs_by_root: dict[str, list[KeyPair]] = {}
     for pair in sorted(review_pairs):
-        pairs_by_root.setdefault(review.find(pair[0]), []).append(pair)
+        pairs_by_root.setdefault(connected.find(pair[0]), []).append(pair)
+
     groups = []
     for pairs in pairs_by_root.values():
         keys = sorted({key for pair in pairs for key in pair}, key=lambda key: by_key[key].id)
-        done = all(pair in reviewed for pair in pairs) or sum(key not in dropped for key in keys) <= 1
-        groups.append(ReviewGroup(keys=keys, pairs=pairs, reviewed=done))
-    groups.sort(key=lambda group: by_key[group.keys[0]].id)
+        at_most_one_kept = sum(key not in dropped_keys for key in keys) <= 1
+        all_confirmed = all(pair in confirmed_pairs for pair in pairs)
+        groups.append(ReviewGroup(keys, pairs, settled=at_most_one_kept or all_confirmed))
+    return sorted(groups, key=lambda group: by_key[group.keys[0]].id)
 
-    kept = [record for record in records if record.key not in auto_dropped]
-    return DedupResult(kept, auto_dropped, groups)
+
+def deduplicate(dataset_dir: Path, records: list[Record], confirmed_pairs: set[KeyPair], dropped_keys: set[str],
+                max_phash_distance: int) -> DedupResult:
+    by_key = {record.key: record for record in records}
+    candidates = find_candidates(dataset_dir, records, max_phash_distance)
+    keeper_of = _keepers_of_same_images(candidates, by_key)
+    auto_dropped = frozenset(key for key, keeper in keeper_of.items() if key != keeper)
+    return DedupResult(
+        records=[record for record in records if record.key not in auto_dropped],
+        auto_dropped=auto_dropped,
+        groups=_review_groups(candidates, keeper_of, by_key, confirmed_pairs, dropped_keys),
+    )

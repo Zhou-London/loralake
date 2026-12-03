@@ -2,25 +2,35 @@ import asyncio
 import random
 import re
 import time
-from typing import Any
+from collections.abc import Mapping
 from urllib.parse import urlsplit
 
 import httpx
 
 from .. import __version__
 from .config import Config
+from .errors import LoralakeError
 
 USER_AGENT = f"loralake/{__version__}"
 RETRY_STATUS = frozenset({500, 502, 503, 504, 520, 521, 522, 524})
+TOO_MANY_REQUESTS = 429
 RATE_LIMIT_PAUSE = 60.0
 MAX_RATE_LIMIT_RETRIES = 30
+MAX_RETRIES = 5
+MAX_BACKOFF = 60.0
+REQUEST_TIMEOUT = 30.0
+CONNECT_TIMEOUT = 15.0
+MAX_CONNECTIONS = 64
+MAX_KEEPALIVE_CONNECTIONS = 32
+
+type QueryParams = Mapping[str, str | int]
 
 
-class RequestError(Exception):
+class RequestError(LoralakeError):
     pass
 
 
-def backoff_delay(attempt: int, cap: float = 60.0) -> float:
+def backoff_delay(attempt: int, cap: float = MAX_BACKOFF) -> float:
     return min(cap, 2.0**attempt) + random.random()
 
 
@@ -76,27 +86,30 @@ def total_pauses() -> int:
 def make_client(config: Config) -> httpx.AsyncClient:
     return httpx.AsyncClient(
         headers={"User-Agent": USER_AGENT},
-        timeout=httpx.Timeout(30.0, connect=15.0),
+        timeout=httpx.Timeout(REQUEST_TIMEOUT, connect=CONNECT_TIMEOUT),
         follow_redirects=True,
         proxy=config.proxy or None,
-        limits=httpx.Limits(max_connections=64, max_keepalive_connections=32),
+        limits=httpx.Limits(max_connections=MAX_CONNECTIONS, max_keepalive_connections=MAX_KEEPALIVE_CONNECTIONS),
     )
 
 
-async def request(client: httpx.AsyncClient, method: str, url: str, retries: int = 5, **kwargs: Any) -> httpx.Response:
+async def request(client: httpx.AsyncClient, method: str, url: str, *, params: QueryParams | None = None,
+                  headers: Mapping[str, str] | None = None, follow_redirects: bool = True,
+                  retries: int = MAX_RETRIES) -> httpx.Response:
     gate = gate_for(url)
     last_error: Exception | None = None
     attempt = rate_limited = 0
     while attempt <= retries:
         await gate.wait()
         try:
-            response = await client.request(method, url, **kwargs)
+            response = await client.request(method, url, params=params, headers=headers,
+                                            follow_redirects=follow_redirects)
         except httpx.TransportError as e:
             last_error = e
             attempt += 1
             await asyncio.sleep(backoff_delay(attempt))
             continue
-        if response.status_code == 429 and rate_limited < MAX_RATE_LIMIT_RETRIES:
+        if response.status_code == TOO_MANY_REQUESTS and rate_limited < MAX_RATE_LIMIT_RETRIES:
             rate_limited += 1
             gate.pause(response)
             continue

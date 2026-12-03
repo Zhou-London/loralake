@@ -4,102 +4,99 @@ from collections.abc import Mapping
 from dataclasses import dataclass
 from pathlib import Path
 
+from ..core.errors import LoralakeError
 from . import guard
 from .buckets import BucketPlan
 from .models import AnimaModels
 
-TomlScalar = str | int | float | bool
-TomlValue = TomlScalar | list[TomlScalar]
-TomlTable = Mapping[str, "TomlValue | TomlTable"]
+type TomlScalar = str | int | float | bool
+type TomlValue = TomlScalar | list[TomlScalar]
+type TomlTable = Mapping[str, TomlValue | TomlTable]
+type Prompts = tuple[str, ...]
 
 
 @dataclass(frozen=True)
 class TrainSettings:
     rank: int = 32
     learning_rate: float = 2e-5
-    # 训练的总步数，一步是一个 batch 的一次权重更新
     steps: int = 2000
     batch_size: int = 4
     resolution: int = 1024
-    # 每隔多少步保存一次 LoRA 和训练状态；训练结束时不管到没到间隔都会保存
     save_every_steps: int = 200
     optimizer: str = "adamw_optimi"
     weight_decay: float = 0.01
-    # 开头这么多步里学习率从接近 0 线性升到 learning_rate，0 是不预热
     warmup_steps: int = 0
-    # Anima 的 LLM adapter（把 Qwen3 的文本特征交给扩散模型之前处理一遍的部分）的学习率，0 是不训练它
     llm_adapter_lr: float = 0.0
-    # 时间步偏移：大于 1 时多训练噪声大的时间步，1 是不偏移
     timestep_shift: float = 1.0
     caption_dropout: float = 0.0
     gradient_checkpointing: bool = True
-    # 每次保存 LoRA 后用它出几张预览图（preview.py），0 是不出图
     sample_count: int = 0
-    # 预览图的正向提示词，轮流使用；不写就从训练集的 caption 里固定挑几条
-    sample_prompts: tuple[str, ...] = ()
-    # 加在每条正向提示词前面的共用部分，放质量词；留空就是不加
+    sample_prompts: Prompts = ()
     sample_positive: str = "masterpiece, best quality, score_7"
-    # 预览图的负向提示词，所有图共用；默认是 Anima 模型卡推荐的那一条，留空就是不用负向提示词
     sample_negative: str = ("worst quality, low quality, score_1, score_2, score_3, artist name, blurry, "
                             "jpeg artifacts, chromatic aberration")
-    # 每张预览图的种子，要写就正好写 sample_count 个；不写就是 1, 2, 3, ...
     sample_seeds: tuple[int, ...] = ()
     sample_steps: int = 30
     sample_cfg: float = 4.5
-    # 训练一开始就把出图用的模型加载好并一直留在内存里，每次出图不用重新加载（多占约 6 GB 内存，显存只在
-    # 出图的那一会儿占用）。关掉就是每次出图临时加载、出完释放
     sample_preload: bool = True
-    # 出预览图时让训练停在两步之间等着，图出完再继续，出图和训练不抢显存；关掉就是两边同时进行
     sample_pause: bool = True
-    # 每次保存 LoRA 和训练状态后，在后台把训练输出上传到 HF_REPO（同 llk --upload <名字>）
     auto_upload: bool = False
 
+    @property
+    def renders_previews(self) -> bool:
+        return self.sample_count > 0
 
-# 已经不用的设置，旧的预设和 run.json 里可能还有，读到时忽略：
-# checkpoint_every_minutes —— 训练状态改为和 LoRA 一起按 save_every_steps 保存
-REMOVED_SETTINGS = frozenset({"checkpoint_every_minutes"})
-# 改成按步数训练之前的设置 → 现在对应的设置。预设里读到时报错提示改写；
-# run.json 里读到时按当时每个 epoch 的步数换算（manifest.py）
-EPOCH_SETTINGS = {"epochs": "steps", "save_every_epochs": "save_every_steps"}
+    @property
+    def pauses_training_for_previews(self) -> bool:
+        return self.renders_previews and self.sample_pause
+
+    @property
+    def preview_seeds(self) -> list[int]:
+        return list(self.sample_seeds) or list(range(1, self.sample_count + 1))
+
 
 MAX_SEED = 2**32
-# 训练暂停等预览图的时间上限（秒）：固定的一段（出图进程可能还在加载模型）加上每张图的时间，留足余量
 PAUSE_BASE_SECONDS = 120
 PAUSE_SECONDS_PER_SAMPLE = 60
-# 整数设置的下限
-MINIMUMS = {"rank": 1, "steps": 1, "batch_size": 1, "resolution": 256, "save_every_steps": 1, "warmup_steps": 0,
-            "sample_count": 0, "sample_steps": 1}
-# 可用的优化器，diffusion-pipe 的 train.py 按名字（不分大小写）认。两个条件：
-# - 收得下 training_config 传的 AdamW 参数（lr、betas、weight_decay、eps）
-# - 带 Kahan 补偿。LoRA 权重是 bf16，diffusion-pipe 的文档说 bf16 训练要有 Kahan 补偿才算正确，
-#   所以不带补偿的 AdamW、AdamW8bit、Prodigy 不在这里
+NO_TIMESTEP_SHIFT = 1.0
+MINIMUM_OF_INTEGER_SETTING = {"rank": 1, "steps": 1, "batch_size": 1, "resolution": 256, "save_every_steps": 1,
+                              "warmup_steps": 0, "sample_count": 0, "sample_steps": 1}
+# diffusion-pipe 的 train.py 按名字（不分大小写）认优化器。这里只列带 Kahan 补偿、并且收得下 AdamW 参数
+# （lr、betas、weight_decay、eps）的：LoRA 权重是 bf16，diffusion-pipe 的文档说 bf16 训练要有 Kahan 补偿才算正确
 OPTIMIZERS = ("adamw_optimi", "StableAdamW", "AdamW8bitKahan")
+ADAMW_BETAS: list[TomlScalar] = [0.9, 0.99]
+ADAMW_EPS = 1e-8
+GRADIENT_CLIPPING = 1.0
+WEIGHT_DTYPE = "bfloat16"
 
 
-class SettingsError(Exception):
+class SettingsError(LoralakeError):
     pass
 
 
+def _is_finite_and(value: float, at_least: float, exclusive: bool = False) -> bool:
+    return math.isfinite(value) and (value > at_least if exclusive else value >= at_least)
+
+
 def check_settings(settings: TrainSettings) -> None:
-    """取值会让 diffusion-pipe 出错或白训练时抛 SettingsError。命令行选项自带范围检查，预设里写的值靠这里。"""
-    for name, minimum in MINIMUMS.items():
+    for name, minimum in MINIMUM_OF_INTEGER_SETTING.items():
         if (value := getattr(settings, name)) < minimum:
             raise SettingsError(f"{name} 不能小于 {minimum}（现在是 {value}）")
-    if not (math.isfinite(settings.learning_rate) and settings.learning_rate > 0):
+    if not _is_finite_and(settings.learning_rate, 0, exclusive=True):
         raise SettingsError(f"learning_rate 应大于 0（现在是 {settings.learning_rate:g}）")
     if settings.warmup_steps >= settings.steps:
         raise SettingsError(f"warmup_steps（{settings.warmup_steps}）应小于 steps（{settings.steps}）")
     for name in ("weight_decay", "llm_adapter_lr"):
-        if not (math.isfinite(value := getattr(settings, name)) and value >= 0):
+        if not _is_finite_and(value := getattr(settings, name), 0):
             raise SettingsError(f"{name} 不能小于 0（现在是 {value:g}）")
-    if not (math.isfinite(settings.timestep_shift) and settings.timestep_shift > 0):
+    if not _is_finite_and(settings.timestep_shift, 0, exclusive=True):
         raise SettingsError(f"timestep_shift 应大于 0（现在是 {settings.timestep_shift:g}）")
     if settings.sample_seeds and len(settings.sample_seeds) != settings.sample_count:
         raise SettingsError(f"sample_seeds 写了 {len(settings.sample_seeds)} 个种子，应和 sample_count"
                             f"（{settings.sample_count}）一样多；不写就是 1, 2, 3, ...")
-    if bad := [seed for seed in settings.sample_seeds if not 0 <= seed < MAX_SEED]:
-        raise SettingsError(f"sample_seeds 里的种子应在 0～{MAX_SEED - 1} 之间（现在有 {bad[0]}）")
-    if not (math.isfinite(settings.sample_cfg) and settings.sample_cfg >= 1):
+    if out_of_range := [seed for seed in settings.sample_seeds if not 0 <= seed < MAX_SEED]:
+        raise SettingsError(f"sample_seeds 里的种子应在 0～{MAX_SEED - 1} 之间（现在有 {out_of_range[0]}）")
+    if not _is_finite_and(settings.sample_cfg, 1):
         raise SettingsError(f"sample_cfg 不能小于 1（现在是 {settings.sample_cfg:g}）")
     if not 0 <= settings.caption_dropout <= 1:
         raise SettingsError(f"caption_dropout 应在 0～1 之间（现在是 {settings.caption_dropout:g}）")
@@ -134,22 +131,29 @@ def dataset_config(view_dir: Path, settings: TrainSettings, buckets: BucketPlan)
     return to_toml(general) + "\n[[directory]]\n" + to_toml(directory)
 
 
-def training_config(models: AnimaModels, settings: TrainSettings, buckets: BucketPlan, dataset_config_file: Path,
-                    checkpoint_dir: Path) -> TomlTable:
-    model: dict[str, TomlValue] = {
+def _model_table(models: AnimaModels, settings: TrainSettings) -> dict[str, TomlValue]:
+    table: dict[str, TomlValue] = {
         "type": "anima",
         "transformer_path": models.dit.as_posix(),
         "vae_path": models.vae.as_posix(),
         "llm_path": models.qwen3.as_posix(),
-        "dtype": "bfloat16",
+        "dtype": WEIGHT_DTYPE,
         "llm_adapter_lr": settings.llm_adapter_lr,
     }
-    if settings.timestep_shift != 1:
-        model["shift"] = settings.timestep_shift
-    guard_options: dict[str, TomlValue] = {guard.CHECKPOINT_EVERY: settings.save_every_steps}
-    if settings.sample_count and settings.sample_pause:
-        # 每次保存后最多等这么久的预览图；正常情况下一张图十几秒以内
-        guard_options[guard.PAUSE_TIMEOUT] = PAUSE_BASE_SECONDS + PAUSE_SECONDS_PER_SAMPLE * settings.sample_count
+    if settings.timestep_shift != NO_TIMESTEP_SHIFT:
+        table["shift"] = settings.timestep_shift
+    return table
+
+
+def _guard_table(settings: TrainSettings) -> dict[str, TomlValue]:
+    table: dict[str, TomlValue] = {guard.CHECKPOINT_EVERY_N_STEPS: settings.save_every_steps}
+    if settings.pauses_training_for_previews:
+        table[guard.PAUSE_AFTER_SAVE_SECONDS] = PAUSE_BASE_SECONDS + PAUSE_SECONDS_PER_SAMPLE * settings.sample_count
+    return table
+
+
+def training_config(models: AnimaModels, settings: TrainSettings, buckets: BucketPlan, dataset_config_file: Path,
+                    checkpoint_dir: Path) -> TomlTable:
     return {
         "output_dir": checkpoint_dir.as_posix(),
         "dataset": dataset_config_file.as_posix(),
@@ -159,25 +163,23 @@ def training_config(models: AnimaModels, settings: TrainSettings, buckets: Bucke
         "micro_batch_size_per_gpu": settings.batch_size,
         "pipeline_stages": 1,
         "gradient_accumulation_steps": 1,
-        "gradient_clipping": 1.0,
+        "gradient_clipping": GRADIENT_CLIPPING,
         "warmup_steps": settings.warmup_steps,
         "save_every_n_steps": settings.save_every_steps,
         "activation_checkpointing": settings.gradient_checkpointing,
         "uncond_fraction": settings.caption_dropout,
-        "save_dtype": "bfloat16",
+        "save_dtype": WEIGHT_DTYPE,
         "caching_batch_size": settings.batch_size,
         "steps_per_print": 1,
-        "model": model,
-        "adapter": {"type": "lora", "rank": settings.rank, "dtype": "bfloat16"},
+        "model": _model_table(models, settings),
+        "adapter": {"type": "lora", "rank": settings.rank, "dtype": WEIGHT_DTYPE},
         "optimizer": {
             "type": settings.optimizer,
             "lr": settings.learning_rate,
-            "betas": [0.9, 0.99],
+            "betas": ADAMW_BETAS,
             "weight_decay": settings.weight_decay,
-            "eps": 1e-8,
+            "eps": ADAMW_EPS,
         },
-        # diffusion-pipe 自己只能按 epoch 或分钟保存训练状态（优化器、数据进度），按步数保存由 guard.py 做。
-        # 训练状态和 LoRA 同时保存，用于续训和出现 NaN 时回退；只保留最新一份，见 diffpipe.prune_training_state
-        # 开了预览图并且出图时暂停训练的话，还有等预览图的时间上限
-        guard.CONFIG_TABLE: guard_options,
+        # diffusion-pipe 自己只能按 epoch 或分钟保存训练状态，按步数保存和出预览图时的暂停由 guard.py 做
+        guard.CONFIG_TABLE: _guard_table(settings),
     }

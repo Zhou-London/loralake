@@ -413,16 +413,32 @@ llk --fetch kincora                  # 仓库的 datasets/kincora.tar.zst → da
 
 ```
 loralake/
-├── cli.py         命令行：选项定义和分发（所有命令的入口）
-├── presets.py     预设的读取和类型检查
-├── core/          公共部分：config、终端输出、数据集记录、HTTP 请求、文件工具
+├── cli.py         命令行：选项定义，分发到 commands/，统一处理错误和退出码
+├── commands/      每个操作一个模块：打印、确认、把下面各层拼起来（download、preprocess、review、train、archive、hub）
+├── manifest.py    run.json 的读写（续训靠它沿用开始训练时的设置）
+├── presets.py     预设的读取和类型检查，命令行选项对预设的覆盖
+├── core/          公共部分：config、错误类型和退出码、终端输出、数据集记录、HTTP 请求、文件工具、后台队列
 ├── download/      -s / -d：Danbooru API（booru/）、HF 镜像（mirror）、下载器（downloader）
 ├── preprocess/    --review / -p：整理结果（curation）、去重（dedup）、选图（selection）、
-│                  caption（anima）、训练视图（views）、整理页面（review）
-├── train/         -t / -r：入口（commands）、训练过程和 NaN 重试（session）、run.json（manifest）、
-│                  diffusion-pipe 的进程和文件（diffpipe）、进度显示（progress）、
-│                  训练进程里的 NaN 检查（guard）、分桶（buckets）、模型查找（models）、配置生成（settings）
-└── transfer/      --pack / --unpack（archive）、--upload / --fetch（hub）、训练中自动上传（auto_upload）
+│                  caption（anima）、训练视图（views）、整理页面的服务（review）
+├── train/         -t / -r：训练过程和 NaN 重试（session）、训练输出目录里的路径（layout）、
+│                  diffusion-pipe 的进程和文件（diffpipe）、它的输出格式（logparse）、进度显示（progress）、
+│                  训练进程里的 NaN 检查（guard）、预览图（preview、sample）、分桶（buckets）、
+│                  模型查找（models）、配置生成（settings）、旧版设置的换算（legacy）
+└── transfer/      打包和解压（archive）、Hugging Face 仓库（hub）、训练中自动上传（auto_upload）
+tests/             单元测试，几秒钟跑完，不需要显卡和网络
 ```
 
-`download/`、`preprocess/`、`train/` 里的 `commands.py` 是对应命令的入口，其余模块按上面的分工各管一件事。diffusion-pipe 作为子模块放在 `third_party/`，不修改它的文件：`train/guard.py` 在训练进程启动时挂上检查，`train/progress.py` 里的正则是 llk 依赖的全部 diffusion-pipe 输出格式，升级子模块后训练进度显示不对时先看这里。
+依赖只有一个方向：`core` ← `download` / `preprocess` / `train` / `transfer` ← `presets` ← `manifest` ← `commands` ← `cli`，中间四个包互不依赖（`tests/test_layering.py` 会检查）。这四个包只做事和抛出错误（都继承 `core.errors.LoralakeError`），不决定退出码；提示、确认和退出码都在 `commands/` 和 `cli.py`。
+
+diffusion-pipe 作为子模块放在 `third_party/`，不修改它的文件：`train/guard.py` 在训练进程启动时挂上检查，`train/logparse.py` 里的正则是 llk 依赖的全部 diffusion-pipe 输出格式，升级子模块后训练进度显示不对时先看这里。
+
+改代码之后的检查（`pip install -e ".[dev]"` 装上 mypy 和 pytest）：
+
+```bash
+mypy
+```
+
+```bash
+pytest
+```

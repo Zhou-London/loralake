@@ -1,0 +1,184 @@
+from dataclasses import dataclass
+from datetime import datetime
+from pathlib import Path
+
+from rich.table import Table
+
+from ..core.config import Config
+from ..core.console import confirm_or_cancel, console
+from ..core.dataset import METADATA_FILE, dataset_name, find_dataset, require_dataset
+from ..core.errors import CommandError, ExitCode
+from ..manifest import read_manifest, write_manifest
+from ..preprocess.anima import anima_caption
+from ..preprocess.selection import Selection
+from ..preprocess.views import materialize_view
+from ..presets import Preset, PresetOverrides
+from ..train import diffpipe, preview
+from ..train.buckets import BucketPlan, image_aspect_ratio, plan_buckets
+from ..train.layout import MANIFEST_FILE, RunLayout
+from ..train.models import AnimaModels, locate_anima_models
+from ..train.preview import Previewer
+from ..train.session import print_loras, run_session
+from ..train.settings import SettingsError, check_settings, dataset_config, to_toml, training_config
+from ..transfer.auto_upload import AutoUploader
+from .preprocess import select_images, training_view_dir
+
+UNKNOWN_IMAGE_COUNT = "?"
+
+
+@dataclass(frozen=True)
+class TrainingJob:
+    layout: RunLayout
+    dataset_dir: Path
+    preset: Preset
+    selection: Selection
+    buckets: BucketPlan
+    models: AnimaModels
+    uploader: AutoUploader | None
+    previewer: Previewer | None
+
+    def print_plan(self) -> None:
+        settings, buckets = self.preset.train, self.buckets
+        table = Table(show_header=False, box=None, padding=(0, 2))
+        table.add_column(no_wrap=True)
+        table.add_column(overflow="fold")
+        table.add_row("图片", f"{len(self.selection.records):,} 张")
+        table.add_row("触发词", self.preset.caption.trigger or "[dim]无[/]")
+        table.add_row("训练量", f"{settings.steps:,} 步 × batch {settings.batch_size}"
+                                f"（约 {settings.steps / buckets.steps_per_epoch:.1f} 个 epoch，"
+                                f"每个 epoch {buckets.steps_per_epoch:,} 步）")
+        table.add_row("分桶", f"{len(buckets.aspect_ratios)} 种宽高比，每个 epoch 丢弃 {buckets.dropped} 张，"
+                              f"平均裁切 {buckets.mean_crop:.1%}")
+        warmup = f"，预热 {settings.warmup_steps:,} 步" if settings.warmup_steps else ""
+        table.add_row("LoRA", f"rank {settings.rank}，学习率 {settings.learning_rate:g}{warmup}，{settings.optimizer}")
+        table.add_row("分辨率", f"{settings.resolution}" + ("，梯度检查点" if settings.gradient_checkpointing else ""))
+        table.add_row("保存", f"每 {settings.save_every_steps:,} 步保存 LoRA 和训练状态（用于续训和 NaN 回退）")
+        table.add_row("底模", self.models.dit.name)
+        table.add_row("输出", str(self.layout.root))
+        if self.previewer is not None:
+            width, height = self.previewer.size
+            table.add_row("预览图", f"每次保存后出 {settings.sample_count} 张（{width}×{height}，"
+                                    f"{settings.sample_steps} 步，CFG {settings.sample_cfg:g}），放在 samples/")
+        if self.uploader is not None:
+            table.add_row("自动上传", f"每次保存后上传到 {self.uploader.url}")
+        console.print(table)
+
+    def write_configs(self, config: Config) -> None:
+        with console.status("正在生成训练视图 ..."):
+            view = materialize_view(self.dataset_dir, self.selection.records,
+                                    training_view_dir(self.dataset_dir, config),
+                                    lambda record: anima_caption(record, self.preset.caption))
+        console.print(f"训练视图: {view.path}（更新 caption {view.captions_written:,} 个）")
+
+        layout, settings = self.layout, self.preset.train
+        layout.checkpoints.mkdir(parents=True, exist_ok=True)
+        layout.dataset_config.write_text(dataset_config(view.path, settings, self.buckets), encoding="utf-8")
+        layout.train_config.write_text(
+            to_toml(training_config(self.models, settings, self.buckets, layout.dataset_config, layout.checkpoints)),
+            encoding="utf-8")
+
+    def run(self, config: Config, resume_from: diffpipe.TrainingState | None) -> int:
+        self.write_configs(config)
+        return run_session(self.layout, self.preset.train, self.buckets, resume_from, self.uploader, self.previewer)
+
+
+def _locate_models(config: Config) -> AnimaModels:
+    diffpipe.ensure_installed()
+    return locate_anima_models(config)
+
+
+def _select_and_bucket(dataset_dir: Path, preset: Preset) -> tuple[Selection, BucketPlan]:
+    selection = select_images(dataset_dir, preset.select)
+    buckets = plan_buckets((image_aspect_ratio(dataset_dir / record.file) for record in selection.records),
+                           preset.train.batch_size)
+    if buckets.steps_per_epoch == 0:
+        raise CommandError(f"图片数少于 batch 大小 {preset.train.batch_size}，请用 --batch-size 调小")
+    return selection, buckets
+
+
+def _previewer(layout: RunLayout, preset: Preset, selection: Selection, buckets: BucketPlan, models: AnimaModels,
+               uploader: AutoUploader | None) -> Previewer:
+    preview.ensure_installed()
+    settings = preset.train
+    captions = [anima_caption(record, preset.caption) for record in selection.records]
+    return Previewer(layout, models, settings, preview.preview_size(buckets, settings.resolution),
+                     preview.pick_prompts(settings, captions), on_rendered=uploader.request if uploader else None)
+
+
+def _job(layout: RunLayout, dataset_dir: Path, preset: Preset, selection: Selection, buckets: BucketPlan,
+         models: AnimaModels, config: Config) -> TrainingJob:
+    uploader = AutoUploader.connect(config, layout.root) if preset.train.auto_upload else None
+    previewer = (_previewer(layout, preset, selection, buckets, models, uploader)
+                 if preset.train.renders_previews else None)
+    return TrainingJob(layout, dataset_dir, preset, selection, buckets, models, uploader, previewer)
+
+
+def train(dataset: str, preset: Preset, name: str | None, assume_yes: bool, config: Config) -> int:
+    try:
+        check_settings(preset.train)
+    except SettingsError as e:
+        raise CommandError(f"训练设置有误: {e}") from e
+    models = _locate_models(config)
+    dataset_dir = require_dataset(dataset, config.dataset_dir)
+
+    run_name = dataset_name(name or f"{dataset_dir.name}_{datetime.now():%Y%m%d-%H%M}")
+    layout = RunLayout(config.output_dir / run_name)
+    if layout.root.exists():
+        raise CommandError(f"输出目录已存在: {layout.root}，请用 --name 指定其他名称；"
+                           f"继续中断的训练用 --resume {layout.name}")
+    selection, buckets = _select_and_bucket(dataset_dir, preset)
+    job = _job(layout, dataset_dir, preset, selection, buckets, models, config)
+    job.print_plan()
+    confirm_or_cancel("是否开始训练?", assume_yes)
+
+    layout.root.mkdir(parents=True)
+    write_manifest(layout, dataset_dir, len(selection.records), preset, buckets, models)
+    return job.run(config, resume_from=None)
+
+
+def _find_run(run: str, output_dir: Path) -> RunLayout | None:
+    candidates = [Path(run), output_dir / run, output_dir / dataset_name(run)]
+    layouts = map(RunLayout, candidates)
+    return next((layout for layout in layouts if layout.manifest.is_file()), None)
+
+
+def _dataset_of_recorded_run(recorded_dataset: Path, config: Config) -> Path:
+    if (recorded_dataset / METADATA_FILE).exists():
+        return recorded_dataset
+    moved_with_the_data_root = find_dataset(recorded_dataset.name, config.dataset_dir)
+    if moved_with_the_data_root is None:
+        raise CommandError(f"找不到数据集 {recorded_dataset}")
+    return moved_with_the_data_root
+
+
+def resume(run: str, auto_upload: bool | None, assume_yes: bool, config: Config) -> int:
+    models = _locate_models(config)
+    layout = _find_run(run, config.output_dir)
+    if layout is None:
+        raise CommandError(f"找不到训练输出 {run}（{config.output_dir} 下需要包含 {MANIFEST_FILE} 的目录）")
+    state = diffpipe.latest_training_state(layout)
+    if state is None:
+        if layout.final_lora.exists():
+            console.print(f"[green]{layout.name} 已经训练完成")
+            print_loras(layout)
+            return ExitCode.OK
+        raise CommandError(f"{layout.root} 中没有保存的训练状态，无法续训")
+
+    recorded = read_manifest(layout)
+    if recorded.preset.source:
+        console.print(f"[dim]预设: {recorded.preset.source}（沿用开始训练时的设置）")
+    if models.dit.name != recorded.dit_name:
+        raise CommandError(f"底模与开始训练时不同（原来 {recorded.dit_name}，现在 {models.dit.name}），无法续训")
+    dataset_dir = _dataset_of_recorded_run(recorded.dataset, config)
+
+    selection, buckets = _select_and_bucket(dataset_dir, recorded.preset)
+    if not recorded.same_buckets(buckets):
+        images_when_recorded = UNKNOWN_IMAGE_COUNT if recorded.images is None else recorded.images
+        raise CommandError(f"数据集与开始训练时不同（原来选用 {images_when_recorded} 张，"
+                           f"现在 {len(selection.records):,} 张），无法续训")
+    preset = PresetOverrides(auto_upload=auto_upload).apply_to(recorded.preset)
+    job = _job(layout, dataset_dir, preset, selection, buckets, models, config)
+    job.print_plan()
+    console.print(f"从第 {state.step:,} / {preset.train.steps:,} 步继续")
+    confirm_or_cancel("是否继续训练?", assume_yes)
+    return job.run(config, state)

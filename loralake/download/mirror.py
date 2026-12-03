@@ -1,26 +1,30 @@
 import asyncio
-import os
 import time
 from collections import defaultdict
+from dataclasses import dataclass
 from pathlib import Path
-from typing import NamedTuple
+from typing import NamedTuple, Self
 
 import httpx
 import numpy as np
+import numpy.typing as npt
 
+from ..core.errors import LoralakeError
+from ..core.files import replaced_atomically
 from ..core.net import request
 from .booru import Post
 
 REPO = "nyanko-devs/danbooru2026"
 INDEX_REPO = "petersunde/danbooru2026-index"
 INDEX_FILE = "tar-index.parquet"
-INDEX_ARRAYS = ("id", "offset_bytes", "length_bytes")
+INDEX_COLUMNS = ("id", "offset_bytes", "length_bytes")
 SHARD_COUNT = 1000
 SIGNED_URL_TTL = 50 * 60
 REDIRECT_STATUS = frozenset({301, 302, 303, 307, 308})
+ACCESS_DENIED_STATUS = frozenset({httpx.codes.UNAUTHORIZED, httpx.codes.FORBIDDEN})
 
 
-class MirrorError(Exception):
+class MirrorError(LoralakeError):
     pass
 
 
@@ -29,88 +33,116 @@ class TarEntry(NamedTuple):
     size: int
 
 
-def convert_index(parquet: Path, out_dir: Path) -> None:
-    try:
-        import polars as pl
-    except ImportError:
-        raise MirrorError("转换镜像索引需要 polars，请先 pip install polars")
-    table = pl.read_parquet(parquet, columns=list(INDEX_ARRAYS)).sort("id")
-    for column in INDEX_ARRAYS:
-        tmp = out_dir / f"{column}.tmp.npy"
-        np.save(tmp, table[column].to_numpy().astype(np.int64))
-        os.replace(tmp, out_dir / f"{column}.npy")
+class SignedUrl(NamedTuple):
+    url: str
+    signed_at: float
 
 
-class Mirror:
-    def __init__(self, client: httpx.AsyncClient, token: str, cache_dir: Path) -> None:
-        self.client = client
-        self.token = token
-        self.index_dir = cache_dir / REPO.replace("/", "__")
-        self._ids: np.ndarray | None = None
-        self._offsets: np.ndarray | None = None
-        self._lengths: np.ndarray | None = None
-        self._signed_urls: dict[int, tuple[str, float]] = {}
-        self._locks: defaultdict[str, asyncio.Lock] = defaultdict(asyncio.Lock)
+def _resolve_url(repo: str, path: str) -> str:
+    return f"https://huggingface.co/datasets/{repo}/resolve/main/{path}"
+
+
+def _column_file(index_dir: Path, column: str) -> Path:
+    return index_dir / f"{column}.npy"
+
+
+def convert_index(parquet: Path, index_dir: Path) -> None:
+    import polars as pl
+
+    table = pl.read_parquet(parquet, columns=list(INDEX_COLUMNS)).sort("id")
+    for column in INDEX_COLUMNS:
+        with replaced_atomically(_column_file(index_dir, column)) as partial, partial.open("wb") as f:
+            np.save(f, table[column].to_numpy().astype(np.int64))
+
+
+@dataclass(frozen=True)
+class TarIndex:
+    ids: npt.NDArray[np.int64]
+    offsets: npt.NDArray[np.int64]
+    lengths: npt.NDArray[np.int64]
+
+    @classmethod
+    def load(cls, index_dir: Path) -> Self:
+        ids, offsets, lengths = (np.load(_column_file(index_dir, column), mmap_mode="r") for column in INDEX_COLUMNS)
+        return cls(ids, offsets, lengths)
+
+    @staticmethod
+    def is_cached(index_dir: Path) -> bool:
+        return all(_column_file(index_dir, column).exists() for column in INDEX_COLUMNS)
 
     @property
     def max_id(self) -> int:
-        assert self._ids is not None
-        return int(self._ids[-1])
+        return int(self.ids[-1])
+
+    def find(self, post_id: int) -> TarEntry | None:
+        position = int(np.searchsorted(self.ids, post_id))
+        if position >= len(self.ids) or self.ids[position] != post_id:
+            return None
+        return TarEntry(int(self.offsets[position]), int(self.lengths[position]))
+
+
+class Mirror:
+    def __init__(self, client: httpx.AsyncClient, token: str, index: TarIndex) -> None:
+        self.client = client
+        self.token = token
+        self.index = index
+        self._signed_urls: dict[int, SignedUrl] = {}
+        self._shard_locks: defaultdict[int, asyncio.Lock] = defaultdict(asyncio.Lock)
+
+    @classmethod
+    async def open(cls, client: httpx.AsyncClient, token: str, cache_dir: Path) -> Self:
+        headers = _auth_headers(token)
+        await _verify_access(client, headers)
+        index_dir = cache_dir / REPO.replace("/", "__")
+        if not TarIndex.is_cached(index_dir):
+            await _download_index(client, headers, index_dir)
+        return cls(client, token, TarIndex.load(index_dir))
+
+    @property
+    def max_id(self) -> int:
+        return self.index.max_id
 
     @staticmethod
     def shard_of(post: Post) -> int:
         return post.id % SHARD_COUNT
 
-    def _resolve_url(self, path: str, repo: str = REPO) -> str:
-        return f"https://huggingface.co/datasets/{repo}/resolve/main/{path}"
-
-    def _auth_headers(self) -> dict[str, str]:
-        return {"Authorization": f"Bearer {self.token}"}
-
-    async def verify_access(self) -> None:
-        response = await request(self.client, "HEAD", self._resolve_url("README.md"), headers=self._auth_headers())
-        if response.status_code in (401, 403):
-            raise MirrorError(f"无法访问 {REPO} (HTTP {response.status_code})，请检查 HF token 并确认已在数据集页面同意访问条款")
-        if response.status_code >= 400:
-            raise MirrorError(f"无法访问 {REPO} (HTTP {response.status_code})")
-
-    async def load_index(self) -> None:
-        if self._ids is not None:
-            return
-        if not all((self.index_dir / f"{column}.npy").exists() for column in INDEX_ARRAYS):
-            await self._download_index()
-        self._ids, self._offsets, self._lengths = (
-            np.load(self.index_dir / f"{column}.npy", mmap_mode="r") for column in INDEX_ARRAYS
-        )
-
-    async def _download_index(self) -> None:
-        response = await request(self.client, "GET", self._resolve_url(INDEX_FILE, INDEX_REPO), headers=self._auth_headers())
-        if response.status_code != 200:
-            raise MirrorError(f"镜像索引下载失败: HTTP {response.status_code}")
-        self.index_dir.mkdir(parents=True, exist_ok=True)
-        parquet = self.index_dir / INDEX_FILE
-        parquet.write_bytes(response.content)
-        await asyncio.to_thread(convert_index, parquet, self.index_dir)
-        parquet.unlink()
-
     def find(self, post: Post) -> TarEntry | None:
-        assert self._ids is not None and self._offsets is not None and self._lengths is not None
-        i = int(np.searchsorted(self._ids, post.id))
-        if i >= len(self._ids) or self._ids[i] != post.id:
-            return None
-        return TarEntry(int(self._offsets[i]), int(self._lengths[i]))
+        return self.index.find(post.id)
 
     async def signed_shard_url(self, shard: int, refresh: bool = False) -> str:
-        async with self._locks[f"url:{shard}"]:
+        async with self._shard_locks[shard]:
             cached = self._signed_urls.get(shard)
-            if cached and not refresh and time.monotonic() - cached[1] < SIGNED_URL_TTL:
-                return cached[0]
+            if cached and not refresh and time.monotonic() - cached.signed_at < SIGNED_URL_TTL:
+                return cached.url
             response = await request(
-                self.client, "GET", self._resolve_url(f"original/data-{shard:04d}.tar"),
-                headers={**self._auth_headers(), "Range": "bytes=0-0"}, follow_redirects=False,
+                self.client, "GET", _resolve_url(REPO, f"original/data-{shard:04d}.tar"),
+                headers={**_auth_headers(self.token), "Range": "bytes=0-0"}, follow_redirects=False,
             )
             location = response.headers.get("location")
             if response.status_code not in REDIRECT_STATUS or not location:
                 raise MirrorError(f"镜像分片 {shard:04d} 地址获取失败: HTTP {response.status_code}")
-            self._signed_urls[shard] = (location, time.monotonic())
+            self._signed_urls[shard] = SignedUrl(str(location), time.monotonic())
             return str(location)
+
+
+def _auth_headers(token: str) -> dict[str, str]:
+    return {"Authorization": f"Bearer {token}"}
+
+
+async def _verify_access(client: httpx.AsyncClient, headers: dict[str, str]) -> None:
+    response = await request(client, "HEAD", _resolve_url(REPO, "README.md"), headers=headers)
+    if response.status_code in ACCESS_DENIED_STATUS:
+        raise MirrorError(f"无法访问 {REPO} (HTTP {response.status_code})，请检查 HF token 并确认已在数据集页面同意访问条款")
+    if response.status_code >= httpx.codes.BAD_REQUEST:
+        raise MirrorError(f"无法访问 {REPO} (HTTP {response.status_code})")
+
+
+async def _download_index(client: httpx.AsyncClient, headers: dict[str, str], index_dir: Path) -> None:
+    response = await request(client, "GET", _resolve_url(INDEX_REPO, INDEX_FILE), headers=headers)
+    if response.status_code != httpx.codes.OK:
+        raise MirrorError(f"镜像索引下载失败: HTTP {response.status_code}")
+    index_dir.mkdir(parents=True, exist_ok=True)
+    parquet = index_dir / INDEX_FILE
+    parquet.write_bytes(response.content)
+    await asyncio.to_thread(convert_index, parquet, index_dir)
+    parquet.unlink()

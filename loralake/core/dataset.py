@@ -3,15 +3,51 @@ import re
 from collections.abc import Iterator
 from dataclasses import dataclass, field
 from pathlib import Path
-from typing import Any, Self
+from typing import Literal, Required, Self, TypedDict
 
-from .console import console
+from .errors import LoralakeError
 
 METADATA_FILE = "metadata.jsonl"
+TAG_CATEGORIES = ("artist", "copyright", "character", "general", "meta")
+RECORD_KEY_PATTERN = r"[a-z0-9]+_\d+"
+
+type TagsByCategory = dict[str, list[str]]
+type DownloadSource = Literal["mirror", "cdn"]
+
+
+class DatasetNotFoundError(LoralakeError):
+    pass
+
+
+class RecordJson(TypedDict, total=False):
+    site: str
+    source: str
+    id: Required[int]
+    md5: str
+    file_url: str
+    file_ext: str
+    width: int
+    height: int
+    rating: str
+    score: int
+    tags: TagsByCategory
+    file_size: int | None
+    source_url: str
+    created_at: str
+    file: str
+    via: DownloadSource
 
 
 def dataset_name(tags: str) -> str:
     return re.sub(r'[<>:"/\\|?*\s]+', "_", tags).strip(" ._") or "dataset"
+
+
+def record_key(site: str, post_id: int) -> str:
+    return f"{site}_{post_id}"
+
+
+def flatten_tags(tags: TagsByCategory) -> set[str]:
+    return {tag for names in tags.values() for tag in names}
 
 
 @dataclass(frozen=True)
@@ -23,20 +59,25 @@ class Record:
     created_at: str = ""
     width: int = 0
     height: int = 0
-    tags: dict[str, list[str]] = field(default_factory=dict)
+    tags: TagsByCategory = field(default_factory=dict)
 
     @property
     def key(self) -> str:
-        return f"{self.site}_{self.id}"
+        return record_key(self.site, self.id)
 
     @property
     def year(self) -> int | None:
         return int(self.created_at[:4]) if self.created_at[:4].isdigit() else None
 
+    @property
+    def all_tags(self) -> set[str]:
+        return flatten_tags(self.tags)
+
     @classmethod
-    def from_json(cls, data: dict[str, Any]) -> Self:
+    def from_json(cls, data: RecordJson) -> Self:
+        site_under_legacy_key = data.get("source")
         return cls(
-            site=data.get("site") or data.get("source") or "",
+            site=data.get("site") or site_under_legacy_key or "",
             id=int(data["id"]),
             file=data.get("file") or "",
             rating=data.get("rating") or "",
@@ -59,19 +100,18 @@ def read_records(dataset_dir: Path) -> Iterator[Record]:
                 continue
 
 
-def resolve_dataset(name_or_path: str, dataset_dir: Path) -> Path | None:
+def available_records(dataset_dir: Path) -> list[Record]:
+    latest = {record.key: record for record in read_records(dataset_dir) if record.site and record.file}
+    return [record for record in latest.values() if (dataset_dir / record.file).exists()]
+
+
+def find_dataset(name_or_path: str, dataset_dir: Path) -> Path | None:
     candidates = [Path(name_or_path), dataset_dir / name_or_path, dataset_dir / dataset_name(name_or_path)]
     return next((path for path in candidates if (path / METADATA_FILE).exists()), None)
 
 
-def locate_dataset(name_or_path: str, dataset_dir: Path) -> Path | None:
-    """同 resolve_dataset，找不到时打印原因。"""
-    path = resolve_dataset(name_or_path, dataset_dir)
+def require_dataset(name_or_path: str, dataset_dir: Path) -> Path:
+    path = find_dataset(name_or_path, dataset_dir)
     if path is None:
-        console.print(f"[red]找不到数据集 {name_or_path}（需要包含 {METADATA_FILE}）")
+        raise DatasetNotFoundError(f"找不到数据集 {name_or_path}（需要包含 {METADATA_FILE}）")
     return path
-
-
-def available_records(dataset_dir: Path) -> list[Record]:
-    latest = {record.key: record for record in read_records(dataset_dir) if record.site and record.file}
-    return [record for record in latest.values() if (dataset_dir / record.file).exists()]

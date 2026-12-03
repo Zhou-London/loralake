@@ -1,37 +1,34 @@
-"""预设：presets/ 下的 YAML 文件，分 preprocess 和 train 两节，只写要改的键，没写的用内置默认。
-
-每一节的键就是对应选项类的字段：
-- preprocess: SelectOptions（选图）和 AnimaCaptionOptions（caption）
-- train: TrainSettings
-"""
-
-from collections.abc import Mapping
+from collections.abc import Callable, Mapping
 from dataclasses import dataclass, field, fields, replace
 from pathlib import Path
-from typing import Any, TypeVar, get_args, get_origin, get_type_hints
+from typing import TYPE_CHECKING, TypeGuard, get_type_hints
 
 import yaml
 
-from .core.config import DATA_ROOT, ROOT
+from .core.config import DATA_ROOT, REPO_ROOT
+from .core.errors import LoralakeError
 from .preprocess.anima import AnimaCaptionOptions
 from .preprocess.dedup import MAX_THRESHOLD
 from .preprocess.selection import SelectOptions
-from .preprocess.tags import canonical_tags
-from .train.settings import EPOCH_SETTINGS, REMOVED_SETTINGS, TrainSettings
+from .preprocess.tags import TagSet, canonical_tags
+from .train.legacy import epoch_settings_in, without_removed_settings
+from .train.settings import Prompts, TrainSettings
 
-# 先找数据目录下自己的预设，再找仓库里的内置预设（两者通常是同一个目录，Docker 里不同）
-PRESET_DIRS = list(dict.fromkeys([DATA_ROOT / "presets", ROOT / "presets"]))
+if TYPE_CHECKING:
+    from _typeshed import DataclassInstance
+
+PRESET_DIRS_BY_PRIORITY = tuple(dict.fromkeys([DATA_ROOT / "presets", REPO_ROOT / "presets"]))
 DEFAULT_PRESET = "default"
 PRESET_SUFFIXES = (".yaml", ".yml")
-# 值是 tag 列表的字段，读入时统一 tag 的写法
-TAG_FIELDS = frozenset({"exclude_images", "remove_tags", "meta_tags"})
-# 值是提示词列表的字段：提示词里本来就有逗号，只写一条时不能像 tag 列表那样按逗号拆开
-PROMPT_FIELDS = frozenset({"sample_prompts"})
+PREPROCESS_SECTION = "preprocess"
+TRAIN_SECTION = "train"
+SECTIONS = (PREPROCESS_SECTION, TRAIN_SECTION)
 
-Options = TypeVar("Options", SelectOptions, AnimaCaptionOptions, TrainSettings)
+type Values = Mapping[str, object]
+type Coercion = Callable[[object, str], object]
 
 
-class PresetError(Exception):
+class PresetError(LoralakeError):
     pass
 
 
@@ -43,120 +40,189 @@ class Preset:
     train: TrainSettings = field(default_factory=TrainSettings)
 
 
-def resolve_preset_path(name_or_path: str | None) -> Path | None:
+def _field_names(options: "DataclassInstance") -> set[str]:
+    return {f.name for f in fields(options)}
+
+
+def _with_fields_changed[Options: "DataclassInstance"](options: Options, changes: Mapping[str, object]) -> Options:
+    return replace(options, **changes)
+
+
+@dataclass(frozen=True)
+class PresetOverrides:
+    exclude_images: TagSet | None = None
+    dedup: bool | None = None
+    trigger: str | None = None
+    remove_tags: TagSet | None = None
+    rank: int | None = None
+    learning_rate: float | None = None
+    steps: int | None = None
+    batch_size: int | None = None
+    resolution: int | None = None
+    save_every_steps: int | None = None
+    gradient_checkpointing: bool | None = None
+    auto_upload: bool | None = None
+
+    def _given_for(self, options: "DataclassInstance") -> dict[str, object]:
+        given = {f.name: getattr(self, f.name) for f in fields(self)}
+        return {name: value for name, value in given.items() if value is not None and name in _field_names(options)}
+
+    def apply_to(self, preset: Preset) -> Preset:
+        return replace(preset,
+                       select=_with_fields_changed(preset.select, self._given_for(preset.select)),
+                       caption=_with_fields_changed(preset.caption, self._given_for(preset.caption)),
+                       train=_with_fields_changed(preset.train, self._given_for(preset.train)))
+
+
+def _candidates_in(directory: Path, name_or_path: str) -> list[Path]:
+    return [directory / name_or_path, *(directory / f"{name_or_path}{suffix}" for suffix in PRESET_SUFFIXES)]
+
+
+def find_preset(name_or_path: str | None) -> Path | None:
     if name_or_path is None:
-        return next((d / f"{DEFAULT_PRESET}.yaml" for d in PRESET_DIRS if (d / f"{DEFAULT_PRESET}.yaml").is_file()),
-                    None)
-    path = Path(name_or_path)
-    candidates = [path, *(candidate for directory in PRESET_DIRS
-                          for candidate in (directory / path, *(directory / f"{name_or_path}{suffix}"
-                                                                for suffix in PRESET_SUFFIXES)))]
+        defaults = (directory / f"{DEFAULT_PRESET}{PRESET_SUFFIXES[0]}" for directory in PRESET_DIRS_BY_PRIORITY)
+        return next((file for file in defaults if file.is_file()), None)
+    candidates = [Path(name_or_path), *(candidate for directory in PRESET_DIRS_BY_PRIORITY
+                                        for candidate in _candidates_in(directory, name_or_path))]
     if found := next((candidate for candidate in candidates if candidate.is_file()), None):
         return found
-    available = ", ".join(sorted({p.stem for d in PRESET_DIRS for p in d.glob("*.y*ml")})) or "无"
-    where = "、".join(str(d) for d in PRESET_DIRS)
-    raise PresetError(f"找不到预设 {name_or_path}（{where} 中可用: {available}）")
+    available = {file.stem for directory in PRESET_DIRS_BY_PRIORITY for file in directory.glob("*.y*ml")}
+    where = "、".join(map(str, PRESET_DIRS_BY_PRIORITY))
+    raise PresetError(f"找不到预设 {name_or_path}（{where} 中可用: {', '.join(sorted(available)) or '无'}）")
 
 
-def _as_tag_list(value: Any, where: str) -> list[str]:
-    if isinstance(value, str):
-        return [part for part in value.split(",") if part.strip()]
-    if isinstance(value, list) and all(isinstance(item, str) for item in value):
+def _is_int(value: object) -> TypeGuard[int]:
+    return isinstance(value, int) and not isinstance(value, bool)
+
+
+def _is_list_of_strings(value: object) -> TypeGuard[list[str]]:
+    return isinstance(value, list) and all(isinstance(item, str) for item in value)
+
+
+def _wrong_type(value: object, where: str, expected: type) -> PresetError:
+    return PresetError(f"{where} 的值 {value!r} 类型错误，应为 {expected.__name__}")
+
+
+def _bool(value: object, where: str) -> bool:
+    if isinstance(value, bool):
         return value
-    raise PresetError(f"{where} 应为字符串列表")
+    raise _wrong_type(value, where, bool)
 
 
-def _as_int_list(value: Any, where: str) -> list[int]:
-    """整数列表，也可以写成一个整数或逗号分隔的字符串（如 1,2,3,4）。"""
+def _int(value: object, where: str) -> int:
+    if _is_int(value):
+        return value
+    raise _wrong_type(value, where, int)
+
+
+def _float(value: object, where: str) -> float:
+    if _is_int(value) or isinstance(value, float):
+        return float(value)
+    if isinstance(value, str):
+        try:
+            return float(value)
+        except ValueError:
+            pass
+    raise _wrong_type(value, where, float)
+
+
+def _str(value: object, where: str) -> str:
+    if isinstance(value, str):
+        return value
+    raise _wrong_type(value, where, str)
+
+
+def _comma_separated(value: str) -> list[str]:
+    return [part for part in value.split(",") if part.strip()]
+
+
+def _integers(value: object, where: str) -> tuple[int, ...]:
     try:
         if isinstance(value, str):
-            return [int(part) for part in value.split(",") if part.strip()]
+            return tuple(int(part) for part in _comma_separated(value))
     except ValueError:
         pass
     else:
         items = value if isinstance(value, list) else [value]
-        if all(isinstance(item, int) and not isinstance(item, bool) for item in items):
-            return items
+        if all(map(_is_int, items)):
+            return tuple(items)
     raise PresetError(f"{where} 应为整数列表")
 
 
-def _coerce(value: Any, annotation: Any, where: str) -> Any:
-    origin = get_origin(annotation)
-    if annotation is bool:
-        if isinstance(value, bool):
-            return value
-    elif annotation is int:
-        if isinstance(value, int) and not isinstance(value, bool):
-            return value
-    elif annotation is float:
-        if isinstance(value, (int, float)) and not isinstance(value, bool):
-            return float(value)
-        if isinstance(value, str):
-            try:
-                return float(value)
-            except ValueError:
-                pass
-    elif annotation is str:
-        if isinstance(value, str):
-            return value
-    elif origin is tuple and get_args(annotation)[0] is int:
-        return tuple(_as_int_list(value, where))
-    elif origin in (tuple, frozenset) and get_args(annotation)[0] is str:
-        items = _as_tag_list(value, where)
-        return tuple(items) if origin is tuple else frozenset(items)
-    else:
-        raise PresetError(f"{where} 的类型 {annotation} 不支持从预设读取")
-    raise PresetError(f"{where} 的值 {value!r} 类型错误，应为 {getattr(annotation, '__name__', annotation)}")
+def _strings(value: object, where: str) -> tuple[str, ...]:
+    if isinstance(value, str):
+        return tuple(_comma_separated(value))
+    if _is_list_of_strings(value):
+        return tuple(value)
+    raise PresetError(f"{where} 应为字符串列表")
 
 
-def _check_keys(values: Mapping[str, Any], known: set[str], section: str) -> None:
+def _tags(value: object, where: str) -> TagSet:
+    return canonical_tags(_strings(value, where))
+
+
+def _prompts_that_may_contain_commas(value: object, where: str) -> Prompts:
+    if isinstance(value, str):
+        return (value,)
+    if _is_list_of_strings(value):
+        return tuple(value)
+    raise PresetError(f"{where} 应为字符串列表")
+
+
+COERCION_OF_FIELD_TYPE: dict[object, Coercion] = {
+    bool: _bool, int: _int, float: _float, str: _str, tuple[int, ...]: _integers, tuple[str, ...]: _strings,
+    TagSet: _tags, Prompts: _prompts_that_may_contain_commas,
+}
+
+
+def _check_keys(values: Values, known: set[str], section: str) -> None:
     if unknown := sorted(set(values) - known):
         raise PresetError(f"{section} 中有未知的键 {', '.join(unknown)}（可用: {', '.join(sorted(known))}）")
 
 
-def apply_options(options: Options, values: Mapping[str, Any], section: str) -> Options:
-    """把 values（预设的一节，或 run.json 里记录的设置）按字段类型检查后写进选项对象。"""
-    hints = get_type_hints(type(options))
-    _check_keys(values, {f.name for f in fields(options)}, section)
-    values = {key: [value] if key in PROMPT_FIELDS and isinstance(value, str) else value
-              for key, value in values.items()}
-    changes = {key: _coerce(value, hints[key], f"{section}.{key}") for key, value in values.items()}
-    changes = {key: canonical_tags(value) if key in TAG_FIELDS else value for key, value in changes.items()}
-    return replace(options, **changes)
+def apply_options[Options: (SelectOptions, AnimaCaptionOptions, TrainSettings)](
+        options: Options, values: Values, section: str) -> Options:
+    _check_keys(values, _field_names(options), section)
+    field_types = get_type_hints(type(options))
+    changes = {key: COERCION_OF_FIELD_TYPE[field_types[key]](value, f"{section}.{key}")
+               for key, value in values.items()}
+    return _with_fields_changed(options, changes)
 
 
-def _section(document: Mapping[str, Any], name: str) -> dict[str, Any]:
+def _section(document: Values, name: str) -> dict[str, object]:
     section = document.get(name) or {}
     if not isinstance(section, dict):
         raise PresetError(f"{name} 应为键值映射")
     return section
 
 
-def _split(values: Mapping[str, Any], section: str, *options: Any) -> list[dict[str, Any]]:
-    """一节里的键按字段名分给各个选项对象。"""
-    names = [{f.name for f in fields(target)} for target in options]
-    _check_keys(values, set().union(*names), section)
-    return [{key: value for key, value in values.items() if key in owned} for owned in names]
+def _owned_by(options: "DataclassInstance", values: Values) -> dict[str, object]:
+    return {key: value for key, value in values.items() if key in _field_names(options)}
 
 
-def _parse(document: Mapping[str, Any], source: Path) -> Preset:
-    preprocess = _section(document, "preprocess")
-    # 已经不用的键读到时忽略，旧预设还能用
-    train = {key: value for key, value in _section(document, "train").items() if key not in REMOVED_SETTINGS}
-    if renamed := [f"{old} 改成 {new}" for old, new in EPOCH_SETTINGS.items() if old in train]:
-        raise PresetError(f"train 现在按步数而不是 epoch 设置，请把 {'、'.join(renamed)}（值是步数）")
-    select_values, caption_values = _split(preprocess, "preprocess", SelectOptions(), AnimaCaptionOptions())
-    select = apply_options(SelectOptions(), select_values, "preprocess")
+def _parse_preprocess(values: Values) -> tuple[SelectOptions, AnimaCaptionOptions]:
+    select_defaults, caption_defaults = SelectOptions(), AnimaCaptionOptions()
+    _check_keys(values, _field_names(select_defaults) | _field_names(caption_defaults), PREPROCESS_SECTION)
+    select = apply_options(select_defaults, _owned_by(select_defaults, values), PREPROCESS_SECTION)
     if not 0 <= select.dedup_threshold <= MAX_THRESHOLD:
-        raise PresetError(f"preprocess.dedup_threshold 应在 0～{MAX_THRESHOLD} 之间")
-    return Preset(source=source, select=select,
-                  caption=apply_options(AnimaCaptionOptions(), caption_values, "preprocess"),
-                  train=apply_options(TrainSettings(), train, "train"))
+        raise PresetError(f"{PREPROCESS_SECTION}.dedup_threshold 应在 0～{MAX_THRESHOLD} 之间")
+    return select, apply_options(caption_defaults, _owned_by(caption_defaults, values), PREPROCESS_SECTION)
+
+
+def _parse_train(values: Values) -> TrainSettings:
+    if replaced := epoch_settings_in(values):
+        renames = "、".join(f"{epoch_setting} 改成 {step_setting}" for epoch_setting, step_setting in replaced.items())
+        raise PresetError(f"{TRAIN_SECTION} 现在按步数而不是 epoch 设置，请把 {renames}（值是步数）")
+    return apply_options(TrainSettings(), without_removed_settings(values), TRAIN_SECTION)
+
+
+def _parse(document: Values, source: Path) -> Preset:
+    select, caption = _parse_preprocess(_section(document, PREPROCESS_SECTION))
+    return Preset(source, select, caption, _parse_train(_section(document, TRAIN_SECTION)))
 
 
 def load_preset(name_or_path: str | None) -> Preset:
-    """name_or_path 为 None 时用 default 预设，连它也没有就用内置默认。"""
-    path = resolve_preset_path(name_or_path)
+    path = find_preset(name_or_path)
     if path is None:
         return Preset()
     try:
@@ -165,9 +231,8 @@ def load_preset(name_or_path: str | None) -> Preset:
         raise PresetError(f"预设 {path} 不是合法的 YAML: {e}") from e
     if not isinstance(document, dict):
         raise PresetError(f"预设 {path} 的顶层应为键值映射")
-    sections = ("preprocess", "train")
-    if unknown := sorted(set(document) - set(sections)):
-        raise PresetError(f"预设 {path} 中有未知的节 {', '.join(unknown)}（可用: {', '.join(sections)}）")
+    if unknown := sorted(set(document) - set(SECTIONS)):
+        raise PresetError(f"预设 {path} 中有未知的节 {', '.join(unknown)}（可用: {', '.join(SECTIONS)}）")
     try:
         return _parse(document, path)
     except PresetError as e:

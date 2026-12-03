@@ -1,7 +1,7 @@
 from dataclasses import dataclass
 
 from ..core.dataset import Record
-from .tags import is_count_tag, readable_tag
+from .tags import TagSet, is_count_tag, readable_tag
 
 ANIMA_RATINGS = {"general": "safe", "sensitive": "sensitive", "questionable": "nsfw", "explicit": "explicit"}
 ANIMA_META_TAGS = frozenset({
@@ -14,8 +14,8 @@ ANIMA_META_TAGS = frozenset({
 class AnimaCaptionOptions:
     trigger: str = ""
     prefix_tags: tuple[str, ...] = ()
-    remove_tags: frozenset[str] = frozenset()
-    meta_tags: frozenset[str] = ANIMA_META_TAGS
+    remove_tags: TagSet = frozenset()
+    meta_tags: TagSet = ANIMA_META_TAGS
     include_rating: bool = True
     include_year: bool = True
     include_artist: bool = True
