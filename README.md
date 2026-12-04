@@ -32,7 +32,7 @@ cd ~/loralake
 
 WSL 下仓库要放在 Linux 文件系统里（如 `~/loralake`），不要放在 `/mnt/c` 下，否则缓存和训练的读写会很慢。
 
-`install.sh` 会依次：初始化 diffusion-pipe 子模块 → 没有 conda 时安装 [Miniforge](https://github.com/conda-forge/miniforge) 到 `~/miniforge3` → 创建 `loralake` 环境（Python 3.12、`cuda-nvcc` 13.0、PyTorch 2.9.0+cu130；系统里没有 `nvim` 时一并装上 conda-forge 的 neovim）→ 安装 diffusion-pipe 依赖和 `llk` → 从 `config.example` 生成 `config` → 检查 GPU 是否可用。脚本可重复运行，更新代码后再跑一次即可同步依赖。
+`install.sh` 会依次：初始化 diffusion-pipe 子模块 → 没有 conda 时安装 [Miniforge](https://github.com/conda-forge/miniforge) 到 `~/miniforge3` → 创建 `loralake` 环境（Python 3.12、`cuda-nvcc` 13.0、PyTorch 2.14.0+cu130；系统里没有 `nvim` 时一并装上 conda-forge 的 neovim）→ 安装 diffusion-pipe 依赖和 `llk` → 从 `config.example` 生成 `config` → 检查 GPU 是否可用。脚本可重复运行，更新代码后再跑一次即可同步依赖。
 
 - 依赖版本默认按 [env/constraints.txt](env/constraints.txt) 锁定（一套验证过能训练的组合）。想用 diffusion-pipe 依赖的最新版：`./install.sh --latest`。
 - 环境名可用 `LORALAKE_ENV=xxx ./install.sh` 修改。
@@ -47,7 +47,7 @@ llk --help
 
 ### Docker
 
-装了 Docker 的机器可以不运行 `install.sh`，直接用打包好的镜像（Ubuntu 24.04 + Python 3.12 + PyTorch 2.9.0+cu130，依赖版本同 [env/constraints.txt](env/constraints.txt)）。前提：NVIDIA 驱动 580 及以上、Docker、[NVIDIA Container Toolkit](https://docs.nvidia.com/datacenter/cloud-native/container-toolkit/latest/install-guide.html)。
+装了 Docker 的机器可以不运行 `install.sh`，直接用打包好的镜像（Ubuntu 24.04 + Python 3.12 + PyTorch 2.14.0+cu130，依赖版本同 [env/constraints.txt](env/constraints.txt)）。前提：NVIDIA 驱动 580 及以上、Docker、[NVIDIA Container Toolkit](https://docs.nvidia.com/datacenter/cloud-native/container-toolkit/latest/install-guide.html)。
 
 构建并导出镜像包（构建前先 `git submodule update --init --recursive`）：
 

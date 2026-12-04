@@ -341,7 +341,7 @@ class NanGuard:
             device = engine.device
             features = tuple(x.to(device) if torch.is_tensor(x) else x for x in features)
             label = tuple(x.to(device) if torch.is_tensor(x) else x for x in label)
-            with torch.enable_grad():  # type: ignore[no-untyped-call]
+            with torch.enable_grad():
                 loss = module.loss_fn(module(features), label)
                 report["loss"] = loss.float().item()
                 loss.backward()

@@ -1,5 +1,5 @@
 # syntax=docker/dockerfile:1
-# loralake 运行镜像：Ubuntu 24.04 + Python 3.12 + PyTorch 2.9.0（CUDA 13.0）+ diffusion-pipe 依赖 + llk。
+# loralake 运行镜像：Ubuntu 24.04 + Python 3.12 + PyTorch 2.14.0（CUDA 13.0）+ diffusion-pipe 依赖 + llk。
 # 依赖版本和 install.sh 一样按 env/constraints.txt 锁定（Python / CUDA / PyTorch 版本改的时候两边一起改）。
 # 镜像里没有 NVIDIA 驱动，由宿主机的 NVIDIA Container Toolkit 提供（驱动 580 及以上）。
 #
@@ -11,8 +11,6 @@ FROM ubuntu:24.04
 ARG TORCH_INDEX=https://download.pytorch.org/whl/cu130
 
 # CUDA_HOME：deepspeed 在 import 时要找 nvcc，用 pip 装的 nvidia-cuda-nvcc，不需要几个 GB 的 CUDA devel 镜像
-# TRITON_PTXAS_PATH：triton 自带的 ptxas 是 CUDA 12.8 的，不认识 B300（sm_103），compile = true 时会编译失败；
-# 改用 nvidia-cuda-nvcc 里 CUDA 13.0 的 ptxas
 ENV DEBIAN_FRONTEND=noninteractive \
     LANG=C.UTF-8 \
     PYTHONUNBUFFERED=1 \
@@ -20,8 +18,7 @@ ENV DEBIAN_FRONTEND=noninteractive \
     VIRTUAL_ENV=/opt/venv \
     PATH=/opt/venv/bin:$PATH \
     UV_LINK_MODE=copy \
-    CUDA_HOME=/opt/venv/lib/python3.12/site-packages/nvidia/cu13 \
-    TRITON_PTXAS_PATH=/opt/venv/lib/python3.12/site-packages/nvidia/cu13/bin/ptxas
+    CUDA_HOME=/opt/venv/lib/python3.12/site-packages/nvidia/cu13
 
 # build-essential 和 python3.12-dev：triton 运行时要编译小段 C 代码；没有 wheel 的依赖（deepspeed）也要编译
 RUN apt-get update \
@@ -39,8 +36,9 @@ COPY env/constraints.txt env/constraints.txt
 COPY third_party/diffusion-pipe/requirements.txt third_party/diffusion-pipe/requirements.txt
 COPY pyproject.toml ./
 RUN --mount=type=cache,target=/root/.cache/uv \
-    uv pip install torch==2.9.0 torchvision==0.24.0 torchaudio==2.9.0 --index-url "$TORCH_INDEX" \
- && uv pip install -r third_party/diffusion-pipe/requirements.txt -r pyproject.toml nvidia-cuda-nvcc==13.0.48 \
+    uv pip install torch==2.14.0 torchvision==0.29.0 torchaudio==2.11.0 --index-url "$TORCH_INDEX" \
+ && uv pip install -r third_party/diffusion-pipe/requirements.txt -r pyproject.toml \
+      nvidia-cuda-nvcc==13.0.48 \
       -c env/constraints.txt --extra-index-url "$TORCH_INDEX" --index-strategy unsafe-best-match
 
 # diffusion-pipe 很少变，单独一层
@@ -48,7 +46,8 @@ COPY third_party third_party
 COPY . .
 RUN uv pip install --no-deps -e . \
  && python -c "import torch, deepspeed, loralake.cli; print('torch', torch.__version__, 'deepspeed', deepspeed.__version__)" \
- && llk --help >/dev/null
+ && llk --help >/dev/null \
+ && python docker/check_gpu_targets.py
 
 # 数据目录挂载到 /data。TRITON_LIBCUDA_PATH 里的 libcuda.so 由 entrypoint.sh 在容器启动时创建
 ENV LORALAKE_HOME=/data \

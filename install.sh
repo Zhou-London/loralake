@@ -14,7 +14,8 @@ ENV_NAME="${LORALAKE_ENV:-loralake}"
 PYTHON_VERSION="3.12"
 CUDA_VERSION="13.0"
 TORCH_INDEX="https://download.pytorch.org/whl/cu130"
-TORCH_PACKAGES=(torch==2.9.0 torchvision==0.24.0 torchaudio==2.9.0)
+# torchaudio 从 2.11 起不再跟着 PyTorch 出同号版本，2.11.0 要求 torch>=2.11
+TORCH_PACKAGES=(torch==2.14.0 torchvision==0.29.0 torchaudio==2.11.0)
 MIN_DRIVER=580
 MINIFORGE_DIR="${HOME}/miniforge3"
 
