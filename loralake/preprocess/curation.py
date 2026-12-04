@@ -2,12 +2,12 @@ import json
 from collections.abc import Iterable, Mapping
 from dataclasses import dataclass, field, replace
 from pathlib import Path
-from typing import Self, TypedDict
+from typing import NotRequired, Self, TypedDict
 
 from ..core.dataset import TAG_CATEGORIES, Record, TagsByCategory
 from ..core.files import write_text_atomically
 from ..core.jsonio import parse_json
-from .tags import canonical_tag
+from .tags import TagSet, canonical_tag
 
 REVIEW_FILE = "review.json"
 LEGACY_REVIEW_FILE = "duplicates.json"
@@ -15,11 +15,19 @@ LEGACY_REVIEW_FILE = "duplicates.json"
 type KeyPair = tuple[str, str]
 
 
+class SelectionJson(TypedDict):
+    include_images: NotRequired[list[str]]
+    exclude_images: list[str]
+    dedup: bool
+    add_missing_tags: bool
+
+
 class ReviewJson(TypedDict, total=False):
     dropped: list[str]
     reviewed: list[list[str]]
     tags: dict[str, TagsByCategory]
     rejected_tags: dict[str, list[str]]
+    selection: SelectionJson
 
 
 def ordered_pair(a: str, b: str) -> KeyPair:
@@ -45,12 +53,33 @@ def normalize_tags(tags: Mapping[str, Iterable[str]]) -> TagsByCategory:
     return normalized
 
 
+@dataclass(frozen=True)
+class SelectOptions:
+    # 两个条件里的 tag 都可以带通配符 *；一张图要带齐 include_images 的每一项，且不带 exclude_images 的任何一项
+    include_images: TagSet = frozenset()
+    exclude_images: TagSet = frozenset()
+    dedup: bool = True
+    add_missing_tags: bool = True
+
+    @classmethod
+    def from_json(cls, data: SelectionJson) -> Self:
+        return cls(include_images=frozenset(data.get("include_images", [])),
+                   exclude_images=frozenset(data["exclude_images"]), dedup=bool(data["dedup"]),
+                   add_missing_tags=bool(data["add_missing_tags"]))
+
+    def to_json(self) -> SelectionJson:
+        return {"include_images": sorted(self.include_images), "exclude_images": sorted(self.exclude_images),
+                "dedup": self.dedup, "add_missing_tags": self.add_missing_tags}
+
+
 @dataclass
 class Curation:
     dropped_keys: set[str] = field(default_factory=set)
     confirmed_pairs: set[KeyPair] = field(default_factory=set)
     edited_tags: dict[str, TagsByCategory] = field(default_factory=dict)
     rejected_tags: dict[str, set[str]] = field(default_factory=dict)
+    # --review 时生效的筛选条件（页面上改过就是改过之后的），-p / -t 沿用它而不是预设里的；没 --review 过是 None
+    reviewed_with: SelectOptions | None = None
 
     @classmethod
     def load(cls, dataset_dir: Path) -> Self:
@@ -59,16 +88,20 @@ class Curation:
         if existing is None:
             return cls()
         data = parse_json(existing.read_text(encoding="utf-8"), ReviewJson)
+        reviewed_with = data.get("selection")
         return cls(dropped_keys=set(data.get("dropped", [])),
                    confirmed_pairs={ordered_pair(a, b) for a, b in data.get("reviewed", [])},
                    edited_tags={key: normalize_tags(tags) for key, tags in data.get("tags", {}).items()},
-                   rejected_tags={key: set(tags) for key, tags in data.get("rejected_tags", {}).items()})
+                   rejected_tags={key: set(tags) for key, tags in data.get("rejected_tags", {}).items()},
+                   reviewed_with=None if reviewed_with is None else SelectOptions.from_json(reviewed_with))
 
     def save(self, dataset_dir: Path) -> None:
         data: ReviewJson = {"dropped": sorted(self.dropped_keys),
                             "reviewed": sorted([a, b] for a, b in self.confirmed_pairs),
                             "tags": dict(sorted(self.edited_tags.items())),
                             "rejected_tags": {key: sorted(tags) for key, tags in sorted(self.rejected_tags.items())}}
+        if self.reviewed_with is not None:
+            data["selection"] = self.reviewed_with.to_json()
         write_text_atomically(dataset_dir / REVIEW_FILE, json.dumps(data, ensure_ascii=False, indent=1) + "\n")
         (dataset_dir / LEGACY_REVIEW_FILE).unlink(missing_ok=True)
 

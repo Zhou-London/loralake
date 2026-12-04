@@ -7,7 +7,7 @@
 ```bash
 llk -s 初音未来                  # 搜 tag，看帖子数和预估大小
 llk -d hatsune_miku              # 下载到 datasets/hatsune_miku
-llk --review hatsune_miku        # 在浏览器里整理数据集：去重、丢图、改 tag
+llk --review hatsune_miku        # 在浏览器里整理数据集：定选图条件、去重、丢图、改 tag、看分桶
 llk -p hatsune_miku              # 预览 caption
 llk -t hatsune_miku              # 训练，结果在 output/
 ```
@@ -168,7 +168,7 @@ llk -d hatsune_miku --limit 500 -y
 
 Danbooru 每次搜索能带的 tag 数有限（Member 账号 2 个，`id:`、`rating:` 不占名额）。llk 会先用满服务端名额：优先放最少见的 include，其次是覆盖面最大的 exclude。剩下的在本地按每个帖子自带的 tag 过滤，不会多发请求，被滤掉的图也不会下载。开始前会显示实际的服务端搜索和本地过滤条件。
 
-下载阶段的过滤适合宏观筛选（比如只要 solo、不要 comic）；画质、AI 图等细粒度排除放在预处理阶段的 `exclude_images` 做。
+下载阶段的过滤适合宏观筛选（比如只要 solo、不要 comic）；画质、AI 图等细粒度排除放在 `--review` 阶段的 `exclude_images` 做。
 
 ### 保存内容
 
@@ -189,22 +189,56 @@ datasets/<tag>/
 
 ```bash
 llk --review hatsune_miku
+llk --review hatsune_miku -c style --include-images solo --exclude-images lowres,sketch
 ```
 
-在本机启动一个页面（默认 <http://localhost:8765/>，端口被占用时自动顺延，也可用 `--port` 指定），WSL 下直接用 Windows 的浏览器打开。这一步只针对数据集本身，与训练的模型和预设无关，在预处理之前做；修改实时保存到 `datasets/<tag>/review.json`，之后的预处理和训练都会先应用它。完成后在终端按 Ctrl+C 退出。
+在本机启动一个页面（默认 <http://localhost:8765/>，端口被占用时自动顺延，也可用 `--port` 指定），WSL 下直接用 Windows 的浏览器打开。修改实时保存到 `datasets/<tag>/review.json`，完成后在终端按 Ctrl+C 退出。
 
-页面顶部按预处理的顺序排着三个步骤，每个步骤下面写着它现在的状态（还有几组重复待确认、补了多少个 tag、保留了多少张），点一下切换；第一次打开时停在还有事要做的那一步，之后记住上次看的步骤。每个步骤有自己的筛选和快捷键，写在步骤下面那一行。
+**页面上留下的图片就是 `-t` 训练用的图片。** 决定选图的选项在这一步生效，并和整理结果一起记在 `review.json` 里；之后的 `-p` 和 `-t` 沿用它们，不再看预设和命令行里的这几项（不一样时会提示一句）。没 `--review` 过的数据集，`-p` 和 `-t` 仍按预设选图。
+
+选图的两个条件（只包含 / 排除）可以直接在页面上改。预设里的 `include_images` 和 `exclude_images` 只是第一次 `--review` 时的初始值；之后再运行 `--review`，用的是上次页面上留下的条件，预设里的不再生效（不一样时会提示一句）。命令行的 `--include-images` / `--exclude-images` 会替换页面上的那一项。去重和补标的开关每次 `--review` 都按预设和命令行来。
+
+| 选项 | 说明 | 预设里的键 | 内置默认 |
+|---|---|---|---|
+| `-c` / `--config PRESET` | 使用 `presets/` 下的预设或指定 YAML 文件 | | `presets/default.yaml` |
+| `--include-images TAGS` | 只有同时带有这些 tag 的图片参与训练，逗号分隔，可用 `*` 通配 | `preprocess.include_images` | 无 |
+| `--exclude-images TAGS` | 带有其中任何一个 tag 的图片不参与训练，逗号分隔，可用 `*` 通配 | `preprocess.exclude_images` | 无 |
+| `--dedup` / `--no-dedup` | 开启 / 关闭去重 | `preprocess.dedup` | 开 |
+| | 用不用模型补的 tag（见下文「补标」） | `preprocess.add_missing_tags` | 开 |
+| `--micro-batch-size-per-gpu N` | batch 大小，只用来算分桶，不记进 `review.json` | `train.micro_batch_size_per_gpu` | 4 |
+| | 每个 epoch 每张图用几次，同样只用来算分桶（见下文「[分桶和重复](#分桶和重复)」） | `train.dataset.num_repeats`、`train.dataset.cache_shuffle_num` | `auto`、0 |
+
+页面顶部按处理的顺序排着四个步骤，点一下切换。步骤名后面的红色数字是还要处理的数量（待确认的重复组、凑不满 batch 的零头），「图片」后面的数字是现在保留的张数；预设里关掉的步骤是灰的。第一次打开时停在有红色数字的那一步，之后记住上次看的步骤。快捷键标在对应的按钮上。
 
 1. **去重**：逐组比较疑似重复的图片，丢弃不要的后点「确认」（或按 Enter，方向键上下在组之间跳）。每组上方标出归到一起的原因（父子帖 / 画面几乎相同 / 画面相似），分辨率最高的一张加粗，下方列出 `textless version`、`watermark` 等有助于判断的 tag。筛选里可以切到「全部」回看确认过的组，或切到「自动去除」看哪些图被当成同一张图去掉了、留下的是哪一张。
 2. **补标**：检查模型补上的 tag（见下文「补标」）。左边按出现次数列出补上的 tag，点一个，右边就是补了这个 tag 的图片，模型把握最低的排在最前，缩略图左下角是把握的百分比。不对的按 X（或点缩略图右上角的按钮）标成「不要」，再按一次恢复；整个 tag 都不想要时点「这些都不要」。不选 tag 时显示所有补过 tag 的图片和各自补了几个。这一步只显示没丢弃的图片。
-3. **图片**：浏览全部图片，筛选全部 / 保留 / 丢弃 / 改过 tag。
+3. **图片**：浏览全部图片，筛选全部 / 保留 / 条件外 / 丢弃 / 改过 tag。左边按出现次数列出所有图片上的 tag（帖子原有的和模型补的合在一起），点一个只看带这个 tag 的图片，再点一次或点「全部 tag」取消；列表顶部的输入框按名字筛选列表。图片上方是选图的条件（见下文「选图的条件」）；不符合条件的图片是灰的，左下角写着原因，它不参与训练，也不出现在「补标」和「分桶」里。
+4. **分桶**：按训练时的分桶列出留下的图片（见下文「[分桶和重复](#分桶和重复)」），每个桶前面画着它的形状，写着宽高比和张数。预设的 `num_repeats` 是 `auto`（默认）时不会丢图，这一步只用来看每个桶里是什么。`num_repeats` 写成固定的数、凑不满 batch 时，桶名后面画出凑不满的那个 batch：一格是一个位置，实心的是被截掉的，空心的是还差的。这时可以自己决定去掉或补上哪几张：在有零头的桶里丢弃几张，或者把筛选切到「连同丢弃的」恢复几张。每次改动后都按留下的图片重新分桶，桶的划分可能跟着变。
 
-三个步骤共用下面这些操作：
+#### 选图的条件
+
+「图片」步骤上方有两组 tag，改动立刻生效并保存，「分桶」等步骤跟着重算：
+
+- **只包含**：图片要同时带有这里的每一个 tag 才参与训练。
+- **排除**：图片带有这里的任何一个 tag 就不参与训练。
+
+每个 tag 后面的数字是带这个 tag 的图片数，点 tag 名看这些图，点 × 去掉这个条件。
+
+添加条件有两个入口：
+
+- **左边的 tag 列表**：鼠标移到一行上，右边出现绿色的「+」和红色的「−」，点「+」加进「只包含」，点「−」加进「排除」。已经在条件里的 tag 在列表里是绿色或红色的，再点一次那个按钮就移出。
+- **搜索框**：输入 `solo -chibi`，看到的就是条件生效后会留下的图，点搜索框里的「设为条件」，`solo` 进「只包含」，`chibi` 进「排除」。带 `*` 通配的条件从这里加，比如 `*_(azur_lane)` 匹配任何以它结尾的 tag，用来表达「这几个 tag 有一个就行」。
+
+不符合条件的图片，缩略图左下角红底写着它带的被排除的 tag，或「缺 xxx」。选中它，面板里被排除的 tag 标成红色并排在最前，删掉它（模型补的就标成「不要」）这张图就留下了；缺的 tag 以虚线的「+ tag」列在最上面，点一下补上。
+
+条件是规则，以后新下载的图片、改过 tag 的图片都会重新判断。只想按眼前这一批图挑的时候用「只留这 N 张」：选中要留的图片（比如搜索后 Ctrl+A），点面板上的「只留这 N 张」，其余还保留着的图片全部丢弃，页面底部可以撤销。这是一次性的丢弃，和按 D 一样，随时能逐张恢复。
+
+四个步骤共用下面这些操作：
 
 - **搜索**：右上角的搜索框按 tag 筛选当前步骤里的图片（空格分隔多个，`-tag` 排除，支持 `*` 通配和帖子 id），按 `/` 跳到搜索框。
 - **选中**：单击选中，Ctrl 单击多选，Shift 单击或 Shift+方向键连选，Ctrl+A 全选当前筛选结果。
 - **丢弃**：按 D（或 Delete）、点面板上的按钮或缩略图右上角的按钮，丢弃 / 恢复选中的图片。单张时丢弃后自动跳到下一张。
-- **改 tag**：右侧面板显示选中图片的 tag。帖子的 tag 按类别分行：单击 tag 到「图片」步骤里搜索同 tag 的图片，× 删除，输入框添加（可用 `artist:`、`character:` 等前缀指定类别）。模型补的 tag 单独排在最后：× 标成「不要」（划掉后可以点 ↩ 恢复），单击跳到「补标」步骤里看这个 tag。多选时对所有选中图片生效，只有部分图片有的 tag 显示数量，点 + 补全到全部。
+- **改 tag**：右侧面板显示选中图片的 tag。帖子的 tag 按类别分行：单击 tag 到「图片」步骤里搜索同 tag 的图片，× 删除，输入框添加（可用 `artist:`、`character:` 等前缀指定类别）。模型补的 tag 单独排在最后一行（青色）：× 标成「不要」（划掉后可以点 ↩ 恢复），单击跳到「补标」步骤里看这个 tag。多选时对所有选中图片生效，只有部分图片有的 tag 显示数量，点 + 补全到全部。
 - **大图**：双击或按空格查看原图，方向键切换，Esc 关闭。
 
 去重分两步。Danbooru 上同一张插画常常有好几份：不同尺寸的重传、去字版、加了 logo 或标题的封面、表情差分、去背景版等，重复的图会让 LoRA 过拟合到那几张构图上。
@@ -215,11 +249,11 @@ llk --review hatsune_miku
    - **画面几乎相同**：pHash 距离在 80 以内（共 256 位），如加了 logo 或签名、表情差分、去背景。
    - **画面相似**：用拷贝检测模型 [SSCD](https://github.com/facebookresearch/sscd-copy-detection)（`sscd_disc_large`）提取特征，找出哈希认不出、Danbooru 上也没挂父子帖的裁切、重新排版和改动较大的版本。同一个画师的图彼此本来就像，所以比的不是相似度本身，而是它比两张图各自「第 10 像的图」高出多少；两张图各自已有父子帖亲属时，不会只因为画面相似被并成一组。
 
-   父子帖不一定是重复（也可能是同一套图里的不同图），画面相似也会列出少量只是模板或构图相同的图，点「确认」跳过即可。预处理和训练时会提示待确认的组数。只剩一张没丢弃的组自动算作已确认；新下载的图片和已确认的图片有关联时，所在的组会重新变成待确认。
+   父子帖不一定是重复（也可能是同一套图里的不同图），画面相似也会列出少量只是模板或构图相同的图，点「确认」跳过即可。预处理和训练时会提示待确认的组数。只剩一张没丢弃也没被排除的组自动算作已确认；新下载的图片和已确认的图片有关联时，所在的组会重新变成待确认。
 
-画面特征只在 `--review` 时提取（有显卡用显卡，几百张图十秒左右；显存不够或没有显卡时改用 CPU，要慢不少），结果缓存在数据集目录里，预处理和训练只读缓存。模型约 178MB，第一次用到时下载到 `.cache/sscd/`。查不到父子帖、下载不了模型或环境里没有 PyTorch 时会给出提示，然后按剩下的依据查重。训练用哪些图只取决于自动去除和你在页面上丢弃的图，待确认的组不影响训练。
+画面特征只在 `--review` 时提取（有显卡用显卡，几百张图十秒左右；显存不够或没有显卡时改用 CPU，要慢不少），结果缓存在数据集目录里，预处理和训练只读缓存。模型约 178MB，第一次用到时下载到 `.cache/sscd/`。查不到父子帖、下载不了模型或环境里没有 PyTorch 时会给出提示，然后按剩下的依据查重。训练用哪些图只取决于自动去除、选图的两个条件和你在页面上丢弃的图，待确认的组不影响训练。自动去除在排除之前做：一张图被排除时，和它像素相同的副本也不会用。预设里 `dedup: false` 时不查重，「去重」步骤是空的。
 
-改过的 tag 会替换 `metadata.jsonl` 里的 tag，参与预处理的 `exclude_images` 判断和 caption 生成；在面板上点「还原 tag」恢复原样。模型补的 tag 不算在里面，要不要是另外记的（见下文「补标」）。缩略图缓存在 `derived/<tag>/.thumbs/`。
+改过的 tag 会替换 `metadata.jsonl` 里的 tag，参与选图条件的判断和 caption 生成；在面板上点「还原 tag」恢复原样。模型补的 tag 不算在里面，要不要是另外记的（见下文「补标」）。缩略图缓存在 `derived/<tag>/.thumbs/`。
 
 Colab 上在同一个单元格里先运行 `from google.colab import output; output.serve_kernel_port_as_window(8765)`，再运行 `!llk --review <数据集>`，点击输出的链接打开页面；完成后中断该单元格。
 
@@ -232,7 +266,7 @@ Danbooru 的 tag 经常漏标，漏掉的内容训练时会被当成画风学进
 - 帖子上已经标了发色或瞳色时，不再补另一种发色、瞳色。
 - 模型的词表停在 2026 年 5 月。补上的 tag 会向 Danbooru 核对一次：之后改了名的换成现在的名字，停用的不补。
 
-补上的 tag 在页面的「补标」步骤里逐个检查，也列在右侧面板的最后一行；标成「不要」的记在 `review.json` 里，不再补到那张图上，随时可以恢复。你手动加上的 tag 不会重复补，手动删掉的帖子 tag 也不会被模型补回来。补上的 tag 在 caption 里排在原有的 general tag 之后，同样参与 `exclude_images` 和 `remove_tags`。
+补上的 tag 在页面的「补标」步骤里逐个检查，也列在右侧面板的最后一行；标成「不要」的记在 `review.json` 里，不再补到那张图上，随时可以恢复。你手动加上的 tag 不会重复补，手动删掉的帖子 tag 也不会被模型补回来。补上的 tag 在 caption 里排在原有的 general tag 之后，同样参与选图的条件和 `remove_tags`。
 
 预测只在 `--review` 时做，结果缓存在数据集目录里，预处理和训练只读缓存，还没预测过的图片会给出提示。模型约 2GB，第一次用到时下载到 `.cache/pixai_tagger/`，中断后重新运行会续传。RTX 5090 上每张图约 0.07 秒，占用显存约 2GB；没有显卡时用 CPU，会慢很多。显存不够、下载不了模型或环境里没有 PyTorch 时会给出提示，没补完的图片只用原来的 tag。预设里写 `add_missing_tags: false` 可以关掉；有这个功能之前开始的训练，续训时保持不补。
 
@@ -244,15 +278,14 @@ llk -p hatsune_miku --limit 10                        # 预览 10 条
 llk -p hatsune_miku --output derived/hatsune_miku/anima   # 生成训练视图
 ```
 
-应用 `--review` 的整理结果（包括补上的 tag），再按预设排除图片、去重、生成 Anima 格式的 caption。不带 `--output` 时只预览；带 `--output` 时把选中的图片以硬链接（不支持时复制）放到视图目录，并写入 caption。训练时会自动做这一步，单独运行主要是为了先看一眼 caption。
+用 `--review` 留下的图片和 tag（包括补上的 tag）生成 Anima 格式的 caption。不带 `--output` 时只预览；带 `--output` 时把选中的图片以硬链接（不支持时复制）放到视图目录，并写入 caption。训练时会自动做这一步，单独运行主要是为了先看一眼 caption。
 
 | 选项 | 说明 |
 |---|---|
 | `-c` / `--config PRESET` | 使用 `presets/` 下的预设或指定 YAML 文件，默认 `presets/default.yaml` |
 | `--trigger TEXT` | 触发词，放在 caption 最前面 |
 | `--remove-tags TAGS` | 从 caption 中去掉的 tag，逗号分隔 |
-| `--exclude-images TAGS` | 带有这些 tag 的图片不参与训练，逗号分隔（会覆盖预设里的列表） |
-| `--dedup` / `--no-dedup` | 开启 / 关闭去重（覆盖预设的 `dedup`，默认开启） |
+| `--include-images TAGS`、`--exclude-images TAGS`、`--dedup` / `--no-dedup` | 选图的选项，只对没 `--review` 过的数据集生效（见上文「[整理数据集](#整理数据集--review)」） |
 
 ## 训练：`-t` / `--train`
 
@@ -277,7 +310,7 @@ llk -t hatsune_miku --trigger miku --max-steps 1500 --name miku_v1
 | `--auto-upload` / `--no-auto-upload` | 每次保存后自动上传训练输出（见下文） | `auto_upload` | 关 |
 | `-y` / `--yes` | 跳过确认 | | |
 
-优先级：命令行参数 > [预设](#预设)（默认 `presets/default.yaml`）> 内置默认。预处理的选项（`-c`、`--trigger`、`--remove-tags`、`--exclude-images`、`--dedup`/`--no-dedup`）同样适用于训练。
+优先级：命令行参数 > [预设](#预设)（默认 `presets/default.yaml`）> 内置默认。预处理的选项（`-c`、`--trigger`、`--remove-tags`）同样适用于训练；选图的选项（`--include-images`、`--exclude-images`、`--dedup`/`--no-dedup`）在 `--review` 时定下，训练沿用，只有没 `--review` 过的数据集才按训练时给的选图。
 
 ### 训练输出
 
@@ -294,9 +327,25 @@ output/<name>/
 
 latent 和文本缓存在训练视图目录（`derived/<数据集>/anima/`）的 `cache/` 下。选中的图片、caption 和分桶都没变时，再次训练直接用缓存，不重新编码；变了的桶会重新编码（几百张图一分钟左右）。分桶变了以后原来那些桶的缓存不会再用到，下次开始训练时自动清掉（另一个训练正在用这个数据集时不清）。LLM adapter 默认不参与训练（`model.llm_adapter_lr: 0`，Anima 作者的建议，与官方示例一致）。底模、Qwen3 文本编码器和 VAE 默认在 ComfyUI 的 `models/diffusion_models`、`models/text_encoders`、`models/vae` 下查找。
 
-### 分桶
+### 分桶和重复
 
-diffusion-pipe 按宽高比分桶，每个桶只保留 batch 大小整数倍的图片，凑不满的直接丢弃。llk 会读取每张图的实际尺寸，按 diffusion-pipe 的分桶规则（进入 log 空间中最近的宽高比）模拟，选出最多 9 个宽高比，使丢弃的图片数加上被裁掉的面积最小，写入 `dataset.toml` 的 `ar_buckets`。开始前会显示分桶数、每个 epoch 丢弃的张数和平均裁切比例；丢弃数通常等于图片总数除以 batch 的余数。
+diffusion-pipe 按宽高比分桶，同一个桶里的图片才能组成 batch。llk 读取每张图的实际尺寸，按 diffusion-pipe 的分桶规则（进入 log 空间中最近的宽高比）模拟，选出最多 9 个宽高比写入 `dataset.toml` 的 `ar_buckets`，使被裁掉的面积和用得不好的图片（见下）加起来最少。
+
+每个桶的长度是「图片数 × `num_repeats` × `cache_shuffle_num`」，diffusion-pipe 把它截到 batch 的整数倍，截掉的零头就是丢掉的图。这两个键都在预设的 `train.dataset` 下，原样写进 `dataset.toml`：
+
+| 键 | 作用 | 取值 | 内置默认 |
+|---|---|---|---|
+| `num_repeats` | 每个 epoch 把每张图用这么多次 | 整数，或 `auto` | `auto` |
+| `cache_shuffle_num` | 给每张图的 caption 生成这么多种打乱 tag 顺序的版本，每个 epoch 各用一次；0 是不打乱 | 整数，或 `auto`（等于 batch 大小） | 0 |
+
+- **两者相乘**：`cache_shuffle_num: 4` 加 `num_repeats: 4` 是每个 epoch 每张图 16 次。乘积是 batch 的倍数时任何桶都不会有零头。
+- **`num_repeats: auto`** 取刚好做到这一点的最小值：不打乱时等于 batch 大小；`cache_shuffle_num` 已经是 batch 的倍数时是 1，不会再翻一遍。
+- **乘积是 1 时**（`num_repeats: 1`、不打乱），零头是固定的同一批图，整个训练都用不上；乘积大于 1 但不是 batch 的倍数时，零头是有几张图每个 epoch 少用几次。
+- **不足一个 batch 的桶**在不丢图时会让同一张图在一个 batch 里出现多次，所以分桶时把这样的桶和丢图算成一样的代价，尽量并到相邻的桶里。
+- **`cache_shuffle_num` 打乱的是整条 caption**，触发词、画师、角色这些也不再固定在前面；每种顺序各编码一次文本，改它会让 latent 和文本缓存重新生成。`num_repeats` 不影响缓存。
+- **epoch 变长**：diffusion-pipe 的一个 epoch 是把每张图用完上面的次数，步数相应变多。llk 按 `max_steps` 训练，开始前显示的「每张图约用多少次」已经换算过。
+
+`--review` 页面的「分桶」步骤按同样的规则实时显示每个桶；有零头时可以在那里自己决定去掉或补上哪几张，训练开始前也会提示。这两个键成为设置之前开始的训练，续训时仍按 `num_repeats: 1` 跑。
 
 ### 中断和续训：`-r` / `--resume`
 
@@ -358,14 +407,17 @@ Anima 的注意力都经过 PyTorch 的 `scaled_dot_product_attention`，由哪�
 
 ## 预设
 
-预设是数据目录的 `presets/` 下的 YAML 文件，分 `preprocess` 和 `train` 两节，只需写要改的键，没写的用内置默认。`train` 里除了 `attention_backend`、`sample_*` 和 `auto_upload`，键名和所在的表（`model`、`adapter`、`optimizer`）都和 diffusion-pipe 的配置文件一样，含义也一样；`dataset` 对应它的数据集配置文件。命令行参数优先于预设。用 `-c 预设名` 选择，例如 `presets/style.yaml` 对应 `-c style`；不加 `-c` 时用 `presets/default.yaml`。
+预设是数据目录的 `presets/` 下的 YAML 文件，分 `preprocess` 和 `train` 两节，只需写要改的键，没写的用内置默认。`train` 里除了 `attention_backend`、`sample_*` 和 `auto_upload`，键名和所在的表（`model`、`adapter`、`optimizer`）都和 diffusion-pipe 的配置文件一样，含义也一样；`dataset` 对应它的数据集配置文件，其中 `num_repeats` 和 `cache_shuffle_num` 多一个取值 `auto`。命令行参数优先于预设。用 `-c 预设名` 选择，例如 `presets/style.yaml` 对应 `-c style`；不加 `-c` 时用 `presets/default.yaml`。
 
 下面列出全部键及其内置默认值：
 
 ```yaml
 preprocess:
   trigger: ""
-  exclude_images: []     # 带这些 tag 的图片不参与训练，如 [ai-generated, lowres, sketch]
+  # 下面四项决定选图，在 --review 时生效并记进数据集；--review 过的数据集，-p / -t 沿用当时的值
+  # 前两项在 --review 的页面上可以改，这里写的只是第一次 --review 时的初始值；tag 可以带 * 通配
+  include_images: []     # 只有同时带这些 tag 的图片参与训练，如 [solo]
+  exclude_images: []     # 带其中任何一个 tag 的图片不参与训练，如 [ai-generated, lowres, sketch]
   dedup: true             # 去重（自动去除像素相同的图片）
   add_missing_tags: true  # caption 里加上 --review 时模型补的 tag
   remove_tags: []         # 从 caption 中去掉的 tag
@@ -387,6 +439,8 @@ train:
   compile: false          # 用 torch.compile 编译模型：第一步要多等半分钟左右，之后每步更快；结果和不编译不是逐位相同
   dataset:
     resolutions: [1024]   # 训练分辨率，只支持写一个
+    num_repeats: auto     # 每个 epoch 每张图用几次；auto 取让每个桶都凑满 batch 的值（见「分桶和重复」）
+    cache_shuffle_num: 0  # 每张图生成几种打乱 tag 顺序的 caption，0 是不打乱，auto 等于 batch 大小
   model:
     llm_adapter_lr: 0     # LLM adapter 的学习率，0 是不训练它（作者的建议；数据很多、全新概念很多时才值得试）
     shift: 1              # 时间步偏移，大于 1 时多训练噪声大的时间步，1 是不偏移
@@ -472,7 +526,7 @@ loralake/
 ├── commands/      每个操作一个模块：打印、确认、把下面各层拼起来（download、preprocess、review、train、archive、hub）
 ├── manifest.py    run.json 的读写（续训靠它沿用开始训练时的设置）
 ├── presets.py     预设的读取和类型检查，命令行选项对预设的覆盖
-├── core/          公共部分：config、错误类型和退出码、终端输出、数据集记录、HTTP 请求、文件工具、后台队列
+├── core/          公共部分：config、错误类型和退出码、终端输出、数据集记录、分桶（buckets）、HTTP 请求、文件工具、后台队列
 ├── download/      -s / -d：Danbooru API（booru/）、HF 镜像（mirror）、下载器（downloader）
 ├── preprocess/    --review / -p：整理结果（curation）、去重（dedup，用到哈希 fingerprint 和画面特征 lookalike）、
 │                  补标（missing_tags，用到打标模型的预测 tagger 和网络结构 tagger_model）、
@@ -480,7 +534,7 @@ loralake/
 │                  页面本身（review_page/：每个步骤一个脚本，放在 steps/ 下）
 ├── train/         -t / -r：训练过程（session）、训练输出目录里的路径（layout）、
 │                  diffusion-pipe 的进程和文件（diffpipe）、它的输出格式（logparse）、进度显示（progress）、
-│                  训练进程里的 NaN 检查（guard）、预览图（preview、sample）、分桶（buckets）、
+│                  训练进程里的 NaN 检查（guard）、预览图（preview、sample）、
 │                  模型查找（models）、配置生成（settings）、旧版设置的换算（legacy）
 └── transfer/      打包和解压（archive）、Hugging Face 仓库（hub）、训练中自动上传（auto_upload）
 tests/             单元测试，几秒钟跑完，不需要显卡和网络

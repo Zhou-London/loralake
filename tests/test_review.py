@@ -11,43 +11,73 @@ import numpy as np
 import pytest
 from PIL import Image
 
+from loralake.commands.preprocess import with_options_of_the_last_review
+from loralake.commands.review import _with_conditions_of_the_last_review
+from loralake.core.console import console
 from loralake.core.dataset import METADATA_FILE, available_records
-from loralake.preprocess.curation import Curation
-from loralake.preprocess.dedup import deduplicate
+from loralake.preprocess.curation import Curation, SelectOptions
 from loralake.preprocess.fingerprint import file_signature
 from loralake.preprocess.missing_tags import MissingTags
 from loralake.preprocess.review import PAGE_DIR, PAGE_FILE, ReviewServer, ReviewSession, bind_to_first_free_port
+from loralake.preprocess.selection import find_duplicates, is_excluded, select_and_dedup, with_curated_tags
 from loralake.preprocess.tagger import TagPredictions
+from loralake.presets import Preset
 
 ANY_FREE_PORT = 0
+OPTIONS = SelectOptions(exclude_images=frozenset({"lowres"}))
+BATCH_SIZE = 2
+PORTRAIT, LANDSCAPE = 64 / 96, 96 / 64
 WEBP_MAGIC = b"RIFF"
 MODULE_IMPORTED_BY_A_SCRIPT = re.compile(r'''(?:from|import)\s+"(\.[^"]+)"''')
 directly = build_opener(ProxyHandler({}))
 
 
-def _noise_image(path: Path, seed: int) -> None:
-    pixels = np.random.default_rng(seed).integers(0, 256, (96, 64, 3), dtype=np.uint8)
+def _noise_image(path: Path, seed: int, width: int = 64, height: int = 96) -> None:
+    pixels = np.random.default_rng(seed).integers(0, 256, (height, width, 3), dtype=np.uint8)
     Image.fromarray(pixels).save(path, "WEBP", lossless=True)
 
 
+def _add_post(dataset_dir: Path, post_id: int, seed: int, width: int = 64, height: int = 96,
+              parent_id: int | None = None) -> None:
+    _noise_image(dataset_dir / f"danbooru_{post_id}.webp", seed, width, height)
+    with (dataset_dir / METADATA_FILE).open("a", encoding="utf-8") as metadata:
+        metadata.write(json.dumps({"site": "danbooru", "id": post_id, "file": f"danbooru_{post_id}.webp",
+                                   "width": width, "height": height, "tags": {"general": ["1girl"]},
+                                   "parent_id": parent_id}) + "\n")
+
+
 @pytest.fixture
-def server(tmp_path: Path) -> Iterator[ReviewServer]:
+def dataset_dir(tmp_path: Path) -> Path:
     dataset_dir = tmp_path / "miku"
     dataset_dir.mkdir()
-    with (dataset_dir / METADATA_FILE).open("w", encoding="utf-8") as metadata:
-        for post_id, seed in ((1, 1), (2, 2), (3, 1)):
-            _noise_image(dataset_dir / f"danbooru_{post_id}.webp", seed)
-            metadata.write(json.dumps({"site": "danbooru", "id": post_id, "file": f"danbooru_{post_id}.webp",
-                                       "width": 64, "height": 96, "tags": {"general": ["1girl"]},
-                                       "parent_id": 1 if post_id == 2 else None}) + "\n")
-    records = available_records(dataset_dir)
+    for post_id, seed in ((1, 1), (2, 2), (3, 1)):
+        _add_post(dataset_dir, post_id, seed, parent_id=1 if post_id == 2 else None)
     predicted = dataset_dir / "danbooru_2.webp"
     TagPredictions({"danbooru_2": {"sig": file_signature(predicted), "tags": {"hat": 0.9, "blush": 0.6}}}).save(
         dataset_dir)
+    return dataset_dir
+
+
+def _session(dataset_dir: Path, options: SelectOptions = OPTIONS, batch_size: int = BATCH_SIZE,
+             uses_of_each_image: int = 1) -> ReviewSession:
+    records = available_records(dataset_dir)
     curation = Curation.load(dataset_dir)
-    dedup = deduplicate(dataset_dir, records, curation.confirmed_pairs, curation.dropped_keys)
-    session = ReviewSession(dataset_dir, records, dedup, MissingTags.of(dataset_dir, curation),
-                            tmp_path / "thumbnails")
+    missing_tags = MissingTags.of(dataset_dir, curation)
+    curated = [with_curated_tags(record, options, missing_tags) for record in records]
+    excluded_keys = {record.key for record in curated if is_excluded(record, options)}
+    dedup = find_duplicates(dataset_dir, curated, excluded_keys, curation, options)
+    return ReviewSession(dataset_dir, records, dedup, missing_tags, dataset_dir.parent / "thumbnails", options,
+                         batch_size, uses_of_each_image)
+
+
+def _used_for_training(session: ReviewSession) -> list[str]:
+    selection = select_and_dedup(session.dataset_dir, available_records(session.dataset_dir), session.options)
+    return [record.key for record in selection.records]
+
+
+@pytest.fixture
+def server(dataset_dir: Path) -> Iterator[ReviewServer]:
+    session = _session(dataset_dir)
     review_server = bind_to_first_free_port(ANY_FREE_PORT, session)
     threading.Thread(target=review_server.serve_forever, daemon=True).start()
     yield review_server
@@ -110,11 +140,11 @@ def test_every_script_the_page_imports_is_served(server: ReviewServer) -> None:
 
 def test_dropping_and_editing_tags_are_saved_to_the_dataset(server: ReviewServer) -> None:
     session = server.session
-    assert _post(server, "/api/drop", {"keys": ["danbooru_2"], "dropped": True}) == {"ok": True}
+    assert _post(server, "/api/drop", {"keys": ["danbooru_2"], "dropped": True})["ok"]
     assert session.kept_count == 1
     reply = _post(server, "/api/tags", {"tags": {"danbooru_1": {"general": ["1girl", "Blue Hair"]}}})
     assert reply["images"] == {"danbooru_1": {"tags": {"general": ["1girl", "blue_hair"]}, "edited": True,
-                                              "suggested": None, "rejected": []}}
+                                              "suggested": None, "rejected": [], "excluded": [], "missing": []}}
 
     saved = Curation.load(session.dataset_dir)
     assert saved.dropped_keys == {"danbooru_2"}
@@ -134,7 +164,7 @@ def test_suggested_tags_are_added_unless_rejected(server: ReviewServer) -> None:
 
     reply = _post(server, "/api/suggestions", {"keys": ["danbooru_2"], "tags": ["hat"], "rejected": True})
     assert reply["images"] == {"danbooru_2": {"tags": {"general": ["1girl"]}, "edited": False,
-                                              "suggested": suggested, "rejected": ["hat"]}}
+                                              "suggested": suggested, "rejected": ["hat"], "excluded": [], "missing": []}}
     saved = Curation.load(session.dataset_dir)
     assert saved.rejected_tags == {"danbooru_2": {"hat"}}
     used_for_training = MissingTags.of(session.dataset_dir, saved).added_to(session.records["danbooru_2"])
@@ -145,6 +175,132 @@ def test_suggested_tags_are_added_unless_rejected(server: ReviewServer) -> None:
     _post(server, "/api/tags", {"revert": ["danbooru_2"]})
     _post(server, "/api/suggestions", {"keys": ["danbooru_2"], "tags": ["hat"], "rejected": False})
     assert Curation.load(session.dataset_dir) == Curation()
+
+
+def test_images_with_an_excluding_tag_are_left_out_until_the_tag_is_removed(dataset_dir: Path) -> None:
+    session = _session(dataset_dir)
+    reply = session.set_tags({"tags": {"danbooru_1": {"general": ["1girl"], "meta": ["lowres"]}}})
+    assert reply["images"]["danbooru_1"]["excluded"] == ["lowres"]  # type: ignore[index]
+    assert (session.kept_keys, session.excluded_count) == (["danbooru_2"], 1)
+    assert session.unsettled_groups == []
+    assert _used_for_training(session) == ["danbooru_2"]
+
+    reply = session.set_tags({"revert": ["danbooru_1"]})
+    assert reply["images"]["danbooru_1"]["excluded"] == []  # type: ignore[index]
+    assert _used_for_training(session) == session.kept_keys == ["danbooru_1", "danbooru_2"]
+
+
+def test_a_tag_added_by_the_model_excludes_the_image_unless_rejected(dataset_dir: Path) -> None:
+    session = _session(dataset_dir, SelectOptions(exclude_images=frozenset({"hat"})))
+    assert _used_for_training(session) == session.kept_keys == ["danbooru_1"]
+    session.reject_suggestions({"keys": ["danbooru_2"], "tags": ["hat"], "rejected": True})
+    assert _used_for_training(session) == session.kept_keys == ["danbooru_1", "danbooru_2"]
+
+    without_missing_tags = _session(dataset_dir, SelectOptions(exclude_images=frozenset({"blush"}), add_missing_tags=False))
+    assert without_missing_tags.page_data()["images"][0]["suggested"] is None
+    assert _used_for_training(without_missing_tags) == without_missing_tags.kept_keys == ["danbooru_1", "danbooru_2"]
+
+
+def test_only_images_with_every_required_tag_are_used(dataset_dir: Path) -> None:
+    session = _session(dataset_dir, SelectOptions(include_images=frozenset({"1girl", "hat"})))
+    as_shown = {image["key"]: image for image in session.page_data()["images"]}
+    assert (as_shown["danbooru_1"]["missing"], as_shown["danbooru_2"]["missing"]) == (["hat"], [])
+    assert (session.kept_keys, session.excluded_count) == (["danbooru_2"], 1)
+    assert _used_for_training(session) == ["danbooru_2"]
+
+    reply = session.set_tags({"tags": {"danbooru_1": {"general": ["1girl", "hat"]}}})
+    assert reply["images"]["danbooru_1"]["missing"] == []  # type: ignore[index]
+    assert _used_for_training(session) == session.kept_keys == ["danbooru_1", "danbooru_2"]
+
+
+def test_conditions_may_use_wildcards(dataset_dir: Path) -> None:
+    requiring = _session(dataset_dir, SelectOptions(include_images=frozenset({"h*t"})))
+    assert _used_for_training(requiring) == requiring.kept_keys == ["danbooru_2"]
+    assert requiring.page_data()["images"][1]["missing"] == ["h*t"]
+
+    excluding = _session(dataset_dir, SelectOptions(exclude_images=frozenset({"*a*"})))
+    assert _used_for_training(excluding) == excluding.kept_keys == ["danbooru_1"]
+    assert excluding.page_data()["images"][0]["excluded"] == ["hat"]
+
+
+def test_conditions_changed_on_the_page_decide_what_training_uses(server: ReviewServer) -> None:
+    session = server.session
+    reply = _post(server, "/api/conditions", {"include": ["Hat"], "exclude": ["low res", ""]})
+    assert reply["options"] == {"includeImages": ["hat"], "excludeImages": ["low_res"], "dedup": True,
+                                "addMissingTags": True}
+    assert reply["images"]["danbooru_1"]["missing"] == ["hat"]  # type: ignore[index]
+    assert reply["buckets"]["of"] == {"danbooru_1": 0, "danbooru_2": 0}  # type: ignore[index]
+    assert _used_for_training(session) == session.kept_keys == ["danbooru_2"]
+
+    saved = Curation.load(session.dataset_dir).reviewed_with
+    assert saved == SelectOptions(include_images=frozenset({"hat"}), exclude_images=frozenset({"low_res"}))
+    with pytest.raises(HTTPError, match="400"):
+        _post(server, "/api/conditions", {"include": "hat", "exclude": []})
+
+    _post(server, "/api/conditions", {"include": [], "exclude": []})
+    assert _used_for_training(session) == session.kept_keys == ["danbooru_1", "danbooru_2"]
+
+
+def test_the_next_review_starts_from_the_conditions_left_on_the_page(dataset_dir: Path) -> None:
+    in_preset = Preset(select=SelectOptions(exclude_images=frozenset({"lowres"}), dedup=False))
+    assert _with_conditions_of_the_last_review(dataset_dir, in_preset, frozenset()) == in_preset
+
+    _session(dataset_dir).set_conditions({"include": ["hat"], "exclude": []})
+    with console.capture() as printed:
+        started_with = _with_conditions_of_the_last_review(dataset_dir, in_preset, frozenset()).select
+    assert started_with == SelectOptions(include_images=frozenset({"hat"}), dedup=False)
+    assert "include_images、exclude_images沿用上次在页面上定的" in "".join(printed.get().split())
+
+    with console.capture() as printed:
+        overridden = _with_conditions_of_the_last_review(dataset_dir, in_preset, frozenset({"exclude_images"})).select
+    assert overridden == SelectOptions(include_images=frozenset({"hat"}), exclude_images=frozenset({"lowres"}),
+                                       dedup=False)
+    assert "exclude_images" not in printed.get()
+
+
+def test_without_dedup_nothing_is_removed_or_grouped(dataset_dir: Path) -> None:
+    session = _session(dataset_dir, SelectOptions(dedup=False))
+    page = session.page_data()
+    assert (page["groups"], page["autoDropped"], page["options"]["dedup"]) == ([], [], False)
+    assert _used_for_training(session) == session.kept_keys == ["danbooru_1", "danbooru_2", "danbooru_3"]
+
+
+def test_buckets_are_planned_again_whenever_the_kept_images_change(dataset_dir: Path) -> None:
+    _add_post(dataset_dir, 4, seed=4, width=96, height=64)
+    session = _session(dataset_dir)
+    buckets = session.page_data()["buckets"]
+    assert (buckets["batch"], buckets["ratios"], buckets["dropped"], buckets["stepsPerEpoch"]) == (
+        BATCH_SIZE, [PORTRAIT, LANDSCAPE], 1, 1)
+    assert buckets["of"] == {"danbooru_1": 0, "danbooru_2": 0, "danbooru_4": 1}
+
+    after_dropping = session.drop({"keys": ["danbooru_4"], "dropped": True})["buckets"]
+    assert (after_dropping["ratios"], after_dropping["dropped"]) == ([PORTRAIT], 0)  # type: ignore[index]
+    assert after_dropping["of"]["danbooru_4"] == 0  # type: ignore[index]
+    assert after_dropping["revision"] > buckets["revision"]  # type: ignore[index]
+
+    nothing_left = session.drop({"keys": ["danbooru_1", "danbooru_2"], "dropped": True})["buckets"]
+    assert (nothing_left["ratios"], nothing_left["of"], nothing_left["dropped"]) == ([], {}, 0)  # type: ignore[index]
+
+
+def test_repeating_images_leaves_no_image_out_of_the_buckets(dataset_dir: Path) -> None:
+    _add_post(dataset_dir, 4, seed=4, width=96, height=64)
+    buckets = _session(dataset_dir, uses_of_each_image=BATCH_SIZE).page_data()["buckets"]
+    assert (buckets["uses"], buckets["dropped"], buckets["stepsPerEpoch"]) == (BATCH_SIZE, 0, 3)
+    assert buckets["ratios"] == [PORTRAIT]
+
+
+def test_training_keeps_using_the_options_of_the_last_review(dataset_dir: Path) -> None:
+    in_preset = Preset(select=SelectOptions(exclude_images=frozenset({"1girl"}), dedup=False))
+    assert with_options_of_the_last_review(dataset_dir, in_preset) == in_preset
+
+    _session(dataset_dir).remember_options()
+    assert Curation.load(dataset_dir).reviewed_with == OPTIONS
+    with console.capture() as printed:
+        assert with_options_of_the_last_review(dataset_dir, in_preset).select == OPTIONS
+    assert "exclude_images、dedup不生效" in "".join(printed.get().split())
+    with console.capture() as printed:
+        with_options_of_the_last_review(dataset_dir, Preset(select=OPTIONS))
+    assert printed.get() == ""
 
 
 @pytest.mark.parametrize(("path", "body", "status"), [

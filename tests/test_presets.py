@@ -5,7 +5,7 @@ from typing import get_type_hints
 import pytest
 
 from loralake.preprocess.anima import AnimaCaptionOptions
-from loralake.preprocess.selection import SelectOptions
+from loralake.preprocess.curation import SelectOptions
 from loralake.presets import COERCION_OF_FIELD_TYPE, Preset, PresetError, PresetOverrides, load_preset
 from loralake.train.settings import (AdapterSettings, DatasetSettings, ModelSettings, OptimizerSettings,
                                      TrainSettings)
@@ -23,6 +23,7 @@ def _preset(tmp_path: Path, yaml_text: str) -> Preset:
 def test_values_are_coerced_to_the_field_types(tmp_path: Path) -> None:
     preset = _preset(tmp_path, """
 preprocess:
+  include_images: [solo, "*_(Azur Lane)"]
   exclude_images: Bad Hands, lowres
   prefix_tags: [masterpiece, best quality]
 train:
@@ -32,15 +33,18 @@ train:
     rank: 16
   dataset:
     resolutions: 768
+    num_repeats: 2
+    cache_shuffle_num: auto
   attention_backend: cudnn
   sample_prompts: 1girl, solo
   sample_seeds: 1,2
 """)
+    assert preset.select.include_images == {"solo", "*_(azur_lane)"}
     assert preset.select.exclude_images == {"bad_hands", "lowres"}
     assert preset.caption.prefix_tags == ("masterpiece", "best quality")
     assert preset.train.optimizer == OptimizerSettings(lr=2e-4)
     assert preset.train.adapter.rank == 16
-    assert preset.train.dataset.resolutions == (768,)
+    assert preset.train.dataset == DatasetSettings(resolutions=(768,), num_repeats=2, cache_shuffle_num="auto")
     assert preset.train.attention_backend == "cudnn"
     assert preset.train.sample_prompts == ("1girl, solo",)
     assert preset.train.sample_seeds == (1, 2)
@@ -55,6 +59,8 @@ def test_unwritten_keys_keep_their_defaults(tmp_path: Path) -> None:
     ("train:\n  adapter:\n    rank: big\n", "train.adapter.rank 的值 'big' 类型错误，应为 int"),
     ("train:\n  adapter:\n    rnak: 4\n", "train.adapter 中有未知的键 rnak"),
     ("train:\n  adapter: 4\n", "train.adapter 应为键值映射"),
+    ("train:\n  dataset:\n    num_repeats: many\n", "train.dataset.num_repeats 的值 'many' 无效，应为整数或 auto"),
+    ("train:\n  dataset:\n    cache_shuffle_num: true\n", "应为整数或 auto"),
     ("train:\n  activation_checkpointing: 1\n", "应为 bool"),
     ("train:\n  sample_seeds: [1, x]\n", "应为整数列表"),
     ("preprocess:\n  remove_tags: 5\n", "应为字符串列表"),

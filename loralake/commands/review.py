@@ -1,4 +1,5 @@
 import asyncio
+from dataclasses import replace
 from pathlib import Path
 
 from rich.progress import BarColumn, MofNCompleteColumn, Progress, TextColumn, TimeRemainingColumn
@@ -9,12 +10,14 @@ from ..core.dataset import Record, available_records, record_parents, require_da
 from ..core.errors import CommandError, ExitCode
 from ..core.net import RemoteFile, RequestError, download_verified, make_client
 from ..download.booru import BooruError, Danbooru
-from ..preprocess.curation import REVIEW_FILE, Curation
-from ..preprocess.dedup import deduplicate
+from ..preprocess.curation import REVIEW_FILE, Curation, SelectOptions
 from ..preprocess.lookalike import MODEL, LookalikeError, embed_new_images, images_without_embedding, model_path
 from ..preprocess.missing_tags import MissingTags, predicted_names_not_checked_yet, record_current_names
 from ..preprocess.review import ReviewSession, bind_to_first_free_port
+from ..preprocess.selection import find_duplicates, is_excluded, with_curated_tags
 from ..preprocess.tagger import TaggerError, images_without_prediction, model_files_to_download, predict_new_images
+from ..presets import Preset
+from .preprocess import what_does_not_fill_a_batch
 
 THUMBNAIL_DIR = ".thumbs"
 
@@ -105,40 +108,97 @@ def _check_predicted_tag_names(dataset_dir: Path, config: Config) -> None:
         console.print(f"[yellow]没能核对补上的 tag 是否已经改名（{e}），这次按模型给的名字用")
 
 
-def review(dataset: str, port: int, config: Config) -> ExitCode:
+def _on_or_off(on: bool) -> str:
+    return "开" if on else "关"
+
+
+def _with_conditions_of_the_last_review(dataset_dir: Path, preset: Preset,
+                                        given_on_command_line: frozenset[str]) -> Preset:
+    reviewed_with = Curation.load(dataset_dir).reviewed_with
+    if reviewed_with is None:
+        return preset
+    # 这两项在页面上可以改，改过的记在 review.json 里；预设里的只在第一次 --review 时用
+    in_preset = preset.select
+    include = in_preset.include_images if "include_images" in given_on_command_line else reviewed_with.include_images
+    exclude = in_preset.exclude_images if "exclude_images" in given_on_command_line else reviewed_with.exclude_images
+    if ignored := [name for name, kept, written in (("include_images", include, in_preset.include_images),
+                                                    ("exclude_images", exclude, in_preset.exclude_images))
+                   if kept != written]:
+        console.print(f"[yellow]{'、'.join(ignored)} 沿用上次在页面上定的，预设里的不生效；"
+                      "在页面上改，或用命令行选项覆盖")
+    return replace(preset, select=replace(in_preset, include_images=include, exclude_images=exclude))
+
+
+def _print_options(options: SelectOptions) -> None:
+    including = ", ".join(sorted(options.include_images)) or "不限"
+    excluding = ", ".join(sorted(options.exclude_images)) or "无"
+    console.print(f"筛选条件: 只包含 {including}；排除 {excluding}；去重 {_on_or_off(options.dedup)}，"
+                  f"补标 {_on_or_off(options.add_missing_tags)}")
+
+
+def _print_buckets(session: ReviewSession) -> None:
+    buckets = session.buckets
+    not_filling = what_does_not_fill_a_batch(buckets)
+    dropped = f"[yellow]{not_filling}，可以在页面的「分桶」里调整[/]" if not_filling else "不丢图"
+    console.print(f"分桶: batch {buckets.batch_size}，每个 epoch 每张图用 {buckets.uses_of_each_image} 次，"
+                  f"{len(buckets.aspect_ratios)} 种宽高比，{dropped}")
+
+
+def _start_session(dataset_dir: Path, preset: Preset, config: Config) -> ReviewSession:
+    options, settings = preset.select, preset.train
+    records = available_records(dataset_dir)
+    curation = Curation.load(dataset_dir)
+    missing_tags = MissingTags.of(dataset_dir, curation)
+    with console.status("正在查重和分桶 ..."):
+        curated = [with_curated_tags(record, options, missing_tags) for record in records]
+        excluded_keys = {record.key for record in curated if is_excluded(record, options)}
+        dedup = find_duplicates(dataset_dir, curated, excluded_keys, curation, options)
+        session = ReviewSession(dataset_dir, records, dedup, missing_tags,
+                                config.derived_dir / dataset_dir.name / THUMBNAIL_DIR, options,
+                                settings.micro_batch_size_per_gpu, settings.repeats.uses_of_each_image)
+    _print_options(options)
+    console.print(f"数据集: {dataset_dir}（{len(session.records):,} 张，排除 {session.excluded_count:,} 张）")
+    if dedup is not None:
+        console.print(f"像素相同的 {len(dedup.auto_dropped):,} 张已自动去除，"
+                      f"疑似重复 {len(dedup.groups):,} 组，其中 {len(dedup.pending):,} 组待确认")
+    _print_buckets(session)
+    return session
+
+
+def review(dataset: str, preset: Preset, given_on_command_line: frozenset[str], port: int,
+           config: Config) -> ExitCode:
     dataset_dir = require_dataset(dataset, config.dataset_dir)
     if not available_records(dataset_dir):
         raise CommandError("没有可用的图片")
-    _record_parent_posts(dataset_dir, config)
-    _embed_new_images(dataset_dir, config)
-    _predict_tags_of_new_images(dataset_dir, config)
-    _check_predicted_tag_names(dataset_dir, config)
-    records = available_records(dataset_dir)
-    curation = Curation.load(dataset_dir)
-    with console.status("正在查重 ..."):
-        dedup = deduplicate(dataset_dir, [curation.with_edited_tags(record) for record in records],
-                            curation.confirmed_pairs, curation.dropped_keys)
-    session = ReviewSession(dataset_dir, records, dedup, MissingTags.of(dataset_dir, curation),
-                            config.derived_dir / dataset_dir.name / THUMBNAIL_DIR)
+    preset = _with_conditions_of_the_last_review(dataset_dir, preset, given_on_command_line)
+    options = preset.select
+    if options.dedup:
+        _record_parent_posts(dataset_dir, config)
+        _embed_new_images(dataset_dir, config)
+    if options.add_missing_tags:
+        _predict_tags_of_new_images(dataset_dir, config)
+        _check_predicted_tag_names(dataset_dir, config)
+    session = _start_session(dataset_dir, preset, config)
     try:
         server = bind_to_first_free_port(port, session)
     except OSError as e:
         raise CommandError(f"无法启动审核页面: {e}") from e
+    session.remember_options()
 
-    console.print(f"数据集: {dataset_dir}（{len(session.records):,} 张，"
-                  f"像素相同的 {len(dedup.auto_dropped):,} 张已自动去除）")
-    console.print(f"疑似重复 {len(dedup.groups):,} 组，其中 {len(dedup.pending):,} 组待确认")
     console.print(f"在浏览器中打开 [bold]http://localhost:{server.port}/[/]")
-    console.print(f"[dim]修改实时保存到 {dataset_dir / REVIEW_FILE}，完成后按 Ctrl+C 退出")
+    console.print(f"[dim]修改实时保存到 {dataset_dir / REVIEW_FILE}，完成后按 Ctrl+C 退出；"
+                  f"llk -t {dataset_dir.name} 用的就是这里留下的图片")
     try:
         server.serve_forever()
     except KeyboardInterrupt:
         pass
     finally:
         server.server_close()
-    kept = session.kept_count
-    console.print(f"\n保留 {kept:,} 张，丢弃 {len(session.records) - kept:,} 张，"
+    kept, curation = session.kept_count, session.curation
+    console.print(f"\n保留 {kept:,} 张，排除 {session.excluded_count:,} 张，"
+                  f"丢弃 {len(curation.dropped_keys & session.records.keys()):,} 张，"
                   f"改过 tag 的 {len(curation.edited_tags):,} 张，"
                   f"补标里不要的 {sum(map(len, curation.rejected_tags.values())):,} 个，"
                   f"疑似重复还有 {len(session.unsettled_groups):,} 组待确认")
+    _print_buckets(session)
     return ExitCode.OK

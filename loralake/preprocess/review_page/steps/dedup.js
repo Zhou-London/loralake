@@ -1,7 +1,7 @@
 import {el, emptyView} from "../dom.js";
 import {api} from "../server.js";
 import {setSelection} from "../selection.js";
-import {DATA, S, emit, images} from "../state.js";
+import {DATA, S, emit, images, isKept} from "../state.js";
 import {human, matches, parseQuery, tagSet} from "../tags.js";
 import {full, thumb, tile} from "../tiles.js";
 
@@ -9,7 +9,7 @@ const LEAVING_MILLISECONDS = 300;
 const groupOf = new Map();
 DATA.groups.forEach((group, index) => group.keys.forEach(key => groupOf.set(key, index)));
 
-const settled = group => group.confirmed || group.keys.filter(key => !images.get(key).dropped).length <= 1;
+const settled = group => group.confirmed || group.keys.filter(key => isKept(images.get(key))).length <= 1;
 const pendingCount = () => DATA.groups.filter(group => !settled(group)).length;
 const autoDroppedCount = () => DATA.autoDropped.reduce((total, {copies}) => total + copies.length, 0);
 const postLink = image => image.url ? el("a", {href: image.url, target: "_blank", rel: "noreferrer"}, "#" + image.id)
@@ -43,14 +43,12 @@ function groupCard(group, index) {
 function autoDroppedCard({kept, copies}) {
   const image = images.get(kept);
   return el("section", {class: "group"},
-    el("div", {class: "members"}, el("div", {class: "why"}, el("span", {}, "像素相同，只留最大的一张")),
+    el("div", {class: "members"}, el("div", {class: "why"}, el("span", {}, "像素相同")),
       el("figure", {}, tile(kept), el("figcaption", {},
-        el("div", {}, postLink(image), ` · ${image.w}×${image.h} · ${image.kb} KB`),
-        el("div", {class: "kept-note"}, "保留"))),
+        el("div", {}, postLink(image), ` · ${image.w}×${image.h} · ${image.kb} KB`))),
       copies.map(copy => el("figure", {class: "copy"},
         el("a", {href: full(copy.key), target: "_blank"}, el("img", {src: thumb(copy.key), loading: "lazy", alt: ""})),
-        el("figcaption", {}, el("div", {}, postLink(copy), ` · ${copy.w}×${copy.h} · ${copy.kb} KB`),
-           el("div", {class: "copy-note"}, "已自动去除"))))));
+        el("figcaption", {}, el("div", {}, postLink(copy), ` · ${copy.w}×${copy.h} · ${copy.kb} KB`))))));
 }
 
 async function confirm(index) {
@@ -82,12 +80,11 @@ const step = {
   id: "dedup",
   label: "去重",
   filter: "pending",
-  hints: [["D", "丢弃 / 恢复"], ["↵", "这一组看完了"], ["空格", "看大图"]],
+  isOff: () => !DATA.options.dedup,
 
-  status() {
+  count() {
     const pending = pendingCount();
-    if (pending) return {text: `${pending} 组待确认`, pending: true};
-    return {text: DATA.groups.length ? "都确认了" : "没有疑似重复"};
+    return pending ? {images: pending, needsAttention: true} : null;
   },
 
   filters() {

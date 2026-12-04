@@ -4,9 +4,9 @@ from pathlib import Path
 
 import pytest
 
+from loralake.core.buckets import BucketPlan
 from loralake.manifest import ManifestError, read_manifest, write_manifest
 from loralake.presets import Preset
-from loralake.train.buckets import BucketPlan
 from loralake.train.layout import RunLayout
 from loralake.train.models import AnimaModels
 from loralake.train.settings import AdapterSettings, DatasetSettings, ModelSettings, OptimizerSettings, TrainSettings
@@ -29,7 +29,8 @@ def _rewritten(layout: RunLayout, **changes: object) -> None:
 
 def test_a_run_is_read_back_with_the_settings_it_was_started_with(tmp_path: Path) -> None:
     preset = Preset(source=Path("/presets/default.yaml"))
-    preset = replace(preset, select=replace(preset.select, exclude_images=frozenset({"lowres"})),
+    preset = replace(preset, select=replace(preset.select, include_images=frozenset({"solo"}),
+                                           exclude_images=frozenset({"lowres"})),
                      caption=replace(preset.caption, trigger="mychar"),
                      train=replace(preset.train, adapter=AdapterSettings(rank=8), sample_prompts=("1girl, solo",),
                                    sample_seeds=(1, 2, 3, 4)))
@@ -76,9 +77,22 @@ def test_runs_started_before_the_settings_took_the_names_diffusion_pipe_uses_kee
         "timestep_shift": 3.0, "caption_dropout": 0.1, "gradient_checkpointing": False, "sample_count": 2})
     assert read_manifest(layout).preset.train == TrainSettings(
         max_steps=300, micro_batch_size_per_gpu=2, warmup_steps=10, save_every_n_steps=50,
-        activation_checkpointing=False, uncond_fraction=0.1, dataset=DatasetSettings(resolutions=(768,)),
+        activation_checkpointing=False, uncond_fraction=0.1,
+        dataset=DatasetSettings(resolutions=(768,), num_repeats=1),
         model=ModelSettings(llm_adapter_lr=1e-6, shift=3.0), adapter=AdapterSettings(rank=8),
         optimizer=OptimizerSettings(type="StableAdamW", lr=1e-4, weight_decay=0.1), sample_count=2)
+
+
+def test_runs_started_before_images_could_be_repeated_keep_using_each_image_once(tmp_path: Path) -> None:
+    layout = _written(tmp_path, Preset())
+    assert read_manifest(layout).preset.train.dataset.num_repeats == "auto"
+    manifest = json.loads(layout.manifest.read_text(encoding="utf-8"))
+    del manifest["settings"]["dataset"]["num_repeats"], manifest["buckets"]["uses_of_each_image"]
+    _rewritten(layout, settings=manifest["settings"], buckets=manifest["buckets"])
+    recorded = read_manifest(layout)
+    assert recorded.preset.train.dataset == DatasetSettings(num_repeats=1)
+    assert recorded.same_buckets(BUCKETS)
+    assert not recorded.same_buckets(replace(BUCKETS, uses_of_each_image=4))
 
 
 @pytest.mark.parametrize("damage", [{"settings": {"max_steps": "many"}}, {"dedup": "yes"}, {"models": {}}])

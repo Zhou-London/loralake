@@ -16,14 +16,14 @@ from loralake.core.dataset import METADATA_FILE, Record, available_records
 from loralake.core.net import RemoteFile, RequestError, download_verified
 from loralake.download.booru import Danbooru
 from loralake.preprocess.anima import AnimaCaptionOptions, anima_caption
-from loralake.preprocess.curation import Curation
+from loralake.preprocess.curation import Curation, SelectOptions
 from loralake.preprocess.missing_tags import (
     MissingTags,
     predicted_names_not_checked_yet,
     record_current_names,
     suggested_tags,
 )
-from loralake.preprocess.selection import SelectOptions, select_and_dedup
+from loralake.preprocess.selection import select_and_dedup
 from loralake.preprocess.tagger import (
     MODEL_FILES,
     TAG_LIST_FILE,

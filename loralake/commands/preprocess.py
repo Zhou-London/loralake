@@ -1,14 +1,17 @@
 import random
+from dataclasses import asdict, replace
 from pathlib import Path
 
 from rich.text import Text
 
+from ..core.buckets import BucketPlan
 from ..core.config import Config
 from ..core.console import console
 from ..core.dataset import available_records, require_dataset
 from ..core.errors import CommandError, ExitCode
 from ..preprocess.anima import anima_caption
-from ..preprocess.selection import Selection, SelectOptions, select_and_dedup
+from ..preprocess.curation import Curation, SelectOptions
+from ..preprocess.selection import Selection, select_and_dedup
 from ..preprocess.views import materialize_view
 from ..presets import Preset
 
@@ -22,9 +25,10 @@ def training_view_dir(dataset_dir: Path, config: Config) -> Path:
 def _print_selection(dataset_dir: Path, available: int, selection: Selection) -> None:
     console.print(f"数据集: {dataset_dir} (共 {available:,} 张，选用 {len(selection.records):,} 张)")
     if selection.excluded_count:
-        most_hits_first = sorted(selection.hits_by_tag.items(), key=lambda tag_and_count: -tag_and_count[1])
-        hits = "，".join(f"{tag} {count:,}" for tag, count in most_hits_first)
-        console.print(f"排除 {selection.excluded_count:,} 张（命中 {hits}）")
+        reasons = [f"{reason} {'，'.join(f'{tag} {count:,}' for tag, count in images_by_tag.most_common())}"
+                   for reason, images_by_tag in (("命中", selection.hits_by_tag),
+                                                 ("没有", selection.images_without_required_tag)) if images_by_tag]
+        console.print(f"排除 {selection.excluded_count:,} 张（{'；'.join(reasons)}）")
     if selection.dropped_count or selection.edited_count:
         console.print(f"人工整理: 丢弃 {selection.dropped_count:,} 张，改过 tag 的 {selection.edited_count:,} 张")
     if selection.images_without_predicted_tags:
@@ -40,6 +44,25 @@ def _print_selection(dataset_dir: Path, available: int, selection: Selection) ->
                       f"llk --review {dataset_dir.name}")
 
 
+def what_does_not_fill_a_batch(buckets: BucketPlan) -> str | None:
+    if not buckets.dropped:
+        return None
+    if buckets.uses_of_each_image == 1:
+        return f"{buckets.dropped:,} 张凑不满 batch、训练时用不上"
+    return f"每个 epoch 有 {buckets.dropped:,} 次凑不满 batch 被截掉（有的图少用几次）"
+
+
+def with_options_of_the_last_review(dataset_dir: Path, preset: Preset) -> Preset:
+    reviewed_with = Curation.load(dataset_dir).reviewed_with
+    if reviewed_with is None:
+        return preset
+    given = asdict(preset.select)
+    if different := [name for name, value in asdict(reviewed_with).items() if value != given[name]]:
+        console.print(f"[yellow]筛选条件沿用 --review 时的，预设和命令行里的 {'、'.join(different)} 不生效；"
+                      f"要改就重新运行 llk --review {dataset_dir.name}")
+    return replace(preset, select=reviewed_with)
+
+
 def select_images(dataset_dir: Path, options: SelectOptions) -> Selection:
     available = available_records(dataset_dir)
     with console.status("正在查重 ..."):
@@ -52,6 +75,7 @@ def select_images(dataset_dir: Path, options: SelectOptions) -> Selection:
 
 def preprocess(dataset: str, preset: Preset, preview_count: int, output: Path | None, config: Config) -> ExitCode:
     dataset_dir = require_dataset(dataset, config.dataset_dir)
+    preset = with_options_of_the_last_review(dataset_dir, preset)
     selection = select_images(dataset_dir, preset.select)
 
     console.print()

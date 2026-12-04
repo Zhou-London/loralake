@@ -1,13 +1,12 @@
 import {setRejected} from "../actions.js";
 import {el, emptyView} from "../dom.js";
 import {move} from "../selection.js";
-import {DATA, S, emit, images, selectedInOrder} from "../state.js";
+import {DATA, S, emit, images, isKept, selectedInOrder} from "../state.js";
 import {addedTags, human, isRejected, matches, parseQuery, percent, rejectedTags, suggestedTags} from "../tags.js";
+import {makeTagList} from "../taglist.js";
 import {tile} from "../tiles.js";
 
-let rows = null;
-
-const keptImages = () => DATA.images.filter(image => !image.dropped);
+const keptImages = () => DATA.images.filter(isKept);
 
 function tagStats() {
   const stats = new Map();
@@ -21,7 +20,8 @@ function tagStats() {
   return [...stats.entries()].sort((a, b) => b[1].suggested - a[1].suggested || a[0].localeCompare(b[0]));
 }
 
-const notPredictedYet = () => keptImages().filter(image => image.suggested === null).length;
+const notPredictedYet = () => DATA.options.addMissingTags
+  ? keptImages().filter(image => image.suggested === null).length : 0;
 
 function candidates() {
   const tag = step.tag;
@@ -41,30 +41,18 @@ function selectTag(tag) {
   emit("viewChanged");
 }
 
-function tagRow(tag, {suggested, rejected}) {
-  return el("button", {class: tag === step.tag ? "on" : "", onclick: () => selectTag(tag)},
-    el("span", {class: "name"}, human(tag)), rejected ? el("span", {class: "off"}, `−${rejected}`) : null,
-    el("span", {class: "n"}, suggested));
-}
+const list = makeTagList({
+  placeholder: "筛选补上的 tag",
+  entries: tagStats,
+  selected: () => step.tag,
+  select: selectTag,
+  details: (tag, {suggested, rejected}) => [rejected ? el("span", {class: "off"}, `−${rejected}`) : null,
+                                            el("span", {class: "n"}, suggested)],
+});
 
-function paintRows() {
-  if (!rows) return;
-  const wanted = step.listQuery.trim().toLowerCase().replace(/\s+/g, "_");
-  const stats = tagStats();
-  const everything = el("button", {class: "all" + (step.tag ? "" : " on"), onclick: () => selectTag(null)},
-    el("span", {class: "name"}, "全部 tag"), el("span", {class: "n"}, `${stats.length} 种`));
-  const listed = stats.filter(([tag]) => tag.includes(wanted));
-  rows.replaceChildren(everything, ...listed.map(([tag, stat]) => tagRow(tag, stat)));
-}
-
-function tagList() {
-  const input = el("input", {placeholder: "筛选补上的 tag", value: step.listQuery, autocomplete: "off", spellcheck: false,
-                             oninput: () => { step.listQuery = input.value; paintRows(); }});
-  rows = el("div", {class: "rows"});
-  paintRows();
+function notPredictedNote() {
   const missing = notPredictedYet();
-  return el("nav", {class: "taglist"}, input, rows,
-    missing ? el("div", {class: "note"}, `${missing} 张还没预测，重新运行 llk --review 会补上`) : null);
+  return missing ? el("div", {class: "note"}, `${missing} 张还没预测，重新运行 llk --review 会补上`) : null;
 }
 
 function toggleRejected(keys) {
@@ -77,18 +65,12 @@ const step = {
   label: "补标",
   filter: "all",
   tag: null,
-  listQuery: "",
 
-  get hints() {
-    return this.tag ? [["X", "不要 / 还是补上"], ["D", "丢弃图片"], ["空格", "看大图"]]
-                    : [["D", "丢弃 / 恢复"], ["空格", "看大图"]];
-  },
+  isOff: () => !DATA.options.addMissingTags,
 
-  status() {
-    const added = keptImages().reduce((total, image) => total + addedTags(image).length, 0);
-    const rejected = keptImages().reduce((total, image) => total + rejectedTags(image).length, 0);
-    if (!added && !rejected) return {text: notPredictedYet() ? "还没预测" : "没有要补的"};
-    return {text: `补了 ${added.toLocaleString()} 个` + (rejected ? `，不要 ${rejected.toLocaleString()} 个` : "")};
+  count() {
+    const waiting = notPredictedYet();
+    return waiting ? {images: waiting, needsAttention: true} : null;
   },
 
   filters() {
@@ -98,13 +80,19 @@ const step = {
   },
 
   tools() {
-    if (!this.tag) return [el("span", {class: "hint"}, "点左边的 tag，逐个检查模型补得对不对")];
+    if (!this.tag) return [];
     const shown = () => [...S.visible];
     return [
-      el("div", {class: "reviewing"}, el("b", {}, human(this.tag)), el("span", {}, "把握最低的排在最前")),
       el("button", {class: "btn", onclick: () => setRejected(shown(), [this.tag], true)}, "这些都不要"),
       el("button", {class: "btn", onclick: () => setRejected(shown(), [this.tag], false)}, "这些都补上"),
     ];
+  },
+
+  panelAction(keys) {
+    if (!this.tag) return null;
+    const allRejected = keys.every(key => isRejected(images.get(key), this.tag));
+    return el("button", {class: "btn", onclick: () => toggleRejected(keys)}, allRejected ? "还是补上" : "不要这个 tag",
+              el("kbd", {}, "X"));
   },
 
   decorate(image) {
@@ -121,14 +109,13 @@ const step = {
     const keys = candidates().filter(image => SHOWN_BY_FILTER[this.filter](image) && matches(image, terms))
       .map(image => image.key);
     main.classList.add("split");
-    main.replaceChildren(tagList(), el("div", {class: "content"},
+    main.replaceChildren(list.render(notPredictedNote()), el("div", {class: "content"},
       keys.length ? el("div", {class: "grid"}, keys.map(tile)) : emptyView("∅")));
-    rows.querySelector(".on")?.scrollIntoView({block: "nearest"});
     return keys;
   },
 
   imagesChanged() {
-    paintRows();
+    list.paint();
   },
 
   onCornerButton(keys) {

@@ -4,6 +4,7 @@ from pathlib import Path
 
 from rich.table import Table
 
+from ..core.buckets import BucketPlan, image_aspect_ratio, plan_buckets
 from ..core.config import Config
 from ..core.console import confirm_or_cancel, console
 from ..core.dataset import METADATA_FILE, dataset_name, find_dataset, require_dataset
@@ -15,14 +16,14 @@ from ..preprocess.selection import Selection
 from ..preprocess.views import materialize_view
 from ..presets import Preset, PresetOverrides
 from ..train import diffpipe, preview
-from ..train.buckets import BucketPlan, image_aspect_ratio, plan_buckets
 from ..train.layout import MANIFEST_FILE, RunLayout
 from ..train.models import AnimaModels, locate_anima_models
 from ..train.preview import Previewer
 from ..train.session import print_loras, run_session
 from ..train.settings import SettingsError, check_settings, dataset_config, to_toml, training_config
 from ..transfer.auto_upload import AutoUploader
-from .preprocess import select_images, training_view_dir
+from .preprocess import (select_images, training_view_dir, what_does_not_fill_a_batch,
+                         with_options_of_the_last_review)
 
 UNKNOWN_IMAGE_COUNT = "?"
 
@@ -45,11 +46,17 @@ class TrainingJob:
         table.add_column(overflow="fold")
         table.add_row("图片", f"{len(self.selection.records):,} 张")
         table.add_row("触发词", self.preset.caption.trigger or "[dim]无[/]")
+        epochs = settings.max_steps / buckets.steps_per_epoch
         table.add_row("训练量", f"{settings.max_steps:,} 步 × batch {settings.micro_batch_size_per_gpu}"
-                                f"（约 {settings.max_steps / buckets.steps_per_epoch:.1f} 个 epoch，"
-                                f"每个 epoch {buckets.steps_per_epoch:,} 步）")
-        table.add_row("分桶", f"{len(buckets.aspect_ratios)} 种宽高比，每个 epoch 丢弃 {buckets.dropped} 张，"
-                              f"平均裁切 {buckets.mean_crop:.1%}")
+                                f"（每张图约用 {epochs * buckets.uses_of_each_image:.1f} 次；"
+                                f"约 {epochs:.1f} 个 epoch，每个 epoch {buckets.steps_per_epoch:,} 步）")
+        repeats = settings.repeats
+        shuffled = (f"、{repeats.cache_shuffle_num} 种打乱顺序的 caption（整条打乱，触发词也不固定在最前）"
+                    if repeats.cache_shuffle_num else "")
+        table.add_row("重复", f"每个 epoch 每张图用 {repeats.uses_of_each_image} 次"
+                              f"（num_repeats {repeats.num_repeats}{shuffled}）")
+        table.add_row("分桶", f"{len(buckets.aspect_ratios)} 种宽高比，"
+                              f"{what_does_not_fill_a_batch(buckets) or '不丢图'}，平均裁切 {buckets.mean_crop:.1%}")
         warmup = f"，预热 {settings.warmup_steps:,} 步" if settings.warmup_steps else ""
         table.add_row("LoRA", f"rank {settings.adapter.rank}，学习率 {settings.optimizer.lr:g}{warmup}，"
                               f"{settings.optimizer.type}")
@@ -67,6 +74,14 @@ class TrainingJob:
         if self.uploader is not None:
             table.add_row("自动上传", f"每次保存后上传到 {self.uploader.url}")
         console.print(table)
+        if buckets.dropped and buckets.uses_of_each_image == 1:
+            console.print(f"[yellow]{buckets.dropped} 张图片凑不满 batch，整个训练都用不上，具体哪几张由 diffusion-pipe 决定；"
+                          f"想自己挑: llk --review {self.dataset_dir.name}，或把预设的 dataset.num_repeats 设成 auto")
+        elif buckets.dropped:
+            console.print("[yellow]num_repeats × cache_shuffle_num 不是 batch 的倍数，每个桶的零头会被截掉；"
+                          "把预设的 dataset.num_repeats 设成 auto 就不会")
+        if small := buckets.buckets_smaller_than_a_batch:
+            console.print(f"[dim]{small} 个桶的图片不足一个 batch，它们的 batch 里会重复出现同一张图")
 
     def _remove_caches_no_longer_used(self, view_dir: Path) -> None:
         removed = diffpipe.remove_caches_of_other_buckets(view_dir, self.buckets)
@@ -85,7 +100,7 @@ class TrainingJob:
 
         layout, settings = self.layout, self.preset.train
         layout.checkpoints.mkdir(parents=True, exist_ok=True)
-        layout.dataset_config.write_text(dataset_config(view.path, settings.dataset, self.buckets), encoding="utf-8")
+        layout.dataset_config.write_text(dataset_config(view.path, settings, self.buckets), encoding="utf-8")
         layout.train_config.write_text(
             to_toml(training_config(self.models, settings, self.buckets, layout.dataset_config, layout.checkpoints)),
             encoding="utf-8")
@@ -106,7 +121,7 @@ def _locate_models(config: Config) -> AnimaModels:
 def _select_and_bucket(dataset_dir: Path, preset: Preset) -> tuple[Selection, BucketPlan]:
     selection = select_images(dataset_dir, preset.select)
     buckets = plan_buckets((image_aspect_ratio(dataset_dir / record.file) for record in selection.records),
-                           preset.train.micro_batch_size_per_gpu)
+                           preset.train.micro_batch_size_per_gpu, preset.train.repeats.uses_of_each_image)
     if buckets.steps_per_epoch == 0:
         raise CommandError(f"图片数少于 batch 大小 {preset.train.micro_batch_size_per_gpu}，请用 --micro-batch-size-per-gpu 调小")
     return selection, buckets
@@ -146,6 +161,7 @@ def train(dataset: str, preset: Preset, name: str | None, assume_yes: bool, conf
     if layout.root.exists():
         raise CommandError(f"输出目录已存在: {layout.root}，请用 --name 指定其他名称；"
                            f"继续中断的训练用 --resume {layout.name}")
+    preset = with_options_of_the_last_review(dataset_dir, preset)
     selection, buckets = _select_and_bucket(dataset_dir, preset)
     job = _job(layout, dataset_dir, preset, selection, buckets, models, config)
     job.print_plan()

@@ -4,25 +4,61 @@ from collections.abc import Mapping
 from dataclasses import dataclass, field
 from operator import attrgetter
 from pathlib import Path
+from typing import Literal
 
+from ..core.buckets import BucketPlan
 from ..core.errors import LoralakeError
 from . import guard
-from .buckets import BucketPlan
 from .models import AnimaModels
 
 type TomlScalar = str | int | float | bool
 type TomlValue = TomlScalar | list[TomlScalar]
 type TomlTable = Mapping[str, TomlValue | TomlTable]
 type Prompts = tuple[str, ...]
+type CountOrAuto = int | Literal["auto"]
+
+AUTO: Literal["auto"] = "auto"
+
+
+class SettingsError(LoralakeError):
+    pass
+
+
+@dataclass(frozen=True)
+class Repeats:
+    num_repeats: int
+    cache_shuffle_num: int
+
+    @property
+    def captions_of_each_image(self) -> int:
+        return max(self.cache_shuffle_num, 1)
+
+    @property
+    def uses_of_each_image(self) -> int:
+        return self.num_repeats * self.captions_of_each_image
 
 
 @dataclass(frozen=True)
 class DatasetSettings:
     resolutions: tuple[int, ...] = (1024,)
+    # diffusion-pipe 把每个桶的「图片数 × num_repeats × cache_shuffle_num」截到 batch 的整数倍，
+    # 两者的乘积是 batch 的倍数时不丢图。auto 就取刚好做到这一点的值
+    num_repeats: CountOrAuto = AUTO
+    cache_shuffle_num: CountOrAuto = 0
 
     @property
     def resolution(self) -> int:
         return self.resolutions[0]
+
+    def repeats_with(self, batch_size: int) -> Repeats:
+        cache_shuffle_num = batch_size if self.cache_shuffle_num == AUTO else self.cache_shuffle_num
+        if cache_shuffle_num < 0:
+            raise SettingsError(f"dataset.cache_shuffle_num 不能小于 0（现在是 {cache_shuffle_num}）")
+        captions = max(cache_shuffle_num, 1)
+        num_repeats = batch_size // math.gcd(captions, batch_size) if self.num_repeats == AUTO else self.num_repeats
+        if num_repeats < 1:
+            raise SettingsError(f"dataset.num_repeats 不能小于 1（现在是 {num_repeats}）")
+        return Repeats(num_repeats, cache_shuffle_num)
 
 
 @dataclass(frozen=True)
@@ -72,6 +108,10 @@ class TrainSettings:
     auto_upload: bool = False
 
     @property
+    def repeats(self) -> Repeats:
+        return self.dataset.repeats_with(self.micro_batch_size_per_gpu)
+
+    @property
     def renders_previews(self) -> bool:
         return self.sample_count > 0
 
@@ -102,10 +142,6 @@ GRADIENT_CLIPPING = 1.0
 WEIGHT_DTYPE = "bfloat16"
 
 
-class SettingsError(LoralakeError):
-    pass
-
-
 def _is_finite_and(value: float, at_least: float, exclusive: bool = False) -> bool:
     return math.isfinite(value) and (value > at_least if exclusive else value >= at_least)
 
@@ -118,6 +154,7 @@ def check_settings(settings: TrainSettings) -> None:
     for name, minimum in MINIMUM_OF_INTEGER_SETTING.items():
         if (value := attrgetter(name)(settings)) < minimum:
             raise SettingsError(f"{name} 不能小于 {minimum}（现在是 {value}）")
+    settings.dataset.repeats_with(settings.micro_batch_size_per_gpu)  # 取值不合法时报错
     resolutions = settings.dataset.resolutions
     if len(resolutions) != 1:
         raise SettingsError(f"dataset.resolutions 只支持一个分辨率（现在是 {list(resolutions)}）")
@@ -165,13 +202,16 @@ def to_toml(table: TomlTable) -> str:
     return "\n".join([scalars, *sections])
 
 
-def dataset_config(view_dir: Path, settings: DatasetSettings, buckets: BucketPlan) -> str:
+def dataset_config(view_dir: Path, settings: TrainSettings, buckets: BucketPlan) -> str:
+    repeats = settings.repeats
     general: dict[str, TomlValue] = {
-        "resolutions": list(settings.resolutions),
+        "resolutions": list(settings.dataset.resolutions),
         "enable_ar_bucket": True,
         "ar_buckets": list(buckets.aspect_ratios),
+        "num_repeats": repeats.num_repeats,
+        "cache_shuffle_num": repeats.cache_shuffle_num,
     }
-    directory: dict[str, TomlValue] = {"path": view_dir.as_posix(), "num_repeats": 1}
+    directory: dict[str, TomlValue] = {"path": view_dir.as_posix()}
     return to_toml(general) + "\n[[directory]]\n" + to_toml(directory)
 
 

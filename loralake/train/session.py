@@ -3,10 +3,10 @@ from typing import Protocol
 
 from rich.text import Text
 
+from ..core.buckets import BucketPlan
 from ..core.console import console
 from ..core.errors import ExitCode
 from . import diffpipe, guard
-from .buckets import BucketPlan
 from .layout import RunLayout
 from .logparse import LogEvent
 from .preview import Previewer
@@ -60,7 +60,8 @@ def _after_each_save(layout: RunLayout, final_step: int, upload: diffpipe.SavedC
 def _run_once(layout: RunLayout, settings: TrainSettings, buckets: BucketPlan,
               resume_from: diffpipe.TrainingState | None, keep_existing_log: bool,
               on_saved: diffpipe.SavedCallback) -> int:
-    display = TrainingProgress(console, buckets, settings.max_steps, resume_from.step if resume_from else 0)
+    display = TrainingProgress(console, buckets, settings.max_steps, resume_from.step if resume_from else 0,
+                               settings.repeats.captions_of_each_image)
     watcher = diffpipe.SaveWatcher(layout, on_saved)
 
     def on_event(event: LogEvent | None) -> None:

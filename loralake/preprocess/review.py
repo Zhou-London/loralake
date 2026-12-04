@@ -6,18 +6,22 @@ from collections.abc import Callable, Mapping
 from http import HTTPStatus
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
+from dataclasses import replace
 from typing import TypedDict, TypeGuard
 from urllib.parse import unquote
 
 from PIL import Image
 
+from ..core.buckets import BucketPlan, image_aspect_ratio, plan_buckets
 from ..core.dataset import Record, TagsByCategory
 from ..core.files import replaced_atomically
 from ..core.images import has_transparency
-from .curation import Curation, normalize_tags
+from .curation import SelectOptions, normalize_tags
 from .dedup import DedupResult, Relation, ReviewGroup
 from .missing_tags import MissingTags
+from .selection import is_excluded, required_tags_missing, tags_that_exclude, with_curated_tags
 from .tagger import Confidences
+from .tags import canonical_tags
 
 DEFAULT_PORT = 8765
 PORT_ATTEMPTS = 10
@@ -60,6 +64,9 @@ class TagsJson(TypedDict):
     edited: bool
     suggested: Confidences | None
     rejected: list[str]
+    # 图上命中 exclude_images 的 tag，和 include_images 里图上没有的；两个都空这张图才符合条件
+    excluded: list[str]
+    missing: list[str]
 
 
 class ImageJson(CopyJson, TagsJson):
@@ -78,12 +85,32 @@ class GroupJson(TypedDict):
     confirmed: bool
 
 
+class OptionsJson(TypedDict):
+    includeImages: list[str]
+    excludeImages: list[str]
+    dedup: bool
+    addMissingTags: bool
+
+
+class BucketsJson(TypedDict):
+    revision: int
+    batch: int
+    uses: int
+    ratios: list[float]
+    of: dict[str, int]
+    dropped: int
+    stepsPerEpoch: int
+    meanCrop: float
+
+
 class PageJson(TypedDict):
     dataset: str
+    options: OptionsJson
     images: list[ImageJson]
     groups: list[GroupJson]
     autoDropped: list[AutoDroppedJson]
     infoTags: tuple[str, ...]
+    buckets: BucketsJson
 
 
 class BadRequest(ValueError):
@@ -110,33 +137,83 @@ def _is_tags_by_category(value: object) -> TypeGuard[TagsByCategory]:
 
 
 class ReviewSession:
-    def __init__(self, dataset_dir: Path, records: list[Record], dedup: DedupResult, missing_tags: MissingTags,
-                 thumbnail_dir: Path) -> None:
+    def __init__(self, dataset_dir: Path, records: list[Record], dedup: DedupResult | None,
+                 missing_tags: MissingTags, thumbnail_dir: Path, options: SelectOptions, batch_size: int,
+                 uses_of_each_image: int) -> None:
+        auto_dropped = dedup.auto_dropped if dedup else frozenset()
         self.dataset_dir = dataset_dir
         self.thumbnail_dir = thumbnail_dir
-        self.records = {record.key: record for record in records if record.key not in dedup.auto_dropped}
-        self.auto_dropped = {record.key: record for record in records if record.key in dedup.auto_dropped}
-        self.kept_instead_of = dedup.kept_instead_of
-        self.groups = dedup.groups
+        self.records = {record.key: record for record in records if record.key not in auto_dropped}
+        self.auto_dropped = {record.key: record for record in records if record.key in auto_dropped}
+        self.kept_instead_of = dedup.kept_instead_of if dedup else {}
+        self.groups = dedup.groups if dedup else []
         self.missing_tags = missing_tags
         self.curation = missing_tags.curation
+        self.options = options
+        self.batch_size = batch_size
+        self.uses_of_each_image = uses_of_each_image
+        self.aspect_ratios = {key: image_aspect_ratio(dataset_dir / record.file)
+                              for key, record in self.records.items()}
         self.lock = threading.Lock()
+        self._planned: tuple[frozenset[str], BucketPlan] | None = None
+        self._replies_with_buckets = 0
+
+    def _curated(self, record: Record) -> Record:
+        return with_curated_tags(record, self.options, self.missing_tags)
+
+    def _is_excluded(self, record: Record) -> bool:
+        has_conditions = self.options.include_images or self.options.exclude_images
+        return bool(has_conditions) and is_excluded(self._curated(record), self.options)
+
+    def _is_kept(self, key: str) -> bool:
+        return key not in self.curation.dropped_keys and not self._is_excluded(self.records[key])
+
+    @property
+    def kept_keys(self) -> list[str]:
+        return [key for key in self.records if self._is_kept(key)]
 
     @property
     def kept_count(self) -> int:
-        return sum(key not in self.curation.dropped_keys for key in self.records)
+        return len(self.kept_keys)
+
+    @property
+    def excluded_count(self) -> int:
+        return sum(map(self._is_excluded, self.records.values()))
 
     @property
     def unsettled_groups(self) -> list[ReviewGroup]:
         return [group for group in self.groups
-                if not self.curation.has_confirmed(group.pairs)
-                and sum(key not in self.curation.dropped_keys for key in group.keys) > 1]
+                if not self.curation.has_confirmed(group.pairs) and sum(map(self._is_kept, group.keys)) > 1]
+
+    @property
+    def buckets(self) -> BucketPlan:
+        kept = frozenset(self.kept_keys)
+        if self._planned is None or self._planned[0] != kept:
+            self._planned = (kept, plan_buckets((self.aspect_ratios[key] for key in kept), self.batch_size,
+                                                self.uses_of_each_image))
+        return self._planned[1]
+
+    def _buckets(self) -> BucketsJson:
+        plan = self.buckets
+        self._replies_with_buckets += 1
+        bucket_of = plan.buckets_of(list(self.aspect_ratios.values())) if plan.aspect_ratios else []
+        return {"revision": self._replies_with_buckets, "batch": plan.batch_size, "uses": plan.uses_of_each_image,
+                "ratios": list(plan.aspect_ratios), "of": dict(zip(self.aspect_ratios, bucket_of)),
+                "dropped": plan.dropped, "stepsPerEpoch": plan.steps_per_epoch, "meanCrop": plan.mean_crop}
 
     def _tags(self, record: Record) -> TagsJson:
+        curated = self._curated(record)
         return {"tags": normalize_tags(self.curation.with_edited_tags(record).tags),
                 "edited": record.key in self.curation.edited_tags,
-                "suggested": self.missing_tags.suggested_for(record),
-                "rejected": sorted(self.curation.rejected_tags.get(record.key, ()))}
+                "suggested": self.missing_tags.suggested_for(record) if self.options.add_missing_tags else None,
+                "rejected": sorted(self.curation.rejected_tags.get(record.key, ())),
+                "excluded": sorted(tags_that_exclude(curated, self.options)),
+                "missing": sorted(required_tags_missing(curated, self.options))}
+
+    def _options(self) -> OptionsJson:
+        return {"includeImages": sorted(self.options.include_images),
+                "excludeImages": sorted(self.options.exclude_images), "dedup": self.options.dedup,
+                "addMissingTags": self.options.add_missing_tags}
 
     def _copy(self, record: Record) -> CopyJson:
         return {"key": record.key, "id": record.id, "url": POST_URLS.get(record.site, "").format(id=record.id),
@@ -156,15 +233,24 @@ class ReviewSession:
 
     def page_data(self) -> PageJson:
         newest_first = sorted(self.records.values(), key=lambda record: -record.id)
-        return {
-            "dataset": self.dataset_dir.name,
-            "images": [self._image(record) for record in newest_first],
-            "groups": [{"keys": group.keys, "confirmed": self.curation.has_confirmed(group.pairs),
-                        "why": [reason for relation, reason in WHY_GROUPED.items() if relation in group.relations]}
-                       for group in self.groups],
-            "autoDropped": self._auto_dropped(),
-            "infoTags": TAGS_THAT_HELP_CHOOSING_BETWEEN_DUPLICATES,
-        }
+        with self.lock:
+            return {
+                "dataset": self.dataset_dir.name,
+                "options": self._options(),
+                "images": [self._image(record) for record in newest_first],
+                "groups": [{"keys": group.keys, "confirmed": self.curation.has_confirmed(group.pairs),
+                            "why": [reason for relation, reason in WHY_GROUPED.items()
+                                    if relation in group.relations]}
+                           for group in self.groups],
+                "autoDropped": self._auto_dropped(),
+                "infoTags": TAGS_THAT_HELP_CHOOSING_BETWEEN_DUPLICATES,
+                "buckets": self._buckets(),
+            }
+
+    def remember_options(self) -> None:
+        with self.lock:
+            self.curation.reviewed_with = self.options
+            self.curation.save(self.dataset_dir)
 
     def image_path(self, key: str) -> Path | None:
         record = self.records.get(key) or self.auto_dropped.get(key)
@@ -195,7 +281,7 @@ class ReviewSession:
             else:
                 self.curation.dropped_keys -= keys
             self.curation.save(self.dataset_dir)
-        return {}
+            return {"buckets": self._buckets()}
 
     def set_tags(self, body: RequestBody) -> JsonObject:
         edits = body.get("tags") or {}
@@ -209,7 +295,8 @@ class ReviewSession:
             for key in reverted:
                 self.curation.edited_tags.pop(key, None)
             self.curation.save(self.dataset_dir)
-            return {"images": {key: self._tags(self.records[key]) for key in [*edited, *reverted]}}
+            return {"images": {key: self._tags(self.records[key]) for key in [*edited, *reverted]},
+                    "buckets": self._buckets()}
 
     def reject_suggestions(self, body: RequestBody) -> JsonObject:
         keys, tags = self._known_keys(body.get("keys")), body.get("tags")
@@ -219,7 +306,19 @@ class ReviewSession:
             for key in keys:
                 self.curation.reject_tags(key, tags, bool(body.get("rejected")))
             self.curation.save(self.dataset_dir)
-            return {"images": {key: self._tags(self.records[key]) for key in keys}}
+            return {"images": {key: self._tags(self.records[key]) for key in keys}, "buckets": self._buckets()}
+
+    def set_conditions(self, body: RequestBody) -> JsonObject:
+        include, exclude = body.get("include"), body.get("exclude")
+        if not _is_list_of_strings(include) or not _is_list_of_strings(exclude):
+            raise BadRequest("conditions")
+        with self.lock:
+            self.options = replace(self.options, include_images=canonical_tags(include),
+                                   exclude_images=canonical_tags(exclude))
+            self.curation.reviewed_with = self.options
+            self.curation.save(self.dataset_dir)
+            return {"options": self._options(), "buckets": self._buckets(),
+                    "images": {key: self._tags(record) for key, record in self.records.items()}}
 
     def confirm(self, body: RequestBody) -> JsonObject:
         index = body.get("group")
@@ -237,7 +336,7 @@ class ReviewServer(ThreadingHTTPServer):
         self.session = session
         self.actions: dict[str, Callable[[RequestBody], JsonObject]] = {
             "/api/drop": session.drop, "/api/tags": session.set_tags, "/api/confirm": session.confirm,
-            "/api/suggestions": session.reject_suggestions}
+            "/api/suggestions": session.reject_suggestions, "/api/conditions": session.set_conditions}
         self.static_files = {file.relative_to(PAGE_DIR).as_posix(): file
                              for file in PAGE_DIR.rglob("*") if file.is_file() and file != PAGE_FILE}
 

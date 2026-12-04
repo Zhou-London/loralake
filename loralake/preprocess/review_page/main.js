@@ -1,9 +1,11 @@
 import {toggleDrop} from "./actions.js";
-import {$, el, keyHints} from "./dom.js";
+import {pinQuery, renderConditions} from "./conditions.js";
+import {$, el} from "./dom.js";
 import "./panel.js";
 import {clickSelect, keepSelectionWithin, move, moveTo, selectAll, setSelection} from "./selection.js";
 import {DATA, S, emit, on, selectedInOrder} from "./state.js";
 import dedup from "./steps/dedup.js";
+import buckets from "./steps/buckets.js";
 import allImages from "./steps/images.js";
 import tagger from "./steps/tagger.js";
 import {attachSuggest} from "./suggest.js";
@@ -11,20 +13,22 @@ import {rebuildTagIndex} from "./tags.js";
 import {forgetTiles} from "./tiles.js";
 import {closeViewer, openViewer, toggleViewer, viewerIsOpen} from "./viewer.js";
 
-const STEPS_IN_PIPELINE_ORDER = [dedup, tagger, allImages];
+const STEPS_IN_PIPELINE_ORDER = [dedup, tagger, allImages, buckets];
 const REMEMBERED_STEP = "llkStep:" + DATA.dataset;
 const REMEMBERED_SIZE = "llkCell";
 const SEARCH_DELAY_MILLISECONDS = 180;
 const main = $("main");
 const search = $("search");
+const pin = $("pin");
 
 function renderSteps() {
   const tabs = STEPS_IN_PIPELINE_ORDER.flatMap((step, index) => {
-    const {text, pending = false} = step.status();
-    const tab = el("button", {class: (step === S.step ? "on" : "") + (pending ? " pending" : ""),
+    const count = step.count();
+    const tab = el("button", {class: (step === S.step ? "on" : "") + (step.isOff?.() ? " off" : ""),
                               onclick: () => show(step)},
       el("span", {class: "number"}, index + 1), el("span", {class: "label"}, step.label),
-      el("span", {class: "status"}, text));
+      count ? el("span", {class: "count" + (count.needsAttention ? " alert" : "")},
+                 count.images.toLocaleString()) : null);
     return index ? [el("span", {class: "arrow"}, "›"), tab] : [tab];
   });
   $("steps").replaceChildren(...tabs);
@@ -35,7 +39,9 @@ function renderToolbar() {
     el("button", {class: key === S.step.filter ? "on" : "", onclick: () => { S.step.filter = key; refresh(); }},
        label, el("b", {}, count.toLocaleString()))));
   $("tools").replaceChildren(...(S.step.tools?.() ?? []));
-  $("hint").replaceChildren(...keyHints(S.step.hints));
+  $("conditions").hidden = !S.step.showsConditions;
+  if (S.step.showsConditions) renderConditions($("conditions"));
+  pin.hidden = !S.step.showsConditions || !search.value.trim();
 }
 
 function renderMain() {
@@ -54,8 +60,8 @@ function show(step, destination = {}) {
   S.step = step;
   localStorage.setItem(REMEMBERED_STEP, step.id);
   step.goTo?.(destination);
-  if (destination.query !== undefined) {
-    search.value = S.query = destination.query;
+  if (destination.query !== undefined || destination.tag !== undefined) {
+    search.value = S.query = destination.query ?? "";
     step.filter = "all";
   }
   refresh();
@@ -97,6 +103,7 @@ main.addEventListener("dblclick", event => {
 let searchTimer;
 const applySearch = () => { S.query = search.value; refresh(); };
 search.addEventListener("input", () => {
+  pin.hidden = !S.step.showsConditions || !search.value.trim();
   clearTimeout(searchTimer);
   searchTimer = setTimeout(applySearch, SEARCH_DELAY_MILLISECONDS);
 });
@@ -110,6 +117,12 @@ attachSuggest(search, {
     search.value = [...words, (last.startsWith("-") ? "-" : "") + tag].join(" ") + " ";
     applySearch();
   },
+});
+
+pin.addEventListener("click", async () => {
+  await pinQuery(search.value);
+  search.value = "";
+  applySearch();
 });
 
 const size = $("size");
@@ -161,6 +174,12 @@ on("imagesChanged", keys => {
   renderToolbar();
   S.step.imagesChanged?.(keys);
 });
+on("bucketsChanged", () => {
+  if (S.step !== buckets) return renderSteps();
+  const scrolledTo = main.scrollTop;
+  refresh();
+  main.scrollTop = scrolledTo;
+});
 on("goTo", ({step: id, ...destination}) => show(STEPS_IN_PIPELINE_ORDER.find(step => step.id === id), destination));
 
 $("dataset").textContent = DATA.dataset;
@@ -168,4 +187,4 @@ document.title = DATA.dataset + " · Review";
 applySize();
 rebuildTagIndex();
 const remembered = STEPS_IN_PIPELINE_ORDER.find(step => step.id === localStorage.getItem(REMEMBERED_STEP));
-show(remembered ?? STEPS_IN_PIPELINE_ORDER.find(step => step.status().pending) ?? allImages);
+show(remembered ?? STEPS_IN_PIPELINE_ORDER.find(step => step.count()?.needsAttention) ?? allImages);

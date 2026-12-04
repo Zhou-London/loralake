@@ -1,5 +1,5 @@
 import re
-from collections.abc import Iterable
+from collections.abc import Collection, Iterable
 
 type TagSet = frozenset[str]
 
@@ -8,6 +8,7 @@ KAOMOJI = frozenset({
     ">_o", "@_@", "^_^", "o_o", "u_u", "x_x", "|_|", "||_||",
 })
 TAGGER_CATEGORY = "tagger"
+WILDCARD = "*"
 COUNT_TAG = re.compile(r"^(?:\d+\+?(?:girls?|boys?|others?)|multiple_(?:girls|boys|others)|no_humans)$")
 
 
@@ -17,6 +18,13 @@ def canonical_tag(tag: str) -> str:
 
 def canonical_tags(tags: Iterable[str]) -> TagSet:
     return frozenset(canonical_tag(tag) for tag in tags if tag.strip())
+
+
+def tags_matching(tag_or_pattern: str, tags: Collection[str]) -> set[str]:
+    if WILDCARD not in tag_or_pattern:
+        return {tag_or_pattern} if tag_or_pattern in tags else set()
+    pattern = re.compile(".*".join(map(re.escape, tag_or_pattern.split(WILDCARD))))
+    return {tag for tag in tags if pattern.fullmatch(tag)}
 
 
 def readable_tag(tag: str) -> str:

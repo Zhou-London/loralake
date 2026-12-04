@@ -8,7 +8,7 @@ from rich.progress import (BarColumn, Progress, ProgressColumn, SpinnerColumn, T
                            TimeElapsedColumn)
 from rich.text import Text
 
-from .buckets import BucketPlan
+from ..core.buckets import BucketPlan
 from .logparse import (CacheLengthReported, DatasetLoading, Encoded, EncodingBucket, EncodingStarted,
                        GuardStepLogged, LogEvent, PausedForPreviews, SavingLora, SavingState, StatusText,
                        StepFinished, TqdmBar, UpdateSkipped)
@@ -55,8 +55,10 @@ class _EncodingBucketProgress:
 
 
 class TrainingProgress:
-    def __init__(self, console: Console, buckets: BucketPlan, total_steps: int, resume_step: int = 0) -> None:
+    def __init__(self, console: Console, buckets: BucketPlan, total_steps: int, resume_step: int = 0,
+                 captions_of_each_image: int = 1) -> None:
         self.total_steps = total_steps
+        self.captions_of_each_image = captions_of_each_image
         self.resume_step = resume_step
         self.images = sum(buckets.images)
         self.planned_images_by_ratio = {round(ratio, ASPECT_RATIO_DIGITS): count
@@ -157,7 +159,8 @@ class TrainingProgress:
             case EncodingBucket(aspect_ratio, width, height) if self._is_encoding:
                 self._on_bucket(aspect_ratio, width, height)
             case CacheLengthReported(length) if self._is_encoding and self.bucket and self.bucket.planned_images:
-                self._on_bucket_fraction(min(length / self.bucket.planned_images, 1.0))
+                entries_of_each_image = self.captions_of_each_image if self.current == Phase.ENCODE_CAPTIONS else 1
+                self._on_bucket_fraction(min(length / (self.bucket.planned_images * entries_of_each_image), 1.0))
             case SavingLora(directory):
                 self._note_while_training(f"保存 LoRA {directory}")
             case SavingState(directory):

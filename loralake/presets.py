@@ -8,11 +8,11 @@ import yaml
 from .core.config import DATA_ROOT, REPO_ROOT
 from .core.errors import LoralakeError
 from .preprocess.anima import AnimaCaptionOptions
-from .preprocess.selection import SelectOptions
+from .preprocess.curation import SelectOptions
 from .preprocess.tags import TagSet, canonical_tags
 from .train.legacy import epoch_settings_in, renamed_settings_in, without_removed_settings
-from .train.settings import (AdapterSettings, DatasetSettings, ModelSettings, OptimizerSettings, Prompts,
-                             TrainSettings)
+from .train.settings import (AUTO, AdapterSettings, CountOrAuto, DatasetSettings, ModelSettings, OptimizerSettings,
+                             Prompts, TrainSettings)
 
 if TYPE_CHECKING:
     from _typeshed import DataclassInstance
@@ -56,6 +56,7 @@ def _tables_in(options: "DataclassInstance") -> dict[str, "DataclassInstance"]:
 
 @dataclass(frozen=True)
 class PresetOverrides:
+    include_images: TagSet | None = None
     exclude_images: TagSet | None = None
     dedup: bool | None = None
     trigger: str | None = None
@@ -70,9 +71,13 @@ class PresetOverrides:
     attention_backend: str | None = None
     auto_upload: bool | None = None
 
+    @property
+    def given(self) -> dict[str, object]:
+        values = {f.name: getattr(self, f.name) for f in fields(self)}
+        return {name: value for name, value in values.items() if value is not None}
+
     def _given_for(self, options: "DataclassInstance") -> dict[str, object]:
-        given = {f.name: getattr(self, f.name) for f in fields(self)}
-        return {name: value for name, value in given.items() if value is not None and name in _field_names(options)}
+        return {name: value for name, value in self.given.items() if name in _field_names(options)}
 
     def apply_to[Options: "DataclassInstance"](self, options: Options) -> Options:
         tables = {name: self.apply_to(table) for name, table in _tables_in(options).items()}
@@ -118,6 +123,14 @@ def _int(value: object, where: str) -> int:
     if _is_int(value):
         return value
     raise _wrong_type(value, where, int)
+
+
+def _count_or_auto(value: object, where: str) -> CountOrAuto:
+    if value == AUTO:
+        return AUTO
+    if _is_int(value):
+        return value
+    raise PresetError(f"{where} 的值 {value!r} 无效，应为整数或 {AUTO}")
 
 
 def _float(value: object, where: str) -> float:
@@ -187,7 +200,7 @@ def _table[Options: "DataclassInstance"](defaults: Options) -> Coercion:
 
 COERCION_OF_FIELD_TYPE: dict[object, Coercion] = {
     bool: _bool, int: _int, float: _float, str: _str, tuple[int, ...]: _integers, tuple[str, ...]: _strings,
-    TagSet: _tags, Prompts: _prompts_that_may_contain_commas,
+    TagSet: _tags, Prompts: _prompts_that_may_contain_commas, CountOrAuto: _count_or_auto,
     DatasetSettings: _table(DatasetSettings()), ModelSettings: _table(ModelSettings()),
     AdapterSettings: _table(AdapterSettings()), OptimizerSettings: _table(OptimizerSettings()),
 }

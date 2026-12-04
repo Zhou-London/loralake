@@ -35,12 +35,21 @@ export const categoryOfTypedTag = tag => {
   return !known || known === TAGGER ? "general" : known;
 };
 
+const wildcard = text => new RegExp("^" + text.replace(/[.+?^${}()|[\]\\]/g, "\\$&").replaceAll("*", ".*") + "$");
+export const isPattern = tag => tag.includes("*");
+export const canonical = text => text.trim().toLowerCase().replace(/\s+/g, "_");
+
+export function countImagesWith(tagOrPattern) {
+  if (!isPattern(tagOrPattern)) return DATA.images.filter(image => tagSet(image).has(tagOrPattern)).length;
+  const pattern = wildcard(tagOrPattern);
+  return DATA.images.filter(image => [...tagSet(image)].some(tag => pattern.test(tag))).length;
+}
+
 export function parseQuery(query) {
-  const wildcard = text => new RegExp("^" + text.replace(/[.+?^${}()|[\]\\]/g, "\\$&").replaceAll("*", ".*") + "$");
   return query.trim().toLowerCase().split(/\s+/).filter(Boolean).map(token => {
     const negated = token.startsWith("-") && token.length > 1;
     const body = negated ? token.slice(1) : token;
-    return {negated, pattern: body.includes("*") ? wildcard(body) : null, tag: body};
+    return {negated, pattern: isPattern(body) ? wildcard(body) : null, tag: body};
   });
 }
 

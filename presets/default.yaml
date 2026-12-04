@@ -1,5 +1,6 @@
 preprocess:
   trigger: ""
+  include_images: []
   exclude_images:
     - ai-generated
     - ai-assisted
@@ -18,15 +19,17 @@ preprocess:
   include_artist: false
 
 train:
-  max_steps: 8000
+  max_steps: 4000
   micro_batch_size_per_gpu: 4
   warmup_steps: 200
   save_every_n_steps: 500
   activation_checkpointing: true
   uncond_fraction: 0.1
-  compile: false
+  compile: true
   dataset:
     resolutions: [1024]
+    num_repeats: 1
+    cache_shuffle_num: auto
   model:
     llm_adapter_lr: 0
     shift: 1
@@ -37,20 +40,22 @@ train:
     lr: 2.0e-5
     weight_decay: 0.01
   attention_backend: flash
-  sample_count: 4
+  sample_count: 5
   sample_prompts:
     [
-      "elaina (majo no tabitabi), majo no tabitabi, 1girl, blue eyes, dress, frills, from side, hair between eyes, hair over shoulder, leaf, long hair, looking at viewer, portrait, shadow, sleeveless, sleeveless dress, solo, white dress, whitehair, highres, thumbnail collage",
+      "2girls, multiple girls, elaina (majo no tabitabi), saya (majo no tabitabi), majo no tabitabi, bare shoulders, black cloak, black hair, black robe, black shorts, black thighhighs, blue eyes, blue skirt, brooch, cloak, flower, grass, jewelry, long sleeves, looking at viewer, lying, on back, open clothes, open robe, outdoors, robe, shirt, shorts, skirt, smile, thighhighs, white hair, white shirt, witch",
 
-      "1girl, le malin (azur lane), le malin (listless lapin) (azur lane), manjuu (azur lane), azur lane, animal ears, blue eyes, braid, braided ponytail, breast curtains, character name, couch, full body, grey hair, kneeling, long hair, looking at viewer, looking back, official alternate costume, rabbit ears, rabbit tail, revealing clothes, sword, tail, weapon, zoom layer",
+      "1girl, elaina (majo no tabitabi), majo no tabitabi, black hat, black robe, blue eyes, blue ribbon, boots, broom, brown vest, collared shirt, dress, full body, hat, hat ornament, holding, holding broom, long sleeves, looking at viewer, neck ribbon, open clothes, open robe, red dress, ribbon, robe, shirt, simple background, solo, vest, white background, white hair, white shirt, witch, witch hat",
 
-      "1girl, indomitable (azur lane), indomitable (ms. motivationless maid) (azur lane), manjuu (azur lane), azur lane, absurdly long hair, arm scrunchie, ass, black hair, breasts, cake, cake slice, cellphone, cup, food, hair flowing over, hair spread out, holding, holding phone, huge ass, indoors, large breasts, long hair, looking at viewer, lying, maid, maid headdress, official alternate costume, on side, pantyhose, phone, scrunchie, selfie, sitting, sleeveless, smartphone, tongue, tongue out, underboob, very long hair, white pantyhose",
+      "1girl, formidable (azur lane), azur lane, aircraft, airplane, biplane, black dress, black shoes, bomber, breasts, cleavage, clock, dress, earrings, eyebrows, eyelashes, fairey fulmar, fairey swordfish, flight deck, frilled dress, frills, full body, gem, grey hair, hair flowing over, hair ornament, hair ribbon, hair spread out, high heels, holding own dress, jewelry, large breasts, leg up, long hair, looking at viewer, low twintails, military vehicle, pantyhose, propeller fighter, red eyes, ribbon, rigging, rudder footwear, shoes, smile, solo, tachi-e, torpedo bomber, transparent background, twintails, very long hair, white pantyhose, absurdly long hair, between breasts, roman numeral, wings, long sleeves",
 
-      "1girl, rio (blue archive), black hair, breasts, cloud, cross pendant, halloween, halloween costume, indoors, jack-o'-lantern, large breasts, long hair, looking at viewer, moon, night, nun, nun headdress, open mouth, red eyes, ring of light (blue archive), side slit, sky, solo, thighhighs, white thighhighs"
+      "1girl, dido (azur lane), azur lane, alternate costume, animal, bird, blue ribbon, blunt bangs, blush, breasts, deer, dress, full body, goat, grey hair, large breasts, long hair, long sleeves, looking at viewer, obi, red eyes, ribbon, sash, sideboob, sketch, solo, standing, tassel, water, white dress, wide sleeves, wristband, hairband, chinese clothes, bell, jewelry, flower",
+
+      "1girl, blue hair, long hair, blue eyes, blue serafuku, white thighhighs, mary janes, looking at viewer, one eye closed, spoken heart, blue background, outside border"
     ]
   sample_positive: "masterpiece, best quality, score_7"
   sample_negative: "worst quality, low quality, score_1, score_2, score_3, artist name, blurry, jpeg artifacts, chromatic aberration"
-  sample_seeds: [10000, 20000, 30000, 40000]
+  sample_seeds: [10000, 20000, 30000, 40000, 50000]
   sample_steps: 30
   sample_cfg: 5
   sample_preload: true

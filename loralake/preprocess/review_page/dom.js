@@ -27,7 +27,3 @@ export const ICON = {
 };
 
 export const emptyView = symbol => el("div", {class: "empty-view"}, symbol);
-
-export function keyHints(hints) {
-  return hints.flatMap(([key, what]) => [el("kbd", {}, key), what]);
-}

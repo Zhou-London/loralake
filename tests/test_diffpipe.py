@@ -1,6 +1,6 @@
 from pathlib import Path
 
-from loralake.train.buckets import BucketPlan
+from loralake.core.buckets import BucketPlan
 from loralake.train.diffpipe import RemovedCaches, caches_in_use, remove_caches_of_other_buckets
 
 CACHED_FILE_SIZE = 100

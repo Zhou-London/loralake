@@ -1,7 +1,7 @@
 import {$} from "./dom.js";
 import {move} from "./selection.js";
-import {S, images, on} from "./state.js";
-import {full, thumb} from "./tiles.js";
+import {S, images, isKept, on} from "./state.js";
+import {full, thumb, whyExcluded} from "./tiles.js";
 
 const viewer = $("viewer");
 const picture = viewer.querySelector(".stage img");
@@ -13,14 +13,14 @@ function render() {
   if (viewer.hidden) return;
   const image = images.get(S.focus);
   if (!image) return closeViewer();
-  viewer.classList.toggle("dropped", image.dropped);
+  viewer.classList.toggle("dropped", !isKept(image));
   viewer.querySelector(".pos").textContent = `${S.visible.indexOf(image.key) + 1} / ${S.visible.length}`;
   const post = viewer.querySelector(".bar a");
   post.textContent = "#" + image.id;
   post.href = image.url || full(image.key);
   viewer.querySelector(".dims").textContent = `${image.w}×${image.h} · ${image.kb} KB`;
   viewer.querySelector(".note").textContent = S.step.noteInViewer?.(image) ?? "";
-  viewer.querySelector(".flag").textContent = image.dropped ? "丢弃" : "";
+  viewer.querySelector(".flag").textContent = image.dropped ? "丢弃" : whyExcluded(image);
   if (picture.dataset.key !== image.key) {
     picture.dataset.key = image.key;
     picture.src = thumb(image.key);

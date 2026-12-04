@@ -3,10 +3,11 @@ from pathlib import Path
 
 import pytest
 
+from loralake.core.buckets import BucketPlan
 from loralake.train import guard
-from loralake.train.buckets import BucketPlan
 from loralake.train.models import AnimaModels
-from loralake.train.settings import SettingsError, TrainSettings, check_settings, training_config
+from loralake.train.settings import (DatasetSettings, Repeats, SettingsError, TrainSettings, check_settings,
+                                     dataset_config, training_config)
 
 MODELS = AnimaModels(dit=Path("dit.safetensors"), qwen3=Path("qwen3.safetensors"), vae=Path("vae.safetensors"))
 BUCKETS = BucketPlan(aspect_ratios=(1.0,), images=(8,), batch_size=4, dropped=0, mean_crop=0.0)
@@ -38,3 +39,38 @@ def test_the_guard_refuses_an_attention_backend_it_does_not_know() -> None:
     with pytest.raises(SystemExit) as stopped:
         guard.use_attention_backend("fa3")
     assert stopped.value.code == guard.ATTENTION_BACKEND_EXIT_CODE
+
+
+@pytest.mark.parametrize(("num_repeats", "cache_shuffle_num", "batch_size", "repeats"), [
+    ("auto", 0, 4, Repeats(num_repeats=4, cache_shuffle_num=0)),
+    ("auto", "auto", 4, Repeats(num_repeats=1, cache_shuffle_num=4)),
+    ("auto", 10, 4, Repeats(num_repeats=2, cache_shuffle_num=10)),
+    ("auto", 3, 4, Repeats(num_repeats=4, cache_shuffle_num=3)),
+    (1, 0, 4, Repeats(num_repeats=1, cache_shuffle_num=0)),
+    (2, "auto", 6, Repeats(num_repeats=2, cache_shuffle_num=6)),
+])
+def test_automatic_repeats_make_every_bucket_fill_its_batches(
+        num_repeats: int | str, cache_shuffle_num: int | str, batch_size: int, repeats: Repeats) -> None:
+    settings = TrainSettings(micro_batch_size_per_gpu=batch_size,
+                             dataset=DatasetSettings(num_repeats=num_repeats,  # type: ignore[arg-type]
+                                                     cache_shuffle_num=cache_shuffle_num))  # type: ignore[arg-type]
+    check_settings(settings)
+    assert settings.repeats == repeats
+    if num_repeats == "auto":
+        assert repeats.uses_of_each_image % batch_size == 0
+
+
+def test_repeats_are_written_to_the_dataset_config() -> None:
+    settings = TrainSettings(micro_batch_size_per_gpu=6, dataset=DatasetSettings(cache_shuffle_num=4))
+    written = dataset_config(Path("/derived/miku/anima"), settings, BUCKETS)
+    assert "num_repeats = 3\ncache_shuffle_num = 4\n" in written
+    assert written.endswith('[[directory]]\npath = "/derived/miku/anima"\n')
+
+
+@pytest.mark.parametrize(("dataset", "complaint"), [
+    (DatasetSettings(num_repeats=0), "dataset.num_repeats 不能小于 1"),
+    (DatasetSettings(cache_shuffle_num=-1), "dataset.cache_shuffle_num 不能小于 0"),
+])
+def test_repeats_that_make_no_sense_are_rejected(dataset: DatasetSettings, complaint: str) -> None:
+    with pytest.raises(SettingsError, match=complaint):
+        check_settings(TrainSettings(dataset=dataset))

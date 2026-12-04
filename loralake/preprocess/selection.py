@@ -4,17 +4,10 @@ from dataclasses import dataclass, field
 from pathlib import Path
 
 from ..core.dataset import Record
-from .curation import Curation
+from .curation import Curation, SelectOptions
 from .dedup import DedupResult, deduplicate
 from .missing_tags import MissingTags
-from .tags import TagSet
-
-
-@dataclass(frozen=True)
-class SelectOptions:
-    exclude_images: TagSet = frozenset()
-    dedup: bool = True
-    add_missing_tags: bool = True
+from .tags import tags_matching
 
 
 @dataclass(frozen=True)
@@ -22,30 +15,61 @@ class Selection:
     records: list[Record] = field(default_factory=list)
     excluded_count: int = 0
     hits_by_tag: Counter[str] = field(default_factory=Counter)
+    images_without_required_tag: Counter[str] = field(default_factory=Counter)
     dropped_count: int = 0
     edited_count: int = 0
     dedup: DedupResult | None = None
     images_without_predicted_tags: int = 0
 
 
+# --review 的页面和 -p / -t 都用下面几个函数决定一张图用不用、带哪些 tag，两边的结果因此相同
+
+
+def with_curated_tags(as_downloaded: Record, options: SelectOptions, missing_tags: MissingTags) -> Record:
+    if options.add_missing_tags:
+        return missing_tags.added_to(as_downloaded)
+    return missing_tags.curation.with_edited_tags(as_downloaded)
+
+
+def tags_that_exclude(curated: Record, options: SelectOptions) -> set[str]:
+    tags = curated.all_tags
+    return {tag for excluding in options.exclude_images for tag in tags_matching(excluding, tags)}
+
+
+def required_tags_missing(curated: Record, options: SelectOptions) -> set[str]:
+    tags = curated.all_tags
+    return {required for required in options.include_images if not tags_matching(required, tags)}
+
+
+def is_excluded(curated: Record, options: SelectOptions) -> bool:
+    return bool(tags_that_exclude(curated, options) or required_tags_missing(curated, options))
+
+
+def find_duplicates(dataset_dir: Path, curated: list[Record], excluded_keys: set[str], curation: Curation,
+                    options: SelectOptions) -> DedupResult | None:
+    if not options.dedup or not curated:
+        return None
+    # 一组疑似重复里只剩一张没被丢弃或排除时不用再确认
+    return deduplicate(dataset_dir, curated, curation.confirmed_pairs, curation.dropped_keys | excluded_keys)
+
+
 def select_and_dedup(dataset_dir: Path, records: Iterable[Record], options: SelectOptions) -> Selection:
-    as_downloaded = list(records)
     curation = Curation.load(dataset_dir)
     missing_tags = MissingTags.of(dataset_dir, curation)
-    curated = [missing_tags.added_to(record) if options.add_missing_tags else curation.with_edited_tags(record)
-               for record in as_downloaded]
-    excluding_hits = [record.all_tags & options.exclude_images for record in curated]
-    candidates = [record for record, hits in zip(curated, excluding_hits) if not hits]
+    curated = [with_curated_tags(record, options, missing_tags) for record in records]
+    excluded_keys = {record.key for record in curated if is_excluded(record, options)}
 
-    dedup = None
-    if options.dedup and candidates:
-        dedup = deduplicate(dataset_dir, candidates, curation.confirmed_pairs, curation.dropped_keys)
-        candidates = dedup.records
+    dedup = find_duplicates(dataset_dir, curated, excluded_keys, curation, options)
+    not_duplicates = curated if dedup is None else dedup.records
+    excluded = [record for record in not_duplicates if record.key in excluded_keys]
+    candidates = [record for record in not_duplicates if record.key not in excluded_keys]
     kept = [record for record in candidates if record.key not in curation.dropped_keys]
     return Selection(
         records=kept,
-        excluded_count=sum(map(bool, excluding_hits)),
-        hits_by_tag=Counter(tag for hits in excluding_hits for tag in hits),
+        excluded_count=len(excluded),
+        hits_by_tag=Counter(tag for record in excluded for tag in tags_that_exclude(record, options)),
+        images_without_required_tag=Counter(
+            tag for record in excluded for tag in required_tags_missing(record, options)),
         dropped_count=len(candidates) - len(kept),
         edited_count=sum(record.key in curation.edited_tags for record in kept),
         dedup=dedup,

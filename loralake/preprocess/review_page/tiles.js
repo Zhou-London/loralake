@@ -1,11 +1,14 @@
 import {el, ICON} from "./dom.js";
-import {S, images, on} from "./state.js";
+import {S, images, isExcluded, on} from "./state.js";
+import {human} from "./tags.js";
 
 export const thumb = key => "/thumb/" + encodeURIComponent(key);
 export const full = key => "/img/" + encodeURIComponent(key);
 
 const tiles = new Map();
 const plain = () => ({});
+export const whyExcluded = image =>
+  [...image.excluded.map(human), ...image.missing.map(tag => "缺 " + human(tag))].join(" · ");
 let decorationOf = plain;
 
 export function forgetTiles(decoration = plain) {
@@ -28,8 +31,10 @@ export function paintTile(key) {
   const node = tiles.get(key);
   if (!node) return;
   const image = images.get(key);
-  const {badge = "", off = false, corner = null} = decorationOf(image);
+  const {badge = whyExcluded(image), off = false, corner = null} = decorationOf(image);
   node.classList.toggle("dropped", image.dropped);
+  node.classList.toggle("excluded", isExcluded(image));
+  node.classList.toggle("lacking", isExcluded(image) && !image.excluded.length);
   node.classList.toggle("edited", image.edited);
   node.classList.toggle("off", off);
   node.classList.toggle("sel", S.selected.has(key));

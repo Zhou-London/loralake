@@ -46,6 +46,14 @@ def with_diffusion_pipe_keys(settings: Mapping[str, object]) -> dict[str, object
     return {**top_level, **tables}
 
 
+def with_one_repeat_unless_recorded(settings: Mapping[str, object]) -> dict[str, object]:
+    # num_repeats 成为设置之前固定是 1，那时开始的训练续训时不能跟着现在的默认值变
+    dataset = settings.get("dataset", {})
+    if not isinstance(dataset, Mapping):
+        return dict(settings)
+    return {**settings, "dataset": {"num_repeats": 1, **dataset}}
+
+
 def with_epochs_converted_to_steps(settings: Mapping[str, object], steps_per_epoch: int) -> dict[str, object]:
     converted = dict(settings)
     if epoch_settings_in(settings):

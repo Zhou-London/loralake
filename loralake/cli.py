@@ -22,12 +22,13 @@ DEFAULT_SEARCH_LIMIT = 10
 DEFAULT_PREVIEW_COUNT = 5
 USAGE_ERROR_EXIT_CODE = 2
 PARAMETERS_FIXED_WHEN_RESUMING = frozenset({
-    "preset_name", "trigger", "remove_tags", "exclude_images", "name", "rank", "lr", "max_steps",
+    "preset_name", "trigger", "remove_tags", "include_images", "exclude_images", "name", "rank", "lr", "max_steps",
     "micro_batch_size_per_gpu", "resolutions", "save_every_n_steps", "activation_checkpointing", "dedup"})
 
 ACTION = "操作（一次只能用一个）"
 COMMON = "通用选项"
 DOWNLOAD = "下载和搜索（-d / -s）"
+SELECT = "选图（--review）；没 --review 过的数据集在 -p / -t 时同样适用"
 PREPROCESS = "预处理（-p），训练时同样适用"
 TRAIN = "训练（-t）"
 
@@ -91,7 +92,7 @@ def main(
         help="下载带这个 tag 的图片到 datasets/<tag>，更多 tag 直接跟在后面")] = None,
     review_dataset: Annotated[str | None, typer.Option(
         "--review", metavar="DATASET", rich_help_panel=ACTION,
-        help="在浏览器里整理数据集：去重、丢图、改 tag")] = None,
+        help="在浏览器里整理数据集：排除、去重、丢图、改 tag、看分桶，留下的就是训练用的图片")] = None,
     preprocess_dataset: Annotated[str | None, typer.Option(
         "--preprocess", "-p", metavar="DATASET", rich_help_panel=ACTION,
         help="预览 caption；加 --output 生成训练视图")] = None,
@@ -142,11 +143,14 @@ def main(
         metavar="TEXT", rich_help_panel=PREPROCESS, help="触发词，放在 caption 最前面")] = None,
     remove_tags: Annotated[str | None, typer.Option(
         metavar="TAGS", rich_help_panel=PREPROCESS, help="从 caption 中去掉的 tag，逗号分隔")] = None,
+    include_images: Annotated[str | None, typer.Option(
+        metavar="TAGS", rich_help_panel=SELECT,
+        help="只有同时带有这些 tag 的图片参与训练，逗号分隔，可用 * 通配（覆盖预设和页面上的）")] = None,
     exclude_images: Annotated[str | None, typer.Option(
-        metavar="TAGS", rich_help_panel=PREPROCESS,
-        help="带有这些 tag 的图片不参与训练，逗号分隔（覆盖预设里的列表）")] = None,
+        metavar="TAGS", rich_help_panel=SELECT,
+        help="带有这些 tag 的图片不参与训练，逗号分隔，可用 * 通配（覆盖预设和页面上的）")] = None,
     dedup: Annotated[bool | None, typer.Option(
-        "--dedup/--no-dedup", rich_help_panel=PREPROCESS, help="开启 / 关闭去重")] = None,
+        "--dedup/--no-dedup", rich_help_panel=SELECT, help="开启 / 关闭去重")] = None,
     name: Annotated[str | None, typer.Option(
         metavar="名字", rich_help_panel=TRAIN, help="输出目录名，默认 <数据集>_<时间>")] = None,
     rank: Annotated[int | None, typer.Option(
@@ -156,7 +160,7 @@ def main(
     max_steps: Annotated[int | None, typer.Option(
         min=1, metavar="N", rich_help_panel=TRAIN, help="训练的总步数")] = None,
     micro_batch_size_per_gpu: Annotated[int | None, typer.Option(
-        min=1, metavar="N", rich_help_panel=TRAIN, help="batch 大小")] = None,
+        min=1, metavar="N", rich_help_panel=TRAIN, help="batch 大小（--review 按它算分桶）")] = None,
     resolutions: Annotated[int | None, typer.Option(
         min=256, metavar="N", rich_help_panel=TRAIN, help="训练分辨率")] = None,
     save_every_n_steps: Annotated[int | None, typer.Option(
@@ -174,7 +178,7 @@ def main(
     """从 Danbooru 下载图片、整理 caption、训练 Anima LoRA。
 
     典型流程：llk -s 初音未来 → llk -d hatsune_miku → llk --review hatsune_miku → llk -t hatsune_miku。
-    没有在命令行指定的训练和预处理选项取自预设，完整说明见 README。
+    没有在命令行指定的选项取自预设；选图的选项在 --review 时定下，-p 和 -t 沿用。完整说明见 README。
     """
     trailing = tags_or_names_after_the_action or []
     actions = {"--search": search_tag, "--download": download_tag, "--review": review_dataset,
@@ -202,17 +206,17 @@ def main(
             return search(tags, limit or DEFAULT_SEARCH_LIMIT, config)
         return download(DownloadRequest(tags, _tags(include) or frozenset(), _tags(exclude) or frozenset(),
                                         output, limit, workers, use_mirror, assume_yes=yes), config)
-    if review_dataset:
-        return review(review_dataset, port, config)
-    if dataset := preprocess_dataset or train_dataset:
+    if dataset := review_dataset or preprocess_dataset or train_dataset:
         overrides = PresetOverrides(
-            exclude_images=_tags(exclude_images), dedup=dedup,
+            include_images=_tags(include_images), exclude_images=_tags(exclude_images), dedup=dedup,
             trigger=None if trigger is None else trigger.strip(), remove_tags=_tags(remove_tags),
             rank=rank, lr=lr, max_steps=max_steps, micro_batch_size_per_gpu=micro_batch_size_per_gpu,
             resolutions=None if resolutions is None else (resolutions,), save_every_n_steps=save_every_n_steps,
             activation_checkpointing=activation_checkpointing, attention_backend=attention_backend,
             auto_upload=auto_upload)
         preset = overrides.apply_to(_load_preset(preset_name))
+        if review_dataset:
+            return review(dataset, preset, frozenset(overrides.given), port, config)
         if preprocess_dataset:
             return preprocess(dataset, preset, limit or DEFAULT_PREVIEW_COUNT, output, config)
         return train(dataset, preset, name, yes, config)

@@ -1,5 +1,6 @@
+import warnings
 from collections import Counter
-from collections.abc import Iterable
+from collections.abc import Iterable, Sequence
 from dataclasses import dataclass
 from pathlib import Path
 from typing import NamedTuple
@@ -20,44 +21,71 @@ class BucketPlan:
     aspect_ratios: tuple[float, ...]
     images: tuple[int, ...]
     batch_size: int
+    # 每个 epoch 里凑不满 batch、被 diffusion-pipe 截掉的使用次数。每张图只用一次时就是用不上的张数
     dropped: int
     mean_crop: float
+    # 每个 epoch 每张图用几次：num_repeats × cache_shuffle_num
+    uses_of_each_image: int = 1
 
     @property
     def steps_per_epoch(self) -> int:
-        return sum(count // self.batch_size for count in self.images)
+        return sum(count * self.uses_of_each_image // self.batch_size for count in self.images)
+
+    @property
+    def buckets_smaller_than_a_batch(self) -> int:
+        return sum(count < self.batch_size for count in self.images)
 
     @property
     def most_common_aspect_ratio(self) -> float:
         return self.aspect_ratios[max(range(len(self.images)), key=self.images.__getitem__)]
 
+    def buckets_of(self, aspect_ratios: Sequence[float]) -> list[int]:
+        return [int(bucket) for bucket in _nearest_in_log_space(np.log(aspect_ratios), np.log(self.aspect_ratios))]
+
+
+def _distance_in_log_space(log_ratios: npt.NDArray[np.float64],
+                           log_centers: npt.NDArray[np.float64]) -> npt.NDArray[np.float64]:
+    distance: npt.NDArray[np.float64] = np.abs(log_ratios[:, None] - log_centers[None, :])
+    return distance
+
+
+def _nearest_in_log_space(log_ratios: npt.NDArray[np.float64],
+                          log_centers: npt.NDArray[np.float64]) -> npt.NDArray[np.intp]:
+    # 平局取较小的宽高比：桶按宽高比从小到大排，argmin 返回第一个最小值
+    return np.argmin(_distance_in_log_space(log_ratios, log_centers), axis=1)
+
 
 def image_aspect_ratio(path: Path) -> float:
-    with Image.open(path) as image:
-        width, height = image.size
+    with warnings.catch_warnings():
+        # 只读尺寸不解码，图片再大也不用提醒
+        warnings.simplefilter("ignore", Image.DecompressionBombWarning)
+        with Image.open(path) as image:
+            width, height = image.size
     return width / height
 
 
 class _Assignment(NamedTuple):
     images_per_bucket: npt.NDArray[np.int_]
     dropped: int
+    poorly_used_images: float
     cropped_images: float
 
     @property
     def cost(self) -> float:
-        return self.dropped + self.cropped_images
+        return self.poorly_used_images + self.cropped_images
 
 
 class _Search:
     # 分桶规则与 diffusion-pipe 一致：每张图进入 log 空间中最近的桶（平局取较小的宽高比），
-    # 每个桶只保留 batch 大小整数倍的图片。
+    # 每个桶把「图片数 × 每张图用的次数」截到 batch 大小的整数倍。
 
-    def __init__(self, aspect_ratios: Iterable[float], batch_size: int) -> None:
+    def __init__(self, aspect_ratios: Iterable[float], batch_size: int, uses_of_each_image: int) -> None:
         counter = Counter(aspect_ratios)
         self.ratios = np.array(sorted(counter))
         self.log_ratios = np.log(self.ratios)
         self.counts = np.array([counter[ratio] for ratio in self.ratios])
         self.batch_size = batch_size
+        self.uses_of_each_image = uses_of_each_image
         self.cumulative_share = np.cumsum(self.counts) / self.counts.sum()
         if len(self.ratios) <= MAX_CANDIDATES:
             self.candidates = list(range(len(self.ratios)))
@@ -69,12 +97,15 @@ class _Search:
 
     def assign(self, centers: Centers) -> _Assignment:
         log_centers = self.log_ratios[list(centers)]
-        distance = np.abs(self.log_ratios[:, None] - log_centers[None, :])
-        nearest = np.argmin(distance, axis=1)
+        distance = _distance_in_log_space(self.log_ratios, log_centers)
+        nearest = _nearest_in_log_space(self.log_ratios, log_centers)
         images = np.bincount(nearest, weights=self.counts, minlength=len(centers)).astype(int)
-        dropped = int((images % self.batch_size).sum())
+        dropped = (images * self.uses_of_each_image) % self.batch_size
+        # 不足一个 batch 的桶即使不丢图，batch 里也只能反复放同样几张，和这几张用不上算一样的代价
+        alone_in_their_batches = np.where(images < self.batch_size, images, 0)
+        poorly_used = float(np.maximum(dropped / self.uses_of_each_image, alone_in_their_batches).sum())
         cropped = float((self.counts * (1 - np.exp(-distance[np.arange(len(nearest)), nearest]))).sum())
-        return _Assignment(images, dropped, cropped)
+        return _Assignment(images, int(dropped.sum()), poorly_used, cropped)
 
     def evenly_spread(self, buckets: int) -> Centers:
         return tuple(self._at_quantiles((np.arange(buckets) + 0.5) / buckets))
@@ -94,8 +125,13 @@ class _Search:
         return centers
 
 
-def plan_buckets(aspect_ratios: Iterable[float], batch_size: int, max_buckets: int = MAX_BUCKETS) -> BucketPlan:
-    search = _Search(aspect_ratios, batch_size)
+def plan_buckets(aspect_ratios: Iterable[float], batch_size: int, uses_of_each_image: int = 1,
+                 max_buckets: int = MAX_BUCKETS) -> BucketPlan:
+    aspect_ratios = list(aspect_ratios)
+    if not aspect_ratios:
+        return BucketPlan(aspect_ratios=(), images=(), batch_size=batch_size, dropped=0, mean_crop=0.0,
+                          uses_of_each_image=uses_of_each_image)
+    search = _Search(aspect_ratios, batch_size, uses_of_each_image)
     refined = [search.refine(search.evenly_spread(buckets))
                for buckets in range(1, min(max_buckets, len(search.ratios)) + 1)]
     best = min(refined, key=lambda centers: search.assign(centers).cost)
@@ -107,4 +143,5 @@ def plan_buckets(aspect_ratios: Iterable[float], batch_size: int, max_buckets: i
         batch_size=batch_size,
         dropped=assignment.dropped,
         mean_crop=assignment.cropped_images / int(search.counts.sum()),
+        uses_of_each_image=uses_of_each_image,
     )
