@@ -164,6 +164,9 @@ def main(
     activation_checkpointing: Annotated[bool | None, typer.Option(
         "--activation-checkpointing/--no-activation-checkpointing", rich_help_panel=TRAIN,
         help="激活检查点（省显存）")] = None,
+    attention_backend: Annotated[str | None, typer.Option(
+        metavar="NAME", rich_help_panel=TRAIN,
+        help="注意力后端：flash、cudnn 或 fa4（-r 也可用）")] = None,
     auto_upload: Annotated[bool | None, typer.Option(
         "--auto-upload/--no-auto-upload", rich_help_panel=TRAIN,
         help="每次保存后自动上传训练输出（-r 也可用）")] = None,
@@ -207,13 +210,15 @@ def main(
             trigger=None if trigger is None else trigger.strip(), remove_tags=_tags(remove_tags),
             rank=rank, lr=lr, max_steps=max_steps, micro_batch_size_per_gpu=micro_batch_size_per_gpu,
             resolutions=None if resolutions is None else (resolutions,), save_every_n_steps=save_every_n_steps,
-            activation_checkpointing=activation_checkpointing, auto_upload=auto_upload)
+            activation_checkpointing=activation_checkpointing, attention_backend=attention_backend,
+            auto_upload=auto_upload)
         preset = overrides.apply_to(_load_preset(preset_name))
         if preprocess_dataset:
             return preprocess(dataset, preset, limit or DEFAULT_PREVIEW_COUNT, output, config)
         return train(dataset, preset, name, yes, config)
     if resume_run:
-        return resume(resume_run, auto_upload, yes, config)
+        return resume(resume_run, PresetOverrides(attention_backend=attention_backend, auto_upload=auto_upload),
+                      yes, config)
     if pack_dataset:
         return pack(pack_dataset, yes, config)
     if unpack_archive:

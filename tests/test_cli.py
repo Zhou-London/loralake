@@ -24,6 +24,12 @@ def test_usage_mistakes_are_explained_without_a_traceback(arguments: list[str], 
     assert "Traceback" not in result.output
 
 
+def test_the_attention_backend_can_be_changed_when_resuming() -> None:
+    result = runner.invoke(app, ["-r", "no_such_run_anywhere", "--attention-backend", "flash"])
+    assert result.exit_code == 1
+    assert "不能再指定" not in result.output
+
+
 def test_failures_are_reported_in_one_line() -> None:
     result = runner.invoke(app, ["-p", "no_such_dataset_anywhere"])
     assert result.exit_code == 1

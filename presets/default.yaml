@@ -36,6 +36,7 @@ train:
     type: adamw_optimi
     lr: 2.0e-5
     weight_decay: 0.01
+  attention_backend: flash
   sample_count: 4
   sample_prompts:
     [

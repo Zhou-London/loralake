@@ -22,6 +22,8 @@ dependencies = [
 
 [project.optional-dependencies]
 dev = ["mypy>=1.13", "pytest>=8", "types-PyYAML"]
+# attention_backend: fa4 要用。预发布版，只支持 H100/H200、B200/B300，所以不放进必装的依赖
+fa4 = ["flash-attn-4[cu13]==4.0.0b42"]
 
 [project.scripts]
 llk = "loralake.cli:app"

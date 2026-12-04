@@ -47,6 +47,19 @@ SEED_ENV = "LORALAKE_SEED"
 CONFIG_TABLE: Final = "loralake"
 CHECKPOINT_EVERY_N_STEPS: Final = "checkpoint_every_n_steps"
 PAUSE_AFTER_SAVE_SECONDS: Final = "pause_after_save_seconds"
+ATTENTION_BACKEND: Final = "attention_backend"
+# attention_backend 的取值。flash 是 PyTorch 内置的 FlashAttention-2；fa4 是 flash-attn-4 包里的 FlashAttention-4，
+# 由 PyTorch 换到 flash 后端的位置上
+FLASH_ATTENTION: Final = "flash"
+CUDNN_ATTENTION: Final = "cudnn"
+FLASH_ATTENTION_4: Final = "fa4"
+ATTENTION_BACKENDS: Final = (FLASH_ATTENTION, CUDNN_ATTENTION, FLASH_ATTENTION_4)
+FLASH_ATTENTION_4_IMPLEMENTATION = "FA4"
+ATTENTION_BACKEND_EXIT_CODE = 87
+# 试跑用的形状：Anima 的 DiT 是 16 个头、每个头 128 维
+PROBE_HEADS = 16
+PROBE_HEAD_DIM = 128
+PROBE_TOKENS = 256
 ALREADY_RECORDING_INPUTS_MARK = "_loralake_guarded"
 HOLD_POLL_SECONDS = 0.2
 MAX_LISTED = 20
@@ -61,6 +74,7 @@ MAX_SEED = 2**31
 class GuardOptions(TypedDict, total=False):
     checkpoint_every_n_steps: int
     pause_after_save_seconds: float
+    attention_backend: str
 
 
 class TrainToml(TypedDict, total=False):
@@ -358,6 +372,58 @@ class NanGuard:
         return report
 
 
+def _prefer_attention_backend(backend: str) -> None:
+    import torch
+    if backend == CUDNN_ATTENTION:
+        from torch.nn.attention import SDPBackend
+        # PyTorch 自己只在 compute capability 9.x/10.x 的显卡（H100、H200、B200、B300）上把 cuDNN 排在第一位
+        cudnn = SDPBackend.CUDNN_ATTENTION.value
+        others = [other for other in torch._C._get_sdp_priority_order() if other != cudnn]
+        torch._C._set_sdp_priority_order([cudnn, *others])
+        return
+    # cuDNN 的反向传播有 bug：某一行 query 对所有 key 的分数都极低时，query 的梯度是 NaN，前向和 loss 都正常
+    # （pytorch/pytorch#196678）。实测约每 1200 步碰上一次，都出在底模第 26 个 block 的自注意力。
+    torch.backends.cuda.enable_cudnn_sdp(False)
+    if backend == FLASH_ATTENTION_4:
+        # PyTorch 2.14 才有这个函数。在这里才导入，flash 就不依赖它
+        from torch.nn.attention import activate_flash_attention_impl
+        # 把 flash 后端的前向和反向换成 flash-attn-4 的实现，scaled_dot_product_attention 的调用方不用改
+        activate_flash_attention_impl(FLASH_ATTENTION_4_IMPLEMENTATION)
+
+
+def _try_attention_backend(backend: str) -> None:
+    # 只允许用选中的后端，按 DiT 自注意力的形状（bf16、没有 mask）跑一次前向和反向。
+    # 这张显卡或这套版本跑不了的话，在加载模型之前就报错，而不是到训练第一步
+    import torch
+    from torch.nn.attention import SDPBackend, sdpa_kernel
+    only = SDPBackend.CUDNN_ATTENTION if backend == CUDNN_ATTENTION else SDPBackend.FLASH_ATTENTION
+    # 用自己的随机数发生器，不动训练用的随机数：同一个种子换后端，噪声和时间步还是一样的
+    query = torch.randn(1, PROBE_HEADS, PROBE_TOKENS, PROBE_HEAD_DIM, device="cuda", dtype=torch.bfloat16,
+                        generator=torch.Generator("cuda").manual_seed(0), requires_grad=True)
+    with sdpa_kernel(only):
+        output = torch.nn.functional.scaled_dot_product_attention(query, query, query)
+        (gradient,) = torch.autograd.grad(output.float().sum(), query)
+    if not torch.isfinite(gradient).all():
+        raise ValueError("试跑的梯度不是有限值")
+
+
+def use_attention_backend(backend: str) -> None:
+    if backend not in ATTENTION_BACKENDS:
+        _say(f"不认识的 {ATTENTION_BACKEND} {backend!r}（可用: {', '.join(ATTENTION_BACKENDS)}）")
+        raise SystemExit(ATTENTION_BACKEND_EXIT_CODE)
+    try:
+        _prefer_attention_backend(backend)
+        # flash 是一直在用的后端，不试跑，启动过程和以前一样
+        if backend != FLASH_ATTENTION:
+            _try_attention_backend(backend)
+    except Exception as e:  # 后端来自别的包和显卡驱动，会抛什么不由这里决定
+        _say(f"注意力后端 {backend} 在这台机器上用不了: {e!r}")
+        _say(f"把预设里的 {ATTENTION_BACKEND} 改成 {FLASH_ATTENTION}，或者命令行加 --attention-backend {FLASH_ATTENTION}")
+        sys.stdout.flush()
+        raise SystemExit(ATTENTION_BACKEND_EXIT_CODE) from e
+    _say(f"注意力后端: {backend}")
+
+
 def install(recorder: BatchRecorder, nan_guard: NanGuard, checkpoint_every_n_steps: int | None,
             pause: PreviewPause | None, max_steps: int) -> None:
     import utils.dataset as dataset_util
@@ -440,14 +506,9 @@ def main() -> None:
     np.random.seed(seed)
     torch.manual_seed(seed)
     _say(f"seed {seed}（设置环境变量 {SEED_ENV}={seed} 可以复现）")
-    # PyTorch 在 sm90/sm100 的显卡（H100、H200、B200）上优先用 cuDNN 算 scaled_dot_product_attention。它的反向
-    # 传播有 bug：某一行 query 对所有 key 的分数都极低时，query 的梯度是 NaN，前向和 loss 都正常
-    # （pytorch/pytorch#196678）。实测约每 1200 步碰上一次，都出在底模第 26 个 block 的自注意力。
-    # 关掉后 PyTorch 改用 flash attention，消费级显卡上本来用的就是它。
-    torch.backends.cuda.enable_cudnn_sdp(False)
-    _say("已关闭 cuDNN 注意力后端，注意力用 flash attention")
 
     options = config.get(CONFIG_TABLE, {})
+    use_attention_backend(options.get(ATTENTION_BACKEND, FLASH_ATTENTION))
     output_dir = Path(config["output_dir"])
     recorder = BatchRecorder(_image_names_by_caption(config))
     pause_seconds = float(options.get(PAUSE_AFTER_SAVE_SECONDS, 0))

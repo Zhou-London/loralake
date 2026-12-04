@@ -67,6 +67,7 @@ class PresetOverrides:
     resolutions: tuple[int, ...] | None = None
     save_every_n_steps: int | None = None
     activation_checkpointing: bool | None = None
+    attention_backend: str | None = None
     auto_upload: bool | None = None
 
     def _given_for(self, options: "DataclassInstance") -> dict[str, object]:

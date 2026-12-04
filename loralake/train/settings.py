@@ -43,7 +43,8 @@ class OptimizerSettings:
     weight_decay: float = 0.01
 
 
-# 除了 sample_* 和 auto_upload，键名和所在的表都和 diffusion-pipe 的配置文件一样（dataset 对应它的数据集配置）
+# 除了 attention_backend、sample_* 和 auto_upload，键名和所在的表都和 diffusion-pipe 的配置文件一样
+# （dataset 对应它的数据集配置）
 @dataclass(frozen=True)
 class TrainSettings:
     max_steps: int = 2000
@@ -57,6 +58,7 @@ class TrainSettings:
     model: ModelSettings = field(default_factory=ModelSettings)
     adapter: AdapterSettings = field(default_factory=AdapterSettings)
     optimizer: OptimizerSettings = field(default_factory=OptimizerSettings)
+    attention_backend: str = guard.FLASH_ATTENTION
     sample_count: int = 0
     sample_prompts: Prompts = ()
     sample_positive: str = "masterpiece, best quality, score_7"
@@ -141,6 +143,9 @@ def check_settings(settings: TrainSettings) -> None:
         raise SettingsError(f"uncond_fraction 应在 0～1 之间（现在是 {settings.uncond_fraction:g}）")
     if not any(_is_same_optimizer(settings.optimizer.type, name) for name in OPTIMIZERS):
         raise SettingsError(f"不支持的 optimizer.type {settings.optimizer.type}（可用: {', '.join(OPTIMIZERS)}）")
+    if settings.attention_backend not in guard.ATTENTION_BACKENDS:
+        raise SettingsError(f"不支持的 attention_backend {settings.attention_backend}"
+                            f"（可用: {', '.join(guard.ATTENTION_BACKENDS)}）")
 
 
 def _toml_value(value: TomlValue) -> str:
@@ -198,7 +203,8 @@ def _optimizer_table(settings: OptimizerSettings) -> dict[str, TomlValue]:
 
 
 def _guard_table(settings: TrainSettings) -> dict[str, TomlValue]:
-    table: dict[str, TomlValue] = {guard.CHECKPOINT_EVERY_N_STEPS: settings.save_every_n_steps}
+    table: dict[str, TomlValue] = {guard.CHECKPOINT_EVERY_N_STEPS: settings.save_every_n_steps,
+                                   guard.ATTENTION_BACKEND: settings.attention_backend}
     if settings.pauses_training_for_previews:
         table[guard.PAUSE_AFTER_SAVE_SECONDS] = PAUSE_BASE_SECONDS + PAUSE_SECONDS_PER_SAMPLE * settings.sample_count
     return table
@@ -227,6 +233,6 @@ def training_config(models: AnimaModels, settings: TrainSettings, buckets: Bucke
         "model": _model_table(models, settings.model),
         "adapter": {"type": "lora", "rank": settings.adapter.rank, "dtype": WEIGHT_DTYPE},
         "optimizer": _optimizer_table(settings.optimizer),
-        # diffusion-pipe 自己只能按 epoch 或分钟保存训练状态，按步数保存和出预览图时的暂停由 guard.py 做
+        # diffusion-pipe 自己只能按 epoch 或分钟保存训练状态，按步数保存、出预览图时的暂停和选注意力后端由 guard.py 做
         guard.CONFIG_TABLE: _guard_table(settings),
     }

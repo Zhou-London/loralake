@@ -1,5 +1,5 @@
 # syntax=docker/dockerfile:1
-# loralake 运行镜像：Ubuntu 24.04 + Python 3.12 + PyTorch 2.14.0（CUDA 13.0）+ diffusion-pipe 依赖 + llk。
+# loralake 运行镜像：Ubuntu 24.04 + Python 3.12 + PyTorch 2.14.0（CUDA 13.0）+ FlashAttention-4 + diffusion-pipe 依赖 + llk。
 # 依赖版本和 install.sh 一样按 env/constraints.txt 锁定（Python / CUDA / PyTorch 版本改的时候两边一起改）。
 # 镜像里没有 NVIDIA 驱动，由宿主机的 NVIDIA Container Toolkit 提供（驱动 580 及以上）。
 #
@@ -37,7 +37,7 @@ COPY third_party/diffusion-pipe/requirements.txt third_party/diffusion-pipe/requ
 COPY pyproject.toml ./
 RUN --mount=type=cache,target=/root/.cache/uv \
     uv pip install torch==2.14.0 torchvision==0.29.0 torchaudio==2.11.0 --index-url "$TORCH_INDEX" \
- && uv pip install -r third_party/diffusion-pipe/requirements.txt -r pyproject.toml \
+ && uv pip install -r third_party/diffusion-pipe/requirements.txt -r pyproject.toml --extra fa4 \
       nvidia-cuda-nvcc==13.0.48 \
       -c env/constraints.txt --extra-index-url "$TORCH_INDEX" --index-strategy unsafe-best-match
 

@@ -32,6 +32,7 @@ train:
     rank: 16
   dataset:
     resolutions: 768
+  attention_backend: cudnn
   sample_prompts: 1girl, solo
   sample_seeds: 1,2
 """)
@@ -40,6 +41,7 @@ train:
     assert preset.train.optimizer == OptimizerSettings(lr=2e-4)
     assert preset.train.adapter.rank == 16
     assert preset.train.dataset.resolutions == (768,)
+    assert preset.train.attention_backend == "cudnn"
     assert preset.train.sample_prompts == ("1girl, solo",)
     assert preset.train.sample_seeds == (1, 2)
 
@@ -90,8 +92,9 @@ def test_every_override_belongs_to_exactly_one_option_class_with_the_same_type()
 
 
 def test_overrides_replace_only_what_was_given() -> None:
-    overridden = PresetOverrides(rank=8, trigger="mychar", dedup=False).apply_to(Preset())
+    overridden = PresetOverrides(rank=8, trigger="mychar", dedup=False, attention_backend="fa4").apply_to(Preset())
     assert (overridden.train.adapter.rank, overridden.caption.trigger, overridden.select.dedup) == (
         8, "mychar", False)
-    assert replace(overridden.train, adapter=AdapterSettings()) == TrainSettings()
+    assert overridden.train.attention_backend == "fa4"
+    assert replace(overridden.train, adapter=AdapterSettings(), attention_backend="flash") == TrainSettings()
     assert {field.name for field in fields(Preset)} == {"source", "select", "caption", "train"}

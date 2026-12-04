@@ -47,7 +47,7 @@ llk --help
 
 ### Docker
 
-装了 Docker 的机器可以不运行 `install.sh`，直接用打包好的镜像（Ubuntu 24.04 + Python 3.12 + PyTorch 2.14.0+cu130，依赖版本同 [env/constraints.txt](env/constraints.txt)）。前提：NVIDIA 驱动 580 及以上、Docker、[NVIDIA Container Toolkit](https://docs.nvidia.com/datacenter/cloud-native/container-toolkit/latest/install-guide.html)。
+装了 Docker 的机器可以不运行 `install.sh`，直接用打包好的镜像（Ubuntu 24.04 + Python 3.12 + PyTorch 2.14.0+cu130 和 FlashAttention-4，依赖版本同 [env/constraints.txt](env/constraints.txt)）。前提：NVIDIA 驱动 580 及以上、Docker、[NVIDIA Container Toolkit](https://docs.nvidia.com/datacenter/cloud-native/container-toolkit/latest/install-guide.html)。
 
 构建并导出镜像包（构建前先 `git submodule update --init --recursive`）：
 
@@ -273,6 +273,7 @@ llk -t hatsune_miku --trigger miku --max-steps 1500 --name miku_v1
 | `--resolutions N` | 训练分辨率 | `dataset.resolutions` | 1024 |
 | `--save-every-n-steps N` | 每 N 步保存一次 LoRA 和训练状态 | `save_every_n_steps` | 200 |
 | `--activation-checkpointing` / `--no-activation-checkpointing` | 激活检查点 | `activation_checkpointing` | 开 |
+| `--attention-backend NAME` | 注意力后端：`flash`、`cudnn` 或 `fa4`（见下文） | `attention_backend` | `flash` |
 | `--auto-upload` / `--no-auto-upload` | 每次保存后自动上传训练输出（见下文） | `auto_upload` | 关 |
 | `-y` / `--yes` | 跳过确认 | | |
 
@@ -324,7 +325,7 @@ llk --resume miku_v1
 - 开始训练前会先连接 Hugging Face，检查 `HF_API_KEY`（需要 write 权限）；连不上就不开始训练，用 `--no-auto-upload` 关掉即可。
 - 上传失败（比如网络断了）只会提示，不影响训练，下次保存后会再同步一次。上一次还没传完又保存了，会等它传完再传最新的。
 - 按 Ctrl+C 中断训练时不会再上传，需要的话手动运行 `llk --upload <name>`。训练失败或 NaN 重试用完时，会把当时的结果上传上去。
-- 续训沿用开始训练时的设置，也可以用 `--auto-upload` / `--no-auto-upload` 改；这是续训时唯一能改的选项。
+- 续训沿用开始训练时的设置，也可以用 `--auto-upload` / `--no-auto-upload` 改。续训时能改的选项只有它和 `--attention-backend`。
 - 上传前会先在 `output/.hf-upload/` 下做一份快照（大文件用硬链接，基本不占空间），上传完删掉。
 
 ### 出现 NaN 时
@@ -335,13 +336,29 @@ llk --resume miku_v1
 2. 用同一个 batch（同样的噪声和 t）重放一遍前向和反向，记下最先出现非有限值的模块；
 3. 自动回退到最近一次保存的训练状态（没有的话从头开始），换一个随机种子继续，最多重试 3 次。
 
-已知的一个来源是 PyTorch 在 H100/H200/B200 上默认使用的 cuDNN 注意力后端，它的反向传播偶尔会算出 NaN（[pytorch/pytorch#196678](https://github.com/pytorch/pytorch/issues/196678)）。训练时已经把它关掉，改用 flash attention，`train.log` 开头有一行「已关闭 cuDNN 注意力后端」。
+已知的一个来源是 PyTorch 在 H100/H200/B200/B300 上默认使用的 cuDNN 注意力后端，它的反向传播偶尔会算出 NaN（[pytorch/pytorch#196678](https://github.com/pytorch/pytorch/issues/196678)）。默认的 `attention_backend: flash` 把它关掉，改用 flash attention，`train.log` 开头有一行「注意力后端: flash」。
+
+### 注意力后端：`attention_backend`
+
+Anima 的注意力都经过 PyTorch 的 `scaled_dot_product_attention`，由哪个实现来算可以在预设的 `train` 里用 `attention_backend` 选，也可以在训练或续训时加 `--attention-backend`：
+
+| 取值 | 实现 | 能用的显卡 | 说明 |
+|---|---|---|---|
+| `flash`（默认） | PyTorch 内置的 FlashAttention-2 | 都能用 | 一直在用的后端 |
+| `cudnn` | cuDNN | A100、RTX 30 及更新的显卡 | 有上面说的 NaN 梯度问题，碰上了会按「出现 NaN 时」回退重试，最多 3 次 |
+| `fa4` | [FlashAttention-4](https://github.com/Dao-AILab/flash-attention)（`flash-attn-4` 包） | 只有 H100/H200、B200/B300 | 包还是预发布版；kernel 在第一次用到时现场编译 |
+
+- 选 `cudnn` 或 `fa4` 时，加载模型之前会先只用这个后端按 DiT 自注意力的形状（bf16、没有 mask）跑一次前向和反向。这张显卡或这套版本跑不了的话，训练在最开始几秒就停下，`train.log` 里写着原因；把 `attention_backend` 改回 `flash` 即可。
+- 选中的后端排在第一位，它处理不了的调用（比如带 mask 的）由 PyTorch 按原来的顺序交给其他后端。
+- 训练中途某个后端出了问题，可以换一个后端续训：`llk --resume <name> --attention-backend flash`。`run.json` 里记的还是开始训练时的后端，以后每次续训都要带上这个参数。
+- `fa4` 需要 `flash-attn-4`。Docker 镜像里已经装了；用 `install.sh` 装的环境要自己装：`pip install -e '.[fa4]' -c env/constraints.txt`。
+- 哪个更快取决于显卡和 cuDNN 的版本，没有现成的数字，要在自己的机器上各跑几十步比 `train.log` 里的 `iter time`。
 
 诊断信息在 `output/<name>/checkpoints/nan_events/`：`.json` 是上面这些信息，`.pt` 是出问题那一步的输入和 LoRA 权重，可以拿来离线重放。`train.log` 里每一步多一行 `[loralake]`，记录 loss、梯度范数、LoRA 权重最大值、时间步和图片；开头一行是这次的随机种子，设置环境变量 `LORALAKE_SEED=<种子>` 再训练可以复现同样的随机数。
 
 ## 预设
 
-预设是数据目录的 `presets/` 下的 YAML 文件，分 `preprocess` 和 `train` 两节，只需写要改的键，没写的用内置默认。`train` 里除了 `sample_*` 和 `auto_upload`，键名和所在的表（`model`、`adapter`、`optimizer`）都和 diffusion-pipe 的配置文件一样，含义也一样；`dataset` 对应它的数据集配置文件。命令行参数优先于预设。用 `-c 预设名` 选择，例如 `presets/style.yaml` 对应 `-c style`；不加 `-c` 时用 `presets/default.yaml`。
+预设是数据目录的 `presets/` 下的 YAML 文件，分 `preprocess` 和 `train` 两节，只需写要改的键，没写的用内置默认。`train` 里除了 `attention_backend`、`sample_*` 和 `auto_upload`，键名和所在的表（`model`、`adapter`、`optimizer`）都和 diffusion-pipe 的配置文件一样，含义也一样；`dataset` 对应它的数据集配置文件。命令行参数优先于预设。用 `-c 预设名` 选择，例如 `presets/style.yaml` 对应 `-c style`；不加 `-c` 时用 `presets/default.yaml`。
 
 下面列出全部键及其内置默认值：
 
@@ -379,6 +396,7 @@ train:
     type: adamw_optimi    # 也可用 StableAdamW、AdamW8bitKahan（LoRA 权重是 bf16，只支持带 Kahan 补偿的优化器）
     lr: 2.0e-5            # Anima 作者的建议：rank 32 的 LoRA 从 2e-5 起步，再按效果增减
     weight_decay: 0.01    # 权重衰减
+  attention_backend: flash   # 注意力后端：flash、cudnn 或 fa4（见「注意力后端」）
   sample_count: 0         # 每次保存 LoRA 后用它出几张预览图，0 是不出图（见「训练中出预览图」）
   sample_prompts: []      # 预览图的正向提示词（列表），轮流使用；不写就从训练集的 caption 里固定挑几条
   sample_positive: "masterpiece, best quality, score_7"

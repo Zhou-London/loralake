@@ -1,5 +1,6 @@
 # 已验证可用的依赖版本（RTX 5090 / CUDA 13.0），install.sh 用它锁定版本。
-# 例外：PyTorch 2.14.0 这一组（torch*、triton、nvidia-*、cuda-*）是按各个包声明的依赖解析出来的，还没有在显卡上训练过。
+# 例外：PyTorch 2.14.0 这一组（torch*、triton、nvidia-*、cuda-*）和 flash-attn-4 这一组（它和 apache-tvm-ffi、
+# quack-kernels、torch-c-dlpack-ext）是按各个包声明的依赖解析出来的，还没有在显卡上训练过。
 # 在能正常训练的环境里重新生成：
 #   pip freeze --exclude-editable | grep -v ' @ ' > env/constraints.txt
 absl-py==2.5.1
@@ -11,6 +12,7 @@ annotated-doc==0.0.5
 annotated-types==0.8.0
 antlr4-python3-runtime==4.9.3
 anyio==4.16.0
+apache-tvm-ffi==0.1.16
 attrs==26.1.0
 backports.zstd==1.8.1
 av==19.0.2
@@ -32,6 +34,7 @@ distro==1.9.0
 easydict==1.13
 einops==0.8.2
 filelock==4.2.4
+flash-attn-4==4.0.0b42
 frozenlist==1.8.0
 fsspec==2026.7.0
 ftfy==6.3.1
@@ -75,6 +78,11 @@ nvidia-curand==10.4.0.35
 nvidia-cusolver==12.0.4.66
 nvidia-cusparse==12.6.3.3
 nvidia-cusparselt-cu13==0.8.1
+nvidia-cutlass-dsl==4.9.0
+nvidia-cutlass-dsl-libs-base==4.9.0
+nvidia-cutlass-dsl-libs-core==4.9.0
+nvidia-cutlass-dsl-libs-cu12==4.9.0
+nvidia-cutlass-dsl-libs-cu13==4.9.0
 nvidia-nccl-cu13==2.30.7
 nvidia-nvjitlink==13.4.92
 nvidia-nvshmem-cu13==3.4.5
@@ -107,6 +115,7 @@ Pygments==2.21.0
 python-dateutil==4.0.0
 pytorch_optimizer==4.1.0
 PyYAML==6.0.3
+quack-kernels==0.6.5
 regex==2026.9.29
 requests==2.34.2
 rich==15.0.0
@@ -123,6 +132,7 @@ termcolor==3.3.0
 tokenizers==0.23.3
 toml==0.10.2
 torch==2.14.0+cu130
+torch-c-dlpack-ext==0.1.5
 torch-optimi==0.3.3
 torchaudio==2.11.0+cu130
 torchsde==0.2.6

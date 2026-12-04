@@ -56,6 +56,7 @@ class TrainingJob:
         table.add_row("分辨率", f"{settings.dataset.resolution}"
                                 + ("，激活检查点" if settings.activation_checkpointing else "")
                                 + ("，编译" if settings.compile else ""))
+        table.add_row("注意力后端", settings.attention_backend)
         table.add_row("保存", f"每 {settings.save_every_n_steps:,} 步保存 LoRA 和训练状态（用于续训和 NaN 回退）")
         table.add_row("底模", self.models.dit.name)
         table.add_row("输出", str(self.layout.root))
@@ -128,11 +129,15 @@ def _job(layout: RunLayout, dataset_dir: Path, preset: Preset, selection: Select
     return TrainingJob(layout, dataset_dir, preset, selection, buckets, models, uploader, previewer)
 
 
-def train(dataset: str, preset: Preset, name: str | None, assume_yes: bool, config: Config) -> int:
+def _check_settings(preset: Preset) -> None:
     try:
         check_settings(preset.train)
     except SettingsError as e:
         raise CommandError(f"训练设置有误: {e}") from e
+
+
+def train(dataset: str, preset: Preset, name: str | None, assume_yes: bool, config: Config) -> int:
+    _check_settings(preset)
     models = _locate_models(config)
     dataset_dir = require_dataset(dataset, config.dataset_dir)
 
@@ -166,7 +171,7 @@ def _dataset_of_recorded_run(recorded_dataset: Path, config: Config) -> Path:
     return moved_with_the_data_root
 
 
-def resume(run: str, auto_upload: bool | None, assume_yes: bool, config: Config) -> int:
+def resume(run: str, changed_since_started: PresetOverrides, assume_yes: bool, config: Config) -> int:
     models = _locate_models(config)
     layout = _find_run(run, config.output_dir)
     if layout is None:
@@ -191,7 +196,8 @@ def resume(run: str, auto_upload: bool | None, assume_yes: bool, config: Config)
         images_when_recorded = UNKNOWN_IMAGE_COUNT if recorded.images is None else recorded.images
         raise CommandError(f"数据集与开始训练时不同（原来选用 {images_when_recorded} 张，"
                            f"现在 {len(selection.records):,} 张），无法续训")
-    preset = PresetOverrides(auto_upload=auto_upload).apply_to(recorded.preset)
+    preset = changed_since_started.apply_to(recorded.preset)
+    _check_settings(preset)
     job = _job(layout, dataset_dir, preset, selection, buckets, models, config)
     job.print_plan()
     console.print(f"从第 {state.step:,} / {preset.train.max_steps:,} 步继续")
