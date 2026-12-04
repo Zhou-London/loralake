@@ -289,7 +289,7 @@ output/<name>/
 ├── run.json                     本次用到的全部设置，续训时沿用
 ├── train.log                    diffusion-pipe 的完整输出
 ├── dataset.toml / train.toml    生成的 diffusion-pipe 配置
-└── checkpoints/                 训练状态（训练成功后删掉）、配置副本、TensorBoard 日志、NaN 诊断信息
+└── checkpoints/                 训练状态（训练成功后删掉）、配置副本、TensorBoard 日志、NaN 记录
 ```
 
 latent 和文本缓存在训练视图目录（`derived/<数据集>/anima/`）的 `cache/` 下。选中的图片、caption 和分桶都没变时，再次训练直接用缓存，不重新编码；变了的桶会重新编码（几百张图一分钟左右）。分桶变了以后原来那些桶的缓存不会再用到，下次开始训练时自动清掉（另一个训练正在用这个数据集时不清）。LLM adapter 默认不参与训练（`model.llm_adapter_lr: 0`，Anima 作者的建议，与官方示例一致）。底模、Qwen3 文本编码器和 VAE 默认在 ComfyUI 的 `models/diffusion_models`、`models/text_encoders`、`models/vae` 下查找。
@@ -324,7 +324,7 @@ llk --resume miku_v1
 
 - 开始训练前会先连接 Hugging Face，检查 `HF_API_KEY`（需要 write 权限）；连不上就不开始训练，用 `--no-auto-upload` 关掉即可。
 - 上传失败（比如网络断了）只会提示，不影响训练，下次保存后会再同步一次。上一次还没传完又保存了，会等它传完再传最新的。
-- 按 Ctrl+C 中断训练时不会再上传，需要的话手动运行 `llk --upload <name>`。训练失败或 NaN 重试用完时，会把当时的结果上传上去。
+- 按 Ctrl+C 中断训练时不会再上传，需要的话手动运行 `llk --upload <name>`。训练失败时，会把当时的结果上传上去。
 - 续训沿用开始训练时的设置，也可以用 `--auto-upload` / `--no-auto-upload` 改。续训时能改的选项只有它和 `--attention-backend`。
 - 上传前会先在 `output/.hf-upload/` 下做一份快照（大文件用硬链接，基本不占空间），上传完删掉。
 
@@ -332,9 +332,9 @@ llk --resume miku_v1
 
 偶尔某一步的计算会溢出，得到 NaN/inf 梯度；如果让它更新权重，LoRA 的全部权重都会变成 NaN，之后保存的 LoRA 画出来全黑。所以每一步在更新权重之前都会检查梯度，一旦出现 NaN/inf：
 
-1. 这一步不更新权重，训练立即停下，终端里列出出问题的步数、时间步 t、这一步用到的图片和出问题的层；
-2. 用同一个 batch（同样的噪声和 t）重放一遍前向和反向，记下最先出现非有限值的模块；
-3. 自动回退到最近一次保存的训练状态（没有的话从头开始），换一个随机种子继续，最多重试 3 次。
+- 跳过这一步的更新，训练接着跑。权重、优化器的动量都不动，也不做权重衰减；步数和学习率照常往前走，相当于这一步的 batch 没有参与训练。
+- `train.log` 里多一行 `[loralake] skipped step <步数>`，进度条上显示「NaN 跳过 N 步」，训练结束时终端里报一共跳过了多少步。
+- 连续 10 步都是 NaN/inf 时停止训练：那说明权重或设置出了问题，接着跑只是空转。这时权重还是好的，可以 `llk --resume <name>` 从最近一次保存的训练状态继续，比如换一个 `--attention-backend`。
 
 已知的一个来源是 PyTorch 在 H100/H200/B200/B300 上默认使用的 cuDNN 注意力后端，它的反向传播偶尔会算出 NaN（[pytorch/pytorch#196678](https://github.com/pytorch/pytorch/issues/196678)）。默认的 `attention_backend: flash` 把它关掉，改用 flash attention，`train.log` 开头有一行「注意力后端: flash」。
 
@@ -345,7 +345,7 @@ Anima 的注意力都经过 PyTorch 的 `scaled_dot_product_attention`，由哪�
 | 取值 | 实现 | 能用的显卡 | 说明 |
 |---|---|---|---|
 | `flash`（默认） | PyTorch 内置的 FlashAttention-2 | 都能用 | 一直在用的后端 |
-| `cudnn` | cuDNN | A100、RTX 30 及更新的显卡 | 有上面说的 NaN 梯度问题，碰上了会按「出现 NaN 时」回退重试，最多 3 次 |
+| `cudnn` | cuDNN | A100、RTX 30 及更新的显卡 | 有上面说的 NaN 梯度问题，碰上的那一步会被跳过 |
 | `fa4` | [FlashAttention-4](https://github.com/Dao-AILab/flash-attention)（`flash-attn-4` 包） | 只有 H100/H200、B200/B300 | 包还是预发布版；kernel 在第一次用到时现场编译 |
 
 - 选 `cudnn` 或 `fa4` 时，加载模型之前会先只用这个后端按 DiT 自注意力的形状（bf16、没有 mask）跑一次前向和反向。这张显卡或这套版本跑不了的话，训练在最开始几秒就停下，`train.log` 里写着原因；把 `attention_backend` 改回 `flash` 即可。
@@ -354,7 +354,7 @@ Anima 的注意力都经过 PyTorch 的 `scaled_dot_product_attention`，由哪�
 - `fa4` 需要 `flash-attn-4`。Docker 镜像里已经装了；用 `install.sh` 装的环境要自己装：`pip install -e '.[fa4]' -c env/constraints.txt`。
 - 哪个更快取决于显卡和 cuDNN 的版本，没有现成的数字，要在自己的机器上各跑几十步比 `train.log` 里的 `iter time`。
 
-诊断信息在 `output/<name>/checkpoints/nan_events/`：`.json` 是上面这些信息，`.pt` 是出问题那一步的输入和 LoRA 权重，可以拿来离线重放。`train.log` 里每一步多一行 `[loralake]`，记录 loss、梯度范数、LoRA 权重最大值、时间步和图片；开头一行是这次的随机种子，设置环境变量 `LORALAKE_SEED=<种子>` 再训练可以复现同样的随机数。
+每跳过一步，`output/<name>/checkpoints/nan_events/` 下多一个 `.json`，记着步数、时间步 t、loss、这一步用到的图片和梯度出问题的层。`train.log` 里每一步多一行 `[loralake]`，记录 loss、梯度范数、LoRA 权重最大值、时间步和图片；开头一行是这次的随机种子，设置环境变量 `LORALAKE_SEED=<种子>` 再训练可以复现同样的随机数。
 
 ## 预设
 
@@ -381,7 +381,7 @@ train:
   max_steps: 2000         # 训练的总步数，一步是一个 batch 的一次权重更新
   micro_batch_size_per_gpu: 4   # batch 大小
   warmup_steps: 0         # 开头这么多步里学习率从接近 0 线性升到 optimizer.lr（diffusion-pipe 的示例配置是 100）
-  save_every_n_steps: 200 # 每隔多少步保存 LoRA，llk 同时保存训练状态（用于 --resume 和 NaN 回退）；结束时总会保存
+  save_every_n_steps: 200 # 每隔多少步保存 LoRA，llk 同时保存训练状态（用于 --resume）；结束时总会保存
   activation_checkpointing: true   # 激活检查点，省显存
   uncond_fraction: 0      # 以空 caption 训练的比例
   compile: false          # 用 torch.compile 编译模型：第一步要多等半分钟左右，之后每步更快；结果和不编译不是逐位相同
@@ -478,7 +478,7 @@ loralake/
 │                  补标（missing_tags，用到打标模型的预测 tagger 和网络结构 tagger_model）、
 │                  选图（selection）、caption（anima）、训练视图（views）、整理页面的服务（review）和
 │                  页面本身（review_page/：每个步骤一个脚本，放在 steps/ 下）
-├── train/         -t / -r：训练过程和 NaN 重试（session）、训练输出目录里的路径（layout）、
+├── train/         -t / -r：训练过程（session）、训练输出目录里的路径（layout）、
 │                  diffusion-pipe 的进程和文件（diffpipe）、它的输出格式（logparse）、进度显示（progress）、
 │                  训练进程里的 NaN 检查（guard）、预览图（preview、sample）、分桶（buckets）、
 │                  模型查找（models）、配置生成（settings）、旧版设置的换算（legacy）

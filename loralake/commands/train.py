@@ -57,7 +57,7 @@ class TrainingJob:
                                 + ("，激活检查点" if settings.activation_checkpointing else "")
                                 + ("，编译" if settings.compile else ""))
         table.add_row("注意力后端", settings.attention_backend)
-        table.add_row("保存", f"每 {settings.save_every_n_steps:,} 步保存 LoRA 和训练状态（用于续训和 NaN 回退）")
+        table.add_row("保存", f"每 {settings.save_every_n_steps:,} 步保存 LoRA 和训练状态（用于续训）")
         table.add_row("底模", self.models.dit.name)
         table.add_row("输出", str(self.layout.root))
         if self.previewer is not None:

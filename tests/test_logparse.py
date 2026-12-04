@@ -14,6 +14,7 @@ from loralake.train.logparse import (
     StatusText,
     StepFinished,
     TqdmBar,
+    UpdateSkipped,
     parse_line,
 )
 
@@ -25,6 +26,7 @@ from loralake.train.logparse import (
      GuardStepLogged(41, "0.4321")),
     ("[loralake] step 3 loss 0.1 grad_norm 0.5 lora_max 0.2", GuardStepLogged(None, "0.5")),
     ("[loralake] paused step 2400", PausedForPreviews()),
+    ("[loralake] skipped step 1203（96/448 个 LoRA 参数的梯度不是有限值，这一步不更新权重）", UpdateSkipped(1203)),
     ("[loralake] resumed step 2400", None),
     ("Found grouped metadata cache", DatasetLoading()),
     ("caching latents: /some/dataset", EncodingStarted(Encoded.IMAGES)),

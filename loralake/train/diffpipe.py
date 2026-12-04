@@ -13,7 +13,6 @@ from pathlib import Path
 from ..core.config import REPO_ROOT
 from ..core.errors import LoralakeError
 from ..core.files import folder_size
-from ..core.jsonio import parse_json
 from . import guard
 from .buckets import BucketPlan
 from .layout import RunLayout
@@ -80,12 +79,6 @@ class TrainingState:
     step: int
 
 
-@dataclass(frozen=True)
-class NanEvent:
-    file: Path
-    report: guard.NanReport
-
-
 def _state_step(directory_name: str) -> int | None:
     match = STATE_DIR.match(Path(directory_name).name)
     return int(match[1]) if match else None
@@ -125,16 +118,6 @@ def remove_training_states(layout: RunLayout) -> None:
 
 def nan_event_files(layout: RunLayout) -> set[Path]:
     return set(layout.nan_events.glob("*.json"))
-
-
-def nan_events_since(layout: RunLayout, known_files: set[Path]) -> list[NanEvent]:
-    events = []
-    for file in sorted(nan_event_files(layout) - known_files):
-        try:
-            events.append(NanEvent(file, parse_json(file.read_text(encoding="utf-8"), guard.NanReport)))
-        except (OSError, ValueError):
-            events.append(NanEvent(file, {}))
-    return events
 
 
 def _save_label(adapter_dir_name: str) -> str:

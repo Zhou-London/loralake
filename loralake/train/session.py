@@ -1,10 +1,11 @@
+from pathlib import Path
 from typing import Protocol
 
 from rich.text import Text
 
 from ..core.console import console
 from ..core.errors import ExitCode
-from . import diffpipe
+from . import diffpipe, guard
 from .buckets import BucketPlan
 from .layout import RunLayout
 from .logparse import LogEvent
@@ -12,8 +13,6 @@ from .preview import Previewer
 from .progress import TrainingProgress
 from .settings import TrainSettings
 
-MAX_NAN_RETRIES = 3
-BACKWARD_MODULES_SHOWN = 3
 
 
 class RunUploader(Protocol):
@@ -35,28 +34,9 @@ def _print_resume_hint(layout: RunLayout, settings: TrainSettings) -> None:
         console.print(f"已保存第 {state.step:,} 步的训练状态，继续训练: [bold]llk --resume {layout.name}")
 
 
-def _print_nan_event(event: diffpipe.NanEvent) -> None:
-    report = event.report
-    console.print(f"[yellow]第 {report.get('step', '?')} 步出现 NaN/inf 梯度，已在更新权重之前停下（权重没有被破坏）")
-    if t := report.get("t"):
-        console.print(f"  时间步 t: {min(t):.3f}～{max(t):.3f}，loss {report.get('loss')}")
-    if images := report.get("images"):
-        console.print(Text(f"  图片: {', '.join(images)}"))
-    if "nonfinite_grad_params" in report:
-        layers = report.get("nonfinite_grad_layers") or []
-        where = f"，流水线第 {layers[0]}～{layers[-1]} 层" if layers else ""
-        console.print(f"  非有限梯度: {report['nonfinite_grad_params']}/{report.get('trainable_params', '?')} "
-                      f"个 LoRA 参数{where}")
-    replay = report.get("replay") or {}
-    if "error" in replay:
-        console.print(f"  [dim]重放失败: {replay['error']}")
-    elif replay:
-        verdict = "复现了" if replay.get("reproduced") else "没有复现（可能是不确定的计算）"
-        console.print(f"  用同一 batch 重放: {verdict}；最先出现非有限值的前向输出: "
-                      f"{replay.get('first_nonfinite_forward') or '无'}")
-        if backward := replay.get("nonfinite_backward_order"):
-            console.print(Text(f"  反向传播中最先出现非有限梯度的模块: {', '.join(backward[:BACKWARD_MODULES_SHOWN])}"))
-    console.print(f"[dim]  详细信息: {event.file}")
+def _print_skipped_updates(layout: RunLayout, known_before_training: set[Path]) -> None:
+    if skipped := len(diffpipe.nan_event_files(layout) - known_before_training):
+        console.print(f"[yellow]有 {skipped:,} 步出现 NaN/inf 梯度，这些步没有更新权重。记录在 {layout.nan_events}")
 
 
 def _after_each_save(layout: RunLayout, final_step: int, upload: diffpipe.SavedCallback | None,
@@ -93,31 +73,25 @@ def _run_once(layout: RunLayout, settings: TrainSettings, buckets: BucketPlan,
     return exit_code
 
 
-def _train_retrying_after_nan(layout: RunLayout, settings: TrainSettings, buckets: BucketPlan,
-                              resume_from: diffpipe.TrainingState | None, on_saved: diffpipe.SavedCallback) -> int:
+def _train(layout: RunLayout, settings: TrainSettings, buckets: BucketPlan,
+           resume_from: diffpipe.TrainingState | None, on_saved: diffpipe.SavedCallback) -> int:
+    known_before_training = diffpipe.nan_event_files(layout)
     try:
-        for attempt in range(MAX_NAN_RETRIES + 1):
-            known_events = diffpipe.nan_event_files(layout)
-            exit_code = _run_once(layout, settings, buckets, resume_from,
-                                  keep_existing_log=resume_from is not None or attempt > 0, on_saved=on_saved)
-            if not (events := diffpipe.nan_events_since(layout, known_events)):
-                break
-            _print_nan_event(events[-1])
-            if attempt == MAX_NAN_RETRIES:
-                diffpipe.collect_adapters(layout, settings.max_steps)
-                console.print(f"[red]重试 {MAX_NAN_RETRIES} 次后仍然出现 NaN，停止训练。诊断信息在 {layout.nan_events}")
-                print_loras(layout)
-                _print_resume_hint(layout, settings)
-                return ExitCode.FAILED
-            resume_from = diffpipe.latest_training_state(layout)
-            where = f"第 {resume_from.step:,} 步的训练状态" if resume_from else "开头（还没有保存训练状态）"
-            console.print(f"[yellow]回退到{where}，换一个随机种子重试（{attempt + 1}/{MAX_NAN_RETRIES}）")
+        exit_code = _run_once(layout, settings, buckets, resume_from, keep_existing_log=resume_from is not None,
+                              on_saved=on_saved)
     except KeyboardInterrupt:
         diffpipe.collect_adapters(layout, settings.max_steps)
         console.print(f"\n[yellow]训练已中断，已保存的 LoRA 在 {layout.root}")
         print_loras(layout)
         _print_resume_hint(layout, settings)
         return ExitCode.INTERRUPTED
+    _print_skipped_updates(layout, known_before_training)
+    if exit_code == guard.NAN_EXIT_CODE:
+        diffpipe.collect_adapters(layout, settings.max_steps)
+        console.print(f"[red]连续 {guard.MAX_UPDATES_SKIPPED_IN_A_ROW} 步都出现 NaN/inf 梯度，已停止训练（权重没有被破坏）")
+        print_loras(layout)
+        _print_resume_hint(layout, settings)
+        return ExitCode.FAILED
     if exit_code != ExitCode.OK:
         diffpipe.collect_adapters(layout, settings.max_steps)
         console.print(f"[red]训练失败 (exit {exit_code})，日志: {layout.log}")
@@ -150,8 +124,8 @@ def run_session(layout: RunLayout, settings: TrainSettings, buckets: BucketPlan,
     if previewer is not None:
         previewer.start()
     try:
-        exit_code = _train_retrying_after_nan(layout, settings, buckets, resume_from,
-                                              _after_each_save(layout, settings.max_steps, upload, previewer))
+        exit_code = _train(layout, settings, buckets, resume_from,
+                           _after_each_save(layout, settings.max_steps, upload, previewer))
         if previewer is not None:
             previewer.stop_notifying()  # 之后统一上传最终结果
             if exit_code == ExitCode.OK:

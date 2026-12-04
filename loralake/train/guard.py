@@ -13,7 +13,8 @@ import runpy
 import sys
 import time
 import tomllib
-from collections.abc import Callable
+from collections.abc import Callable, Iterator
+from contextlib import contextmanager
 from pathlib import Path
 from typing import TYPE_CHECKING, Final, Protocol, TypedDict, cast
 
@@ -21,7 +22,6 @@ if TYPE_CHECKING:
     import torch
     from deepspeed.runtime.engine import DeepSpeedEngine
     from torch import nn
-    from torch.utils.hooks import RemovableHandle
     from utils.dataset import PipelineDataLoader
     from utils.pipeline import ManualPipelineModule
     from utils.saver import Saver
@@ -41,6 +41,8 @@ class DiffusionPipeModel(Protocol):
 
 LOG_PREFIX = "[loralake]"
 NAN_EXIT_CODE = 86
+# 偶尔一步的梯度不是有限值，跳过这一步就行；连着这么多步都是，说明权重或设置出了问题，接着跑只是空转
+MAX_UPDATES_SKIPPED_IN_A_ROW = 10
 EVENTS_DIR = "nan_events"
 HOLD_FILE = "preview_hold"
 SEED_ENV = "LORALAKE_SEED"
@@ -64,7 +66,6 @@ ALREADY_RECORDING_INPUTS_MARK = "_loralake_guarded"
 HOLD_POLL_SECONDS = 0.2
 MAX_LISTED = 20
 MAX_REMEMBERED_BATCHES = 8
-MAX_LISTED_LAYER_OUTPUTS = 5
 UNKNOWN_IMAGE_CAPTION_EXCERPT = 30
 LAYER_INDEX = re.compile(r"^(\d+)\.")
 MAIN_PROCESS_RANK = "0"
@@ -98,16 +99,6 @@ class BatchInfo(TypedDict, total=False):
     shape: list[int]
 
 
-class ReplayReport(TypedDict, total=False):
-    error: str
-    first_nonfinite_forward: str | None
-    nonfinite_backward_order: list[str]
-    loss: float
-    reproduced: bool
-    nonfinite_grad_params: int
-    largest_layer_outputs: dict[str, float]
-
-
 class NanReport(TypedDict, total=False):
     step: int
     epoch: int | None
@@ -120,11 +111,8 @@ class NanReport(TypedDict, total=False):
     trainable_params: int
     nonfinite_grad_layers: list[int]
     nonfinite_grad_examples: list[str]
-    dump: str
     gpu: str | None
     torch: str
-    dump_error: str
-    replay: ReplayReport
 
 
 def _argument(flag: str) -> str:
@@ -160,15 +148,6 @@ def _say(message: str) -> None:
 
 def _write_json(path: Path, data: NanReport) -> None:
     path.write_text(json.dumps(data, ensure_ascii=False, indent=2, default=str), encoding="utf-8")
-
-
-def _to_cpu(value: object) -> object:
-    import torch
-    if torch.is_tensor(value):
-        return value.detach().cpu()
-    if isinstance(value, (tuple, list)):
-        return type(value)(_to_cpu(item) for item in value)
-    return value
 
 
 class BatchRecorder:
@@ -236,14 +215,15 @@ class NanGuard:
         self.recorder = recorder
         self.loss: torch.Tensor | None = None
         self.trainable: NamedParameters | None = None
+        self.updates_skipped_in_a_row = 0
 
-    def check_before_weight_update(self, engine: DeepSpeedEngine) -> None:
+    def has_finite_gradients(self, engine: DeepSpeedEngine) -> bool:
         import torch
         if self.trainable is None:
             self.trainable = [(name, p) for name, p in engine.module.named_parameters() if p.requires_grad]
         with_grad = [(name, p, grad) for name, p in self.trainable if (grad := p.grad) is not None]
         if not with_grad:
-            return
+            return True
         grad_norms = torch.stack(torch._foreach_norm([grad for _, _, grad in with_grad])).float()
         weight_max = torch.stack(
             torch._foreach_norm([p.detach() for _, p, _ in with_grad], ord=float("inf"))).float().max()
@@ -260,17 +240,18 @@ class NanGuard:
         _say(f"step {step} {epoch_text}loss {loss_value:.4g} grad_norm {grad_norm:.4g} "
              f"lora_max {weight_max_value:.4g} t {min(t):.3f}-{max(t):.3f} "
              f"images {','.join(self.recorder.image_names(info))}")
-        if not all_finite:
-            nonfinite = [with_grad[i][0] for i in torch.nonzero(~finite).flatten().tolist()]
-            self._stop_training(engine, step, loss_value, nonfinite, len(with_grad), info)
+        if all_finite:
+            self.updates_skipped_in_a_row = 0
+            return True
+        nonfinite = [with_grad[i][0] for i in torch.nonzero(~finite).flatten().tolist()]
+        self._record_skipped_update(step, loss_value, nonfinite, len(with_grad), info)
+        return False
 
-    def _stop_training(self, engine: DeepSpeedEngine, step: int, loss: float, nonfinite: list[str],
-                       trainable_count: int, info: BatchInfo) -> None:
+    def _record_skipped_update(self, step: int, loss: float, nonfinite: list[str], trainable_count: int,
+                               info: BatchInfo) -> None:
         import torch
-        self.events_dir.mkdir(parents=True, exist_ok=True)
-        stem = f"step{step:06d}-{int(time.time())}"
-        report_file = self.events_dir / f"{stem}.json"
-        dump_file = self.events_dir / f"{stem}.pt"
+        self.updates_skipped_in_a_row += 1
+        _say(f"skipped step {step}（{len(nonfinite)}/{trainable_count} 个 LoRA 参数的梯度不是有限值，这一步不更新权重）")
         report: NanReport = {
             "step": step,
             "epoch": self.recorder.current_epoch,
@@ -283,93 +264,38 @@ class NanGuard:
             "trainable_params": trainable_count,
             "nonfinite_grad_layers": sorted({int(m[1]) for name in nonfinite if (m := LAYER_INDEX.match(name))}),
             "nonfinite_grad_examples": nonfinite[:MAX_LISTED],
-            "dump": dump_file.name,
             "gpu": torch.cuda.get_device_name() if torch.cuda.is_available() else None,
             "torch": torch.__version__,
         }
-        _say(f"第 {step} 步出现非有限梯度（{len(nonfinite)}/{trainable_count} 个 LoRA 参数），不更新权重，停止训练")
-        _write_json(report_file, report)
         try:
-            self._dump_inputs_and_weights(dump_file, step, info)
-        except Exception as e:  # 诊断失败不能影响退出
-            report["dump_error"] = repr(e)
-        report["replay"] = self._replay(engine)
-        _write_json(report_file, report)
-        _say(f"诊断信息: {report_file}")
-        sys.stdout.flush()
-        sys.stderr.flush()
-        os._exit(NAN_EXIT_CODE)
+            self.events_dir.mkdir(parents=True, exist_ok=True)
+            _write_json(self.events_dir / f"step{step:06d}-{int(time.time())}.json", report)
+        except OSError as e:  # 记录写不下来不能影响训练
+            _say(f"没能写下第 {step} 步的记录: {e!r}")
+        if self.updates_skipped_in_a_row >= MAX_UPDATES_SKIPPED_IN_A_ROW:
+            _say(f"连续 {MAX_UPDATES_SKIPPED_IN_A_ROW} 步的梯度都不是有限值，停止训练")
+            sys.stdout.flush()
+            sys.stderr.flush()
+            os._exit(NAN_EXIT_CODE)
 
-    def _dump_inputs_and_weights(self, dump_file: Path, step: int, info: BatchInfo) -> None:
-        import torch
-        if self.recorder.current is None:
-            raise ValueError("没有记录到这一步的输入")
-        features, label = self.recorder.current
-        torch.save({"step": step, "seed": self.seed, "captions": info.get("captions", []),
-                    "features": _to_cpu(features), "label": _to_cpu(label),
-                    "lora": {name: p.detach().cpu() for name, p in self.trainable or []}}, dump_file)
 
-    def _replay(self, engine: DeepSpeedEngine) -> ReplayReport:
-        import torch
-        if self.recorder.current is None:
-            return {"error": "没有记录到这一步的输入"}
-        nonfinite_backward_order: list[str] = []
-        report: ReplayReport = {"first_nonfinite_forward": None, "nonfinite_backward_order": nonfinite_backward_order}
-        largest_output_of_layer: dict[str, float] = {}
-        handles: list[RemovableHandle] = []
+def _no_update(*args: object, **kwargs: object) -> None:
+    return None
 
-        def watch_gradient_of(name: str) -> Callable[[torch.Tensor], None]:
-            def hook(grad: torch.Tensor) -> None:
-                if (len(nonfinite_backward_order) < MAX_LISTED and name not in nonfinite_backward_order
-                        and not torch.isfinite(grad).all()):
-                    nonfinite_backward_order.append(name)
-            return hook
 
-        def watch_output_of(name: str) -> Callable[[nn.Module, object, object], None]:
-            is_top_level_layer = "." not in name
-
-            def hook(module: nn.Module, inputs: object, output: object) -> None:
-                outputs = [output] if torch.is_tensor(output) else (
-                    output if isinstance(output, (tuple, list)) else [])
-                for tensor in outputs:
-                    if not torch.is_tensor(tensor) or not tensor.is_floating_point():
-                        continue
-                    if report["first_nonfinite_forward"] is None and not torch.isfinite(tensor).all():
-                        report["first_nonfinite_forward"] = name
-                    if is_top_level_layer:
-                        largest_output_of_layer[name] = max(largest_output_of_layer.get(name, 0.0),
-                                                            tensor.detach().abs().max().float().item())
-                    if tensor.requires_grad:
-                        tensor.register_hook(watch_gradient_of(name))  # type: ignore[no-untyped-call]
-            return hook
-
-        try:
-            module = engine.module
-            trainable = self.trainable or []
-            for _, p in trainable:
-                p.grad = None
-            for name, submodule in module.named_modules():
-                if name:
-                    handles.append(submodule.register_forward_hook(watch_output_of(name)))
-            features, label = self.recorder.current
-            device = engine.device
-            features = tuple(x.to(device) if torch.is_tensor(x) else x for x in features)
-            label = tuple(x.to(device) if torch.is_tensor(x) else x for x in label)
-            with torch.enable_grad():
-                loss = module.loss_fn(module(features), label)
-                report["loss"] = loss.float().item()
-                loss.backward()
-            nonfinite = [name for name, p in trainable if p.grad is not None and not torch.isfinite(p.grad).all()]
-            report["reproduced"] = bool(nonfinite) or not torch.isfinite(loss).item()
-            report["nonfinite_grad_params"] = len(nonfinite)
-            largest_first = sorted(largest_output_of_layer.items(), key=lambda name_and_peak: -name_and_peak[1])
-            report["largest_layer_outputs"] = dict(largest_first[:MAX_LISTED_LAYER_OUTPUTS])
-        except Exception as e:
-            report["error"] = repr(e)
-        finally:
-            for handle in handles:
-                handle.remove()
-        return report
+@contextmanager
+def without_optimizer_update(optimizer: torch.optim.Optimizer) -> Iterator[None]:
+    # DeepSpeed 的 _take_model_step 除了更新权重，还清梯度、推进学习率和步数。只把更新权重换成什么都不做，
+    # 其余照常：优化器的动量和权重衰减都不动，这一步和别的步一样计数、保存
+    step_of_instance = vars(optimizer).get("step")  # 学习率调度器会把包装过的 step 放在实例上
+    setattr(optimizer, "step", _no_update)
+    try:
+        yield
+    finally:
+        if step_of_instance is None:
+            delattr(optimizer, "step")
+        else:
+            setattr(optimizer, "step", step_of_instance)
 
 
 def _prefer_attention_backend(backend: str) -> None:
@@ -471,8 +397,10 @@ def install(recorder: BatchRecorder, nan_guard: NanGuard, checkpoint_every_n_ste
         module_init(module, *args, loss_fn=recording_loss_fn, **kwargs)
 
     def checked_model_step(engine: DeepSpeedEngine, *args: object, **kwargs: object) -> object:
-        nan_guard.check_before_weight_update(engine)
-        return take_model_step(engine, *args, **kwargs)
+        if nan_guard.has_finite_gradients(engine):
+            return take_model_step(engine, *args, **kwargs)
+        with without_optimizer_update(engine.optimizer):
+            return take_model_step(engine, *args, **kwargs)
 
     def process_step_and_checkpoint(saver: Saver, step: int, examples: int) -> tuple[bool, bool]:
         # diffusion-pipe 每一步结束时调用：它先按 save_every_n_steps 保存 LoRA，这里接着保存训练状态。

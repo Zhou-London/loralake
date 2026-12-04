@@ -11,7 +11,7 @@ from rich.text import Text
 from .buckets import BucketPlan
 from .logparse import (CacheLengthReported, DatasetLoading, Encoded, EncodingBucket, EncodingStarted,
                        GuardStepLogged, LogEvent, PausedForPreviews, SavingLora, SavingState, StatusText,
-                       StepFinished, TqdmBar)
+                       StepFinished, TqdmBar, UpdateSkipped)
 
 STATUS_WIDTH = 50
 SCAN_LABEL_WIDTH = STATUS_WIDTH - 12
@@ -78,6 +78,7 @@ class TrainingProgress:
         self.bucket: _EncodingBucketProgress | None = None
         self.loss = ""
         self.grad_norm = ""
+        self.skipped_updates = 0
         self.epoch: int | None = None
 
     def __enter__(self) -> Self:
@@ -145,6 +146,8 @@ class TrainingProgress:
                 self.grad_norm = grad_norm
             case PausedForPreviews():
                 self._note_while_training("出预览图，训练暂停中")
+            case UpdateSkipped():
+                self.skipped_updates += 1
             case DatasetLoading():
                 # 第一次出现是扫描数据集；编码完 latent 之后 diffusion-pipe 会再读一遍缓存，那时已经在准备训练
                 images_encoded = Phase.ENCODE_IMAGES in self.done or self.current == Phase.ENCODE_IMAGES
@@ -217,6 +220,8 @@ class TrainingProgress:
             parts.append(f"loss {self.loss}")
         if self.grad_norm:
             parts.append(f"梯度 {self.grad_norm}")
+        if self.skipped_updates:
+            parts.append(f"NaN 跳过 {self.skipped_updates:,} 步")
         return " · ".join(parts)
 
     def _note_while_training(self, note: str) -> None:

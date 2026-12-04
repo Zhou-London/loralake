@@ -8,6 +8,7 @@ ANSI_ESCAPE = re.compile(r"\x1b\[[0-9;]*[A-Za-z]")
 STEP_FINISHED = re.compile(r"steps: (\d+) loss: (\S+)")
 GUARD_STEP = re.compile(re.escape(guard.LOG_PREFIX) + r" step (\d+) (?:epoch (\d+) )?.*?grad_norm (\S+)")
 GUARD_PAUSED = re.compile(re.escape(guard.LOG_PREFIX) + r" paused step (\d+)")
+GUARD_SKIPPED = re.compile(re.escape(guard.LOG_PREFIX) + r" skipped step (\d+)")
 DATASET_LOADING = re.compile(r"Grouped metadata is not cached|Found grouped metadata cache")
 ENCODING_STARTED = re.compile(r"caching (latents|text embeddings): (?![\[(])")
 ENCODING_BUCKET = re.compile(r"caching (latents|text embeddings): [\[(]([0-9.]+),(?: (\d+), (\d+),)?")
@@ -40,6 +41,11 @@ class GuardStepLogged:
 @dataclass(frozen=True)
 class PausedForPreviews:
     pass
+
+
+@dataclass(frozen=True)
+class UpdateSkipped:
+    step: int
 
 
 @dataclass(frozen=True)
@@ -87,8 +93,9 @@ class StatusText:
     text: str
 
 
-type LogEvent = (StepFinished | GuardStepLogged | PausedForPreviews | DatasetLoading | EncodingStarted
-                 | EncodingBucket | CacheLengthReported | SavingLora | SavingState | TqdmBar | StatusText)
+type LogEvent = (StepFinished | GuardStepLogged | PausedForPreviews | UpdateSkipped | DatasetLoading
+                 | EncodingStarted | EncodingBucket | CacheLengthReported | SavingLora | SavingState | TqdmBar
+                 | StatusText)
 
 
 def strip_ansi(text: str) -> str:
@@ -121,6 +128,8 @@ def parse_line(raw_line: str) -> LogEvent | None:
         return GuardStepLogged(int(match[2]) if match[2] else None, match[3])
     if GUARD_PAUSED.search(line):
         return PausedForPreviews()
+    if match := GUARD_SKIPPED.search(line):
+        return UpdateSkipped(int(match[1]))
     if DATASET_LOADING.search(line):
         return DatasetLoading()
     if match := ENCODING_STARTED.search(line):
