@@ -74,3 +74,30 @@ def test_repeats_are_written_to_the_dataset_config() -> None:
 def test_repeats_that_make_no_sense_are_rejected(dataset: DatasetSettings, complaint: str) -> None:
     with pytest.raises(SettingsError, match=complaint):
         check_settings(TrainSettings(dataset=dataset))
+
+
+def test_every_resolution_is_written_to_the_dataset_config() -> None:
+    settings = TrainSettings(dataset=DatasetSettings(resolutions=(512, 768, 1024)))
+    check_settings(settings)
+    assert "resolutions = [512, 768, 1024]\n" in dataset_config(Path("/derived/miku/anima"), settings, BUCKETS)
+
+
+@pytest.mark.parametrize(("resolutions", "complaint"), [
+    ((), "dataset.resolutions 要写 1～3 个分辨率"),
+    ((512, 640, 768, 1024), "dataset.resolutions 要写 1～3 个分辨率"),
+    ((128, 1024), "dataset.resolutions 不能小于 256（现在有 128）"),
+    ((1024, 1024), "dataset.resolutions 里的分辨率至少要相差 16（现在有 1024 和 1024）"),
+    ((1024, 512, 1030), "dataset.resolutions 里的分辨率至少要相差 16（现在有 1024 和 1030）"),
+])
+def test_resolutions_diffusion_pipe_would_refuse_or_merge_are_rejected(
+        resolutions: tuple[int, ...], complaint: str) -> None:
+    with pytest.raises(SettingsError, match=complaint):
+        check_settings(TrainSettings(dataset=DatasetSettings(resolutions=resolutions)))
+
+
+def test_the_epochs_given_to_diffusion_pipe_count_every_resolution() -> None:
+    settings = TrainSettings(max_steps=100)
+    at_one = training_config(MODELS, settings, BUCKETS, Path("dataset.toml"), Path("checkpoints"))
+    at_two = training_config(MODELS, settings, replace(BUCKETS, resolutions=(512, 1024)), Path("dataset.toml"),
+                             Path("checkpoints"))
+    assert (BUCKETS.steps_per_epoch, at_one["epochs"], at_two["epochs"]) == (2, 51, 26)

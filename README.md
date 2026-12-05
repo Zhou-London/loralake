@@ -206,14 +206,14 @@ llk --review hatsune_miku -c style --include-images solo --exclude-images lowres
 | `--dedup` / `--no-dedup` | 开启 / 关闭去重 | `preprocess.dedup` | 开 |
 | | 用不用模型补的 tag（见下文「补标」） | `preprocess.add_missing_tags` | 开 |
 | `--micro-batch-size-per-gpu N` | batch 大小，只用来算分桶，不记进 `review.json` | `train.micro_batch_size_per_gpu` | 4 |
-| | 每个 epoch 每张图用几次，同样只用来算分桶（见下文「[分桶和重复](#分桶和重复)」） | `train.dataset.num_repeats`、`train.dataset.cache_shuffle_num` | `auto`、0 |
+| | 每个 epoch 每张图用几次、有哪几个分辨率，同样只用来算分桶（见下文「[分桶和重复](#分桶和重复)」） | `train.dataset.num_repeats`、`train.dataset.cache_shuffle_num`、`train.dataset.resolutions` | `auto`、0、1024 |
 
 页面顶部按处理的顺序排着四个步骤，点一下切换。步骤名后面的红色数字是还要处理的数量（待确认的重复组、凑不满 batch 的零头），「图片」后面的数字是现在保留的张数；预设里关掉的步骤是灰的。第一次打开时停在有红色数字的那一步，之后记住上次看的步骤。快捷键标在对应的按钮上。
 
 1. **去重**：逐组比较疑似重复的图片，丢弃不要的后点「确认」（或按 Enter，方向键上下在组之间跳）。每组上方标出归到一起的原因（父子帖 / 画面几乎相同 / 画面相似），分辨率最高的一张加粗，下方列出 `textless version`、`watermark` 等有助于判断的 tag。筛选里可以切到「全部」回看确认过的组，或切到「自动去除」看哪些图被当成同一张图去掉了、留下的是哪一张。
 2. **补标**：检查模型补上的 tag（见下文「补标」）。左边按出现次数列出补上的 tag，点一个，右边就是补了这个 tag 的图片，模型把握最低的排在最前，缩略图左下角是把握的百分比。不对的按 X（或点缩略图右上角的按钮）标成「不要」，再按一次恢复；整个 tag 都不想要时点「这些都不要」。不选 tag 时显示所有补过 tag 的图片和各自补了几个。这一步只显示没丢弃的图片。
-3. **图片**：浏览全部图片，筛选全部 / 保留 / 条件外 / 丢弃 / 改过 tag。左边按出现次数列出所有图片上的 tag（帖子原有的和模型补的合在一起），点一个只看带这个 tag 的图片，再点一次或点「全部 tag」取消；列表顶部的输入框按名字筛选列表。图片上方是选图的条件（见下文「选图的条件」）；不符合条件的图片是灰的，左下角写着原因，它不参与训练，也不出现在「补标」和「分桶」里。
-4. **分桶**：按训练时的分桶列出留下的图片（见下文「[分桶和重复](#分桶和重复)」），每个桶前面画着它的形状，写着宽高比和张数。预设的 `num_repeats` 是 `auto`（默认）时不会丢图，这一步只用来看每个桶里是什么。`num_repeats` 写成固定的数、凑不满 batch 时，桶名后面画出凑不满的那个 batch：一格是一个位置，实心的是被截掉的，空心的是还差的。这时可以自己决定去掉或补上哪几张：在有零头的桶里丢弃几张，或者把筛选切到「连同丢弃的」恢复几张。每次改动后都按留下的图片重新分桶，桶的划分可能跟着变。
+3. **图片**：图片分成互不重叠的两块。左边的筛选（可选 / 保留 / 丢弃 / 改过 tag）看的是这一步可选的图片，每张要么保留要么丢弃。工具栏最右边的「已排除」单独看前面的步骤已经定下不用的图片：不符合选图条件的，和在「去重」步骤里丢掉的，缩略图左下角写着原因。左边按出现次数列出所有图片上的 tag（帖子原有的和模型补的合在一起），点一个只看带这个 tag 的图片，再点一次或点「全部 tag」取消；列表顶部的输入框按名字筛选列表。图片上方是选图的条件（见下文「选图的条件」）；已排除的图片不参与训练，也不出现在「补标」和「分桶」里。
+4. **分桶**：按训练时的分桶列出留下的图片（见下文「[分桶和重复](#分桶和重复)」），每个桶前面画着它的形状，写着宽高比和张数，右边是训练时的宽高（每个分辨率一个）。预设的 `num_repeats` 是 `auto`（默认）时不会丢图，这一步只用来看每个桶里是什么。`num_repeats` 写成固定的数、凑不满 batch 时，桶名后面画出凑不满的那个 batch：一格是一个位置，实心的是被截掉的，空心的是还差的。这时可以自己决定去掉或补上哪几张：在有零头的桶里丢弃几张，或者把筛选切到「连同丢弃的」恢复几张。每次改动后都按留下的图片重新分桶，桶的划分可能跟着变。
 
 #### 选图的条件
 
@@ -231,7 +231,13 @@ llk --review hatsune_miku -c style --include-images solo --exclude-images lowres
 
 不符合条件的图片，缩略图左下角红底写着它带的被排除的 tag，或「缺 xxx」。选中它，面板里被排除的 tag 标成红色并排在最前，删掉它（模型补的就标成「不要」）这张图就留下了；缺的 tag 以虚线的「+ tag」列在最上面，点一下补上。
 
-条件是规则，以后新下载的图片、改过 tag 的图片都会重新判断。只想按眼前这一批图挑的时候用「只留这 N 张」：选中要留的图片（比如搜索后 Ctrl+A），点面板上的「只留这 N 张」，其余还保留着的图片全部丢弃，页面底部可以撤销。这是一次性的丢弃，和按 D 一样，随时能逐张恢复。
+条件是规则，以后新下载的图片、改过 tag 的图片都会重新判断。
+
+#### 手动选图
+
+可选的图片默认全部保留，逐张按 D 丢弃不要的。想反过来「只留我选的」，点筛选右边的「反选」：保留和丢弃互换，于是全部变成丢弃，再逐张按 D 把要的恢复回来。「反选」只动可选的图片，已排除的不受影响；在列表里选了 tag 或搜索框里有内容时，只反选符合的那些（按钮上的数字就是会被反选的张数）。页面底部可以撤销。旁边的「重置」把这些图片里丢弃的全部恢复，回到全部保留的状态，后面的数字是会恢复的张数。
+
+在「去重」步骤里丢弃的图片记为重复，归在「已排除」里；在那里按 D 可以恢复。在其他步骤丢弃的都是手动丢弃。以前整理过的数据集没有记原因，已丢弃并且属于某个疑似重复组的图片算作重复。
 
 四个步骤共用下面这些操作：
 
@@ -303,7 +309,7 @@ llk -t hatsune_miku --trigger miku --max-steps 1500 --name miku_v1
 | `--lr X` | 学习率 | `optimizer.lr` | 2e-5 |
 | `--max-steps N` | 训练的总步数（一步是一个 batch 的一次权重更新） | `max_steps` | 2000 |
 | `--micro-batch-size-per-gpu N` | batch 大小 | `micro_batch_size_per_gpu` | 4 |
-| `--resolutions N` | 训练分辨率 | `dataset.resolutions` | 1024 |
+| `--resolutions N[,N...]` | 训练分辨率，逗号分隔（如 `768,1024`）；写几个，每个 epoch 就按每个分辨率把所有图各过一遍（见下文「[分桶和重复](#分桶和重复)」） | `dataset.resolutions` | 1024 |
 | `--save-every-n-steps N` | 每 N 步保存一次 LoRA 和训练状态 | `save_every_n_steps` | 200 |
 | `--activation-checkpointing` / `--no-activation-checkpointing` | 激活检查点 | `activation_checkpointing` | 开 |
 | `--attention-backend NAME` | 注意力后端：`flash`、`cudnn` 或 `fa4`（见下文） | `attention_backend` | `flash` |
@@ -319,13 +325,14 @@ output/<name>/
 ├── <name>.safetensors           练完全部步数的 LoRA（本身就是 ComfyUI 格式）
 ├── <name>-<步数>.safetensors    中间各次保存的 LoRA，训练中每保存一次就多一个
 ├── samples/                     各次保存的 LoRA 出的预览图（`sample_count` 大于 0 时才有）
+├── stats.csv / loss.png         每一步的统计和画出来的曲线，每次保存时更新（见下文「[训练统计和曲线](#训练统计和曲线visual)」）
 ├── run.json                     本次用到的全部设置，续训时沿用
 ├── train.log                    diffusion-pipe 的完整输出
 ├── dataset.toml / train.toml    生成的 diffusion-pipe 配置
 └── checkpoints/                 训练状态（训练成功后删掉）、配置副本、TensorBoard 日志、NaN 记录
 ```
 
-latent 和文本缓存在训练视图目录（`derived/<数据集>/anima/`）的 `cache/` 下。选中的图片、caption 和分桶都没变时，再次训练直接用缓存，不重新编码；变了的桶会重新编码（几百张图一分钟左右）。分桶变了以后原来那些桶的缓存不会再用到，下次开始训练时自动清掉（另一个训练正在用这个数据集时不清）。LLM adapter 默认不参与训练（`model.llm_adapter_lr: 0`，Anima 作者的建议，与官方示例一致）。底模、Qwen3 文本编码器和 VAE 默认在 ComfyUI 的 `models/diffusion_models`、`models/text_encoders`、`models/vae` 下查找。
+latent 和文本缓存在训练视图目录（`derived/<数据集>/anima/`）的 `cache/` 下。选中的图片、caption 和分桶都没变时，再次训练直接用缓存，不重新编码；变了的桶会重新编码（几百张图一分钟左右）。latent 每个分辨率各存一份，文本缓存各分辨率共用，所以加一个分辨率只多编码这一份 latent。分桶或分辨率变了以后不再用到的缓存，下次开始训练时自动清掉（另一个训练正在用这个数据集时不清）。LLM adapter 默认不参与训练（`model.llm_adapter_lr: 0`，Anima 作者的建议，与官方示例一致）。底模、Qwen3 文本编码器和 VAE 默认在 ComfyUI 的 `models/diffusion_models`、`models/text_encoders`、`models/vae` 下查找。
 
 ### 分桶和重复
 
@@ -343,6 +350,7 @@ diffusion-pipe 按宽高比分桶，同一个桶里的图片才能组成 batch�
 - **乘积是 1 时**（`num_repeats: 1`、不打乱），零头是固定的同一批图，整个训练都用不上；乘积大于 1 但不是 batch 的倍数时，零头是有几张图每个 epoch 少用几次。
 - **不足一个 batch 的桶**在不丢图时会让同一张图在一个 batch 里出现多次，所以分桶时把这样的桶和丢图算成一样的代价，尽量并到相邻的桶里。
 - **`cache_shuffle_num` 打乱的是整条 caption**，触发词、画师、角色这些也不再固定在前面；每种顺序各编码一次文本，改它会让 latent 和文本缓存重新生成。`num_repeats` 不影响缓存。
+- **多个分辨率**：`resolutions` 写了几个，每个桶在每个分辨率下就各有一份，每份都是这个桶的全部图片，各自截到 batch 的整数倍，一个 batch 里的图分辨率相同。每个 epoch 每张图的次数因此再乘上分辨率的个数，一个 epoch 的步数也成倍增加；`num_repeats: auto` 的取值不变。最多写 3 个（diffusion-pipe 的上限），彼此至少差 16。每份的宽高是「面积等于分辨率的平方、两边取 16 的倍数」，比如 2:3 的桶在 1024 下是 832×1248，在 512 下是 416×624。
 - **epoch 变长**：diffusion-pipe 的一个 epoch 是把每张图用完上面的次数，步数相应变多。llk 按 `max_steps` 训练，开始前显示的「每张图约用多少次」已经换算过。
 
 `--review` 页面的「分桶」步骤按同样的规则实时显示每个桶；有零头时可以在那里自己决定去掉或补上哪几张，训练开始前也会提示。这两个键成为设置之前开始的训练，续训时仍按 `num_repeats: 1` 跑。
@@ -355,6 +363,27 @@ llk --resume miku_v1
 
 训练中每次保存的 LoRA 会马上放到 `output/<name>/`，不用等训练结束就能拿去试；可以随时按 Ctrl+C 中断。训练状态（优化器、数据进度）和 LoRA 一起每 `save_every_n_steps` 步保存一次，只保留最新一份；中断后用 `--resume <name>` 从最近一次保存的状态继续，最多重练这么多步。续训沿用 `run.json` 里的全部设置，不能再改 `--max-steps`、`--lr` 等选项；数据集、筛选结果或底模和开始时不同则拒绝续训。训练成功结束后会删掉训练状态。
 
+### 训练统计和曲线：`visual`
+
+进度条上的 loss 是最近若干步的平均，写成「近 N 步 loss」。单步的 loss 主要随这一步抽到的时间步（噪声强度）跳动，相差几倍都正常，平均之后才看得出走向。
+
+每次保存 LoRA 时，llk 把到这一步为止的统计写到 `output/<name>/` 下，训练结束、中断或失败时再写一次；开了 `auto_upload` 时和 LoRA 一起上传：
+
+- `stats.csv`：一步一行，列是 `step` 和训练时记录的各个指标：`epoch`、`loss`、`grad_norm`（梯度范数）、`skipped`（1 表示这一步梯度出现 NaN/inf、没有更新权重）。想换一种平滑方式或者和别的训练对比，用这份数据自己画。
+- `loss.png`：浅色是每一步的 loss，深色是近 N 步的平均，N 写在图例里。整条曲线都按画图时的 N 平均，最右端就是进度条上的数；所以后面保存的图里，前面那段曲线会比当时画的更平。纵轴只包住单步值中间 90% 的范围，跳得更高或更低的画到图框为止。
+
+画哪些图、怎么平均，在预设的 `visual` 一节里设：
+
+| 键 | 作用 | 内置默认 |
+|---|---|---|
+| `charts` | 画哪些指标，每个指标一张 `<指标>.png`；`stats.csv` 里除 `step` 以外的列都可以写，如 `[loss, grad_norm]`；写 `[]` 就只存 `stats.csv` | `[loss]` |
+| `average_fraction` | 平均的窗口 N 占已记录步数的比例（0～1）。调大更平，调小反应更快 | 0.1 |
+| `average_min_steps` | N 最少是多少步；上一项写 0 时就是固定取这么多步 | 10 |
+
+按默认值，练到 200 步时 N 是 20，练到 2,000 步时是 200，训练越长曲线越平。这一节只影响进度条和图，不影响训练和 `stats.csv`；和其他设置一样记在 `run.json` 里，续训时沿用。
+
+续训时接着保存点之前的记录往下记，曲线是连续的；有这个功能之前开始的训练，续训后的曲线从续训那一步开始。loss 降不降只说明训练有没有出问题，画得好不好还是要看预览图。
+
 ### 训练中出预览图：`sample_count`
 
 在预设的 `train` 里把 `sample_count` 设成大于 0 的数，每次保存 LoRA 后 llk 会另起一个进程，用刚保存的 LoRA 出这么多张图，放在 `output/<name>/samples/` 下，文件名是 `<LoRA 文件名>-<序号>.png`（如 `miku_v1-000400-1.png`）；练完后的最终 LoRA 也会出一组。开了 `auto_upload` 时图出完会一并上传。
@@ -362,7 +391,7 @@ llk --resume miku_v1
 - 出图用的是 diffusion-pipe 自带的 ComfyUI，采样器 er_sde、`sample_steps` 步、CFG `sample_cfg`，和在 ComfyUI 里用同样参数出的图一致。
 - 正向提示词写在 `sample_prompts` 里，轮流使用；不写就从训练集的 caption 里固定挑几条。`sample_positive` 是加在每条正向提示词前面的共用部分，用来放质量词。负向提示词写在 `sample_negative` 里，所有图共用，默认是 Anima 模型卡推荐的那一条。这两项留空就是不用。
 - 每张图的种子写在 `sample_seeds` 里（如 `[1, 2, 3, 4]`，个数要和 `sample_count` 一样），不写就是 1, 2, 3, ...。提示词和种子在各次保存之间不变，可以直接对比不同步数的效果。
-- 图的宽高取训练集里图片最多的那个宽高比，面积和训练分辨率一样。
+- 图的宽高取训练集里图片最多的那个宽高比，面积和训练分辨率一样；写了多个分辨率时按最大的那个。
 - `sample_pause`（默认开）：出图时训练停在两步之间等着，并把缓存的显存让出来，这次保存的图出完再继续，出图和训练不抢显存。关掉就是两边同时进行，会多占一份底模的显存、互相拖慢。
 - 显存不够等原因出图失败时只提示，不影响训练，日志在 `samples/sample.log`；训练最多等「120 秒 + 每张图 60 秒」，超时就自己继续。
 - `sample_preload`（默认开）：训练一开始就把出图用的底模、文本编码器和 VAE 加载好并一直留着，每次保存不用重新加载（实测每次省下约 20 秒）。模型常驻内存（约 6 GB），只在出图的那一会儿占显存，出完就退回内存，把显存让给训练。内存紧张（比如 Colab）时可以关掉，改成每次出图临时加载、出完释放。
@@ -407,7 +436,7 @@ Anima 的注意力都经过 PyTorch 的 `scaled_dot_product_attention`，由哪�
 
 ## 预设
 
-预设是数据目录的 `presets/` 下的 YAML 文件，分 `preprocess` 和 `train` 两节，只需写要改的键，没写的用内置默认。`train` 里除了 `attention_backend`、`sample_*` 和 `auto_upload`，键名和所在的表（`model`、`adapter`、`optimizer`）都和 diffusion-pipe 的配置文件一样，含义也一样；`dataset` 对应它的数据集配置文件，其中 `num_repeats` 和 `cache_shuffle_num` 多一个取值 `auto`。命令行参数优先于预设。用 `-c 预设名` 选择，例如 `presets/style.yaml` 对应 `-c style`；不加 `-c` 时用 `presets/default.yaml`。
+预设是数据目录的 `presets/` 下的 YAML 文件，分 `preprocess`、`train` 和 `visual` 三节，只需写要改的键，没写的用内置默认。`train` 里除了 `attention_backend`、`sample_*` 和 `auto_upload`，键名和所在的表（`model`、`adapter`、`optimizer`）都和 diffusion-pipe 的配置文件一样，含义也一样；`dataset` 对应它的数据集配置文件，其中 `num_repeats` 和 `cache_shuffle_num` 多一个取值 `auto`。命令行参数优先于预设。用 `-c 预设名` 选择，例如 `presets/style.yaml` 对应 `-c style`；不加 `-c` 时用 `presets/default.yaml`。
 
 下面列出全部键及其内置默认值：
 
@@ -438,7 +467,7 @@ train:
   uncond_fraction: 0      # 以空 caption 训练的比例
   compile: false          # 用 torch.compile 编译模型：第一步要多等半分钟左右，之后每步更快；结果和不编译不是逐位相同
   dataset:
-    resolutions: [1024]   # 训练分辨率，只支持写一个
+    resolutions: [1024]   # 训练分辨率，可以写 1～3 个（如 [768, 1024]），每个 epoch 按每个分辨率把所有图各过一遍
     num_repeats: auto     # 每个 epoch 每张图用几次；auto 取让每个桶都凑满 batch 的值（见「分桶和重复」）
     cache_shuffle_num: 0  # 每张图生成几种打乱 tag 顺序的 caption，0 是不打乱，auto 等于 batch 大小
   model:
@@ -463,6 +492,11 @@ train:
   sample_preload: true    # 训练一开始就加载好出图用的模型并一直留着；关掉就是每次出图临时加载、出完释放
   sample_pause: true      # 出图时暂停训练，图出完再继续；关掉就是出图和训练同时进行
   auto_upload: false      # 每次保存后在后台把训练输出上传到 HF_REPO（见「训练时自动上传」）
+
+visual:                   # 训练统计画成什么图（见「训练统计和曲线」）
+  charts: [loss]          # 每次保存时画哪些指标，可以写 loss、grad_norm、epoch、skipped
+  average_fraction: 0.1   # 进度条和图上的平均取最近多少步：已记录步数的这么一部分
+  average_min_steps: 10   # 这个平均最少取多少步；上一项写 0 时就是固定取这么多步
 ```
 
 仓库自带的 [presets/default.yaml](presets/default.yaml) 改了其中几项（学习率 4e-5、每 100 步保存一次、排除 AI 图和低质量图、caption 不含评级 / 年份 / 画师）。不加 `-c` 时用的是它，而不是上面的内置默认，可以按自己的需要修改。
@@ -534,13 +568,16 @@ loralake/
 │                  页面本身（review_page/：每个步骤一个脚本，放在 steps/ 下）
 ├── train/         -t / -r：训练过程（session）、训练输出目录里的路径（layout）、
 │                  diffusion-pipe 的进程和文件（diffpipe）、它的输出格式（logparse）、进度显示（progress）、
+│                  从日志里取出每一步的指标（metrics）、
 │                  训练进程里的 NaN 检查（guard）、预览图（preview、sample）、
 │                  模型查找（models）、配置生成（settings）、旧版设置的换算（legacy）
-└── transfer/      打包和解压（archive）、Hugging Face 仓库（hub）、训练中自动上传（auto_upload）
+├── transfer/      打包和解压（archive）、Hugging Face 仓库（hub）、训练中自动上传（auto_upload）
+└── visual/        统计和画图，不依赖训练：一步一行的指标表和滑动平均（stats）、
+                   图表（charts，一种图一个类）、预设的 visual 一节（settings）
 tests/             单元测试，几秒钟跑完，不需要显卡和网络
 ```
 
-依赖只有一个方向：`core` ← `download` / `preprocess` / `train` / `transfer` ← `presets` ← `manifest` ← `commands` ← `cli`，中间四个包互不依赖（`tests/test_layering.py` 会检查）。这四个包只做事和抛出错误（都继承 `core.errors.LoralakeError`），不决定退出码；提示、确认和退出码都在 `commands/` 和 `cli.py`。
+依赖只有一个方向：`core` ← `visual` ← `download` / `preprocess` / `train` / `transfer` ← `presets` ← `manifest` ← `commands` ← `cli`，中间四个包互不依赖（`tests/test_layering.py` 会检查）。这四个包只做事和抛出错误（都继承 `core.errors.LoralakeError`），不决定退出码；提示、确认和退出码都在 `commands/` 和 `cli.py`。
 
 diffusion-pipe 作为子模块放在 `third_party/`，不修改它的文件：`train/guard.py` 在训练进程启动时挂上检查，`train/logparse.py` 里的正则是 llk 依赖的全部 diffusion-pipe 输出格式，升级子模块后训练进度显示不对时先看这里。
 

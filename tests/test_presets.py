@@ -7,6 +7,7 @@ import pytest
 from loralake.preprocess.anima import AnimaCaptionOptions
 from loralake.preprocess.curation import SelectOptions
 from loralake.presets import COERCION_OF_FIELD_TYPE, Preset, PresetError, PresetOverrides, load_preset
+from loralake.visual.settings import VisualSettings
 from loralake.train.settings import (AdapterSettings, DatasetSettings, ModelSettings, OptimizerSettings,
                                      TrainSettings)
 
@@ -48,6 +49,21 @@ train:
     assert preset.train.attention_backend == "cudnn"
     assert preset.train.sample_prompts == ("1girl, solo",)
     assert preset.train.sample_seeds == (1, 2)
+
+
+def test_several_resolutions_can_be_written_in_a_preset_or_given_on_the_command_line(tmp_path: Path) -> None:
+    preset = _preset(tmp_path, "train:\n  dataset:\n    resolutions: [512, 768, 1024]\n")
+    assert preset.train.dataset.resolutions == (512, 768, 1024)
+    assert PresetOverrides(resolutions=(640, 1024)).apply_to(preset).train.dataset.resolutions == (640, 1024)
+
+
+def test_charts_and_their_averaging_are_set_in_a_section_of_their_own(tmp_path: Path) -> None:
+    preset = _preset(tmp_path, "visual:\n  charts: [loss, grad_norm]\n  average_fraction: 0.05\n"
+                               "  average_min_steps: 50\n")
+    assert preset.visual == VisualSettings(charts=("loss", "grad_norm"), average_fraction=0.05, average_min_steps=50)
+    assert _preset(tmp_path, "train:\n  max_steps: 10\n").visual == VisualSettings()
+    with pytest.raises(PresetError, match="visual 中有未知的键 loss_average_fraction"):
+        _preset(tmp_path, "visual:\n  loss_average_fraction: 0.05\n")
 
 
 def test_unwritten_keys_keep_their_defaults(tmp_path: Path) -> None:
@@ -103,4 +119,5 @@ def test_overrides_replace_only_what_was_given() -> None:
         8, "mychar", False)
     assert overridden.train.attention_backend == "fa4"
     assert replace(overridden.train, adapter=AdapterSettings(), attention_backend="flash") == TrainSettings()
-    assert {field.name for field in fields(Preset)} == {"source", "select", "caption", "train"}
+    assert overridden.visual == VisualSettings()
+    assert {field.name for field in fields(Preset)} == {"source", "select", "caption", "train", "visual"}

@@ -24,6 +24,7 @@ class SelectionJson(TypedDict):
 
 class ReviewJson(TypedDict, total=False):
     dropped: list[str]
+    dropped_as_duplicates: list[str]
     reviewed: list[list[str]]
     tags: dict[str, TagsByCategory]
     rejected_tags: dict[str, list[str]]
@@ -75,6 +76,10 @@ class SelectOptions:
 @dataclass
 class Curation:
     dropped_keys: set[str] = field(default_factory=set)
+    # dropped_keys 里在「去重」步骤丢掉的；页面把它们算作已排除，「反选」不动它们
+    dropped_as_duplicates: set[str] = field(default_factory=set)
+    # 以前的 review.json 没记丢弃的原因，这时是 False，由 --review 按疑似重复的分组补上
+    knows_why_dropped: bool = field(default=True, compare=False)
     confirmed_pairs: set[KeyPair] = field(default_factory=set)
     edited_tags: dict[str, TagsByCategory] = field(default_factory=dict)
     rejected_tags: dict[str, set[str]] = field(default_factory=dict)
@@ -90,6 +95,8 @@ class Curation:
         data = parse_json(existing.read_text(encoding="utf-8"), ReviewJson)
         reviewed_with = data.get("selection")
         return cls(dropped_keys=set(data.get("dropped", [])),
+                   dropped_as_duplicates=set(data.get("dropped_as_duplicates", [])),
+                   knows_why_dropped="dropped_as_duplicates" in data,
                    confirmed_pairs={ordered_pair(a, b) for a, b in data.get("reviewed", [])},
                    edited_tags={key: normalize_tags(tags) for key, tags in data.get("tags", {}).items()},
                    rejected_tags={key: set(tags) for key, tags in data.get("rejected_tags", {}).items()},
@@ -97,6 +104,7 @@ class Curation:
 
     def save(self, dataset_dir: Path) -> None:
         data: ReviewJson = {"dropped": sorted(self.dropped_keys),
+                            "dropped_as_duplicates": sorted(self.dropped_as_duplicates),
                             "reviewed": sorted([a, b] for a, b in self.confirmed_pairs),
                             "tags": dict(sorted(self.edited_tags.items())),
                             "rejected_tags": {key: sorted(tags) for key, tags in sorted(self.rejected_tags.items())}}
@@ -104,6 +112,15 @@ class Curation:
             data["selection"] = self.reviewed_with.to_json()
         write_text_atomically(dataset_dir / REVIEW_FILE, json.dumps(data, ensure_ascii=False, indent=1) + "\n")
         (dataset_dir / LEGACY_REVIEW_FILE).unlink(missing_ok=True)
+
+    def drop(self, keys: set[str], as_duplicates: bool) -> None:
+        self.dropped_keys |= keys
+        if as_duplicates:
+            self.dropped_as_duplicates |= keys
+
+    def restore(self, keys: set[str]) -> None:
+        self.dropped_keys -= keys
+        self.dropped_as_duplicates -= keys
 
     def with_edited_tags(self, record: Record) -> Record:
         tags = self.edited_tags.get(record.key)

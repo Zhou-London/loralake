@@ -6,6 +6,7 @@ import pytest
 PACKAGE = Path(__file__).resolve().parents[1] / "loralake"
 LAYERS_FROM_THE_BOTTOM = (
     {"core"},
+    {"visual"},
     {"download", "preprocess", "train", "transfer"},
     {"presets"},
     {"manifest"},

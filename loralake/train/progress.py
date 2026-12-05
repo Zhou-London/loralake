@@ -9,9 +9,12 @@ from rich.progress import (BarColumn, Progress, ProgressColumn, SpinnerColumn, T
 from rich.text import Text
 
 from ..core.buckets import BucketPlan
+from ..visual.settings import VisualSettings
+from ..visual.stats import StepStats
 from .logparse import (CacheLengthReported, DatasetLoading, Encoded, EncodingBucket, EncodingStarted,
                        GuardStepLogged, LogEvent, PausedForPreviews, SavingLora, SavingState, StatusText,
                        StepFinished, TqdmBar, UpdateSkipped)
+from .metrics import LOSS
 
 STATUS_WIDTH = 50
 SCAN_LABEL_WIDTH = STATUS_WIDTH - 12
@@ -55,9 +58,11 @@ class _EncodingBucketProgress:
 
 
 class TrainingProgress:
-    def __init__(self, console: Console, buckets: BucketPlan, total_steps: int, resume_step: int = 0,
-                 captions_of_each_image: int = 1) -> None:
+    def __init__(self, console: Console, buckets: BucketPlan, total_steps: int, stats: StepStats,
+                 visual: VisualSettings, resume_step: int = 0, captions_of_each_image: int = 1) -> None:
         self.total_steps = total_steps
+        self.stats = stats
+        self.visual = visual
         self.captions_of_each_image = captions_of_each_image
         self.resume_step = resume_step
         self.images = sum(buckets.images)
@@ -78,7 +83,6 @@ class TrainingProgress:
         self.done: set[Phase] = set()
         self.images_in_finished_buckets = 0
         self.bucket: _EncodingBucketProgress | None = None
-        self.loss = ""
         self.grad_norm = ""
         self.skipped_updates = 0
         self.epoch: int | None = None
@@ -141,8 +145,8 @@ class TrainingProgress:
 
     def handle(self, event: LogEvent | None) -> None:
         match event:
-            case StepFinished(step, loss):
-                self._on_step(step, loss)
+            case StepFinished(step):
+                self._on_step(step)
             case GuardStepLogged(epoch, grad_norm):
                 self.epoch = self.epoch if epoch is None else epoch
                 self.grad_norm = grad_norm
@@ -209,9 +213,8 @@ class TrainingProgress:
             label = (bar.label or UNLABELLED_SCAN_BAR)[:SCAN_LABEL_WIDTH]
             self.progress.update(self.tasks[Phase.SCAN], status=f"{label} {bar.done:,}/{bar.total:,}")
 
-    def _on_step(self, step: int, loss: str) -> None:
+    def _on_step(self, step: int) -> None:
         self._start(Phase.TRAIN)
-        self.loss = loss
         self.progress.update(self.tasks[Phase.TRAIN], completed=step, count=self._steps_text(step),
                              status=self._training_status())
 
@@ -219,8 +222,9 @@ class TrainingProgress:
         parts = []
         if self.epoch is not None:
             parts.append(f"epoch {self.epoch}")
-        if self.loss:
-            parts.append(f"loss {self.loss}")
+        averaged_steps = self.visual.averaged_steps(len(self.stats))
+        if (loss := self.stats.recent_mean(LOSS, averaged_steps)) is not None:
+            parts.append(f"近 {averaged_steps:,} 步 loss {loss:.4f}")
         if self.grad_norm:
             parts.append(f"梯度 {self.grad_norm}")
         if self.skipped_updates:

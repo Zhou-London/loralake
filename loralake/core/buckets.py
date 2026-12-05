@@ -1,3 +1,4 @@
+import math
 import warnings
 from collections import Counter
 from collections.abc import Iterable, Sequence
@@ -12,8 +13,24 @@ from PIL import Image
 MAX_BUCKETS = 9
 MAX_CANDIDATES = 256
 MIN_COST_IMPROVEMENT = 1e-9
+DEFAULT_RESOLUTIONS = (1024,)
+# diffusion-pipe 把桶的宽高比取到三位小数，把桶的宽高取到 16 的整数倍（Anima 的 pixels_round_to_multiple）
+ASPECT_RATIO_DIGITS = 3
+SIZE_MULTIPLE = 16
 
 type Centers = tuple[int, ...]
+type ImageSize = tuple[int, int]
+
+
+def _to_size_multiple(length: float) -> int:
+    return int(round(length / SIZE_MULTIPLE) * SIZE_MULTIPLE)
+
+
+def bucket_size(aspect_ratio: float, resolution: int) -> ImageSize:
+    # 照搬 diffusion-pipe 的 ARBucketDataset.cache_latents：面积是 resolution²，latent 缓存的目录名里带着算出来的宽高
+    area = resolution**2
+    width = math.sqrt(area * round(aspect_ratio, ASPECT_RATIO_DIGITS))
+    return _to_size_multiple(width), _to_size_multiple(area / width)
 
 
 @dataclass(frozen=True)
@@ -21,15 +38,26 @@ class BucketPlan:
     aspect_ratios: tuple[float, ...]
     images: tuple[int, ...]
     batch_size: int
-    # 每个 epoch 里凑不满 batch、被 diffusion-pipe 截掉的使用次数。每张图只用一次时就是用不上的张数
+    # 每个 epoch 里凑不满 batch、被 diffusion-pipe 截掉的使用次数，各分辨率合计。
+    # 只有一个分辨率、每张图只用一次时就是用不上的张数
     dropped: int
     mean_crop: float
-    # 每个 epoch 每张图用几次：num_repeats × cache_shuffle_num
+    # 每个 epoch 每张图在一个分辨率下用几次：num_repeats × cache_shuffle_num
     uses_of_each_image: int = 1
+    # diffusion-pipe 在每个分辨率下把所有图各过一遍，每个分辨率的每个桶单独截到 batch 的整数倍
+    resolutions: tuple[int, ...] = DEFAULT_RESOLUTIONS
 
     @property
     def steps_per_epoch(self) -> int:
-        return sum(count * self.uses_of_each_image // self.batch_size for count in self.images)
+        in_one_resolution = sum(count * self.uses_of_each_image // self.batch_size for count in self.images)
+        return in_one_resolution * len(self.resolutions)
+
+    @property
+    def uses_of_each_image_in_an_epoch(self) -> int:
+        return self.uses_of_each_image * len(self.resolutions)
+
+    def sizes_of(self, aspect_ratio: float) -> list[ImageSize]:
+        return [bucket_size(aspect_ratio, resolution) for resolution in self.resolutions]
 
     @property
     def buckets_smaller_than_a_batch(self) -> int:
@@ -126,11 +154,11 @@ class _Search:
 
 
 def plan_buckets(aspect_ratios: Iterable[float], batch_size: int, uses_of_each_image: int = 1,
-                 max_buckets: int = MAX_BUCKETS) -> BucketPlan:
+                 resolutions: tuple[int, ...] = DEFAULT_RESOLUTIONS, max_buckets: int = MAX_BUCKETS) -> BucketPlan:
     aspect_ratios = list(aspect_ratios)
     if not aspect_ratios:
         return BucketPlan(aspect_ratios=(), images=(), batch_size=batch_size, dropped=0, mean_crop=0.0,
-                          uses_of_each_image=uses_of_each_image)
+                          uses_of_each_image=uses_of_each_image, resolutions=resolutions)
     search = _Search(aspect_ratios, batch_size, uses_of_each_image)
     refined = [search.refine(search.evenly_spread(buckets))
                for buckets in range(1, min(max_buckets, len(search.ratios)) + 1)]
@@ -141,7 +169,8 @@ def plan_buckets(aspect_ratios: Iterable[float], batch_size: int, uses_of_each_i
         aspect_ratios=tuple(float(search.ratios[index]) for index, is_used in zip(best, used) if is_used),
         images=tuple(int(count) for count in assignment.images_per_bucket[used]),
         batch_size=batch_size,
-        dropped=assignment.dropped,
+        dropped=assignment.dropped * len(resolutions),
         mean_crop=assignment.cropped_images / int(search.counts.sum()),
         uses_of_each_image=uses_of_each_image,
+        resolutions=resolutions,
     )

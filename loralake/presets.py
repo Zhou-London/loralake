@@ -13,6 +13,7 @@ from .preprocess.tags import TagSet, canonical_tags
 from .train.legacy import epoch_settings_in, renamed_settings_in, without_removed_settings
 from .train.settings import (AUTO, AdapterSettings, CountOrAuto, DatasetSettings, ModelSettings, OptimizerSettings,
                              Prompts, TrainSettings)
+from .visual.settings import VisualSettings
 
 if TYPE_CHECKING:
     from _typeshed import DataclassInstance
@@ -22,7 +23,8 @@ DEFAULT_PRESET = "default"
 PRESET_SUFFIXES = (".yaml", ".yml")
 PREPROCESS_SECTION = "preprocess"
 TRAIN_SECTION = "train"
-SECTIONS = (PREPROCESS_SECTION, TRAIN_SECTION)
+VISUAL_SECTION = "visual"
+SECTIONS = (PREPROCESS_SECTION, TRAIN_SECTION, VISUAL_SECTION)
 PREPROCESS_SETTINGS_NO_LONGER_USED = frozenset({"dedup_threshold"})
 
 type Values = Mapping[str, object]
@@ -39,6 +41,7 @@ class Preset:
     select: SelectOptions = field(default_factory=SelectOptions)
     caption: AnimaCaptionOptions = field(default_factory=AnimaCaptionOptions)
     train: TrainSettings = field(default_factory=TrainSettings)
+    visual: VisualSettings = field(default_factory=VisualSettings)
 
 
 def _field_names(options: "DataclassInstance") -> set[str]:
@@ -243,7 +246,9 @@ def _parse_train(values: Values) -> TrainSettings:
 
 def _parse(document: Values, source: Path) -> Preset:
     select, caption = _parse_preprocess(_mapping(document.get(PREPROCESS_SECTION), PREPROCESS_SECTION))
-    return Preset(source, select, caption, _parse_train(_mapping(document.get(TRAIN_SECTION), TRAIN_SECTION)))
+    return Preset(source, select, caption, _parse_train(_mapping(document.get(TRAIN_SECTION), TRAIN_SECTION)),
+                  apply_options(VisualSettings(), _mapping(document.get(VISUAL_SECTION), VISUAL_SECTION),
+                                VISUAL_SECTION))
 
 
 def load_preset(name_or_path: str | None) -> Preset:

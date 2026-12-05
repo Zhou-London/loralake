@@ -53,6 +53,7 @@ header { display: flex; align-items: center; gap: 14px; padding: 8px 14px; backg
 .seg button b { font-weight: 600; margin-left: 5px; font-variant-numeric: tabular-nums; }
 .seg button:hover { color: var(--text); }
 .seg button.on { background: var(--pane); color: var(--text); box-shadow: 0 0 0 1px var(--line); }
+.seg:empty { display: none; }
 .seg button[data-filter="dropped"] b { color: var(--drop); }
 .seg button[data-filter="edited"] b { color: var(--accent); }
 .grow { flex: 1; }
@@ -142,6 +143,7 @@ aside > * { flex-shrink: 0; }
 .bucket { margin-bottom: 18px; }
 .bucket h2 { display: flex; align-items: center; gap: 8px; margin: 0 0 6px; font-size: 14px; font-weight: 650; }
 .bucket h2 > span { font-weight: 400; color: var(--muted); font-variant-numeric: tabular-nums; }
+.bucket h2 > .sizes { margin-left: auto; font-size: 12px; }
 .bucket .shape { width: 16px; border: 1.5px solid currentColor; border-radius: 2px; }
 .bucket .last-batch { display: inline-flex; gap: 2px; margin-left: 4px; }
 .bucket .last-batch i { width: 9px; height: 9px; border-radius: 2px; box-shadow: inset 0 0 0 1.5px var(--drop); }
@@ -189,6 +191,8 @@ aside.empty { align-items: center; justify-content: center; color: var(--line); 
 .actions { display: flex; flex-wrap: wrap; gap: 8px; }
 .btn { padding: 6px 12px; border-radius: 7px; font-weight: 600; box-shadow: inset 0 0 0 1px var(--line); }
 .btn:hover { background: var(--hover); }
+.btn:disabled { opacity: .45; cursor: default; }
+.btn b { margin-left: 6px; font-variant-numeric: tabular-nums; }
 .btn.drop { background: var(--drop); color: #fff; box-shadow: none; flex: 1; }
 .btn.keep { background: var(--ok); color: #fff; box-shadow: none; flex: 1; }
 .btn.drop:hover, .btn.keep:hover { filter: brightness(1.08); }

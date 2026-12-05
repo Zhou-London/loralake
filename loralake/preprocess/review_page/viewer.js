@@ -20,7 +20,7 @@ function render() {
   post.href = image.url || full(image.key);
   viewer.querySelector(".dims").textContent = `${image.w}×${image.h} · ${image.kb} KB`;
   viewer.querySelector(".note").textContent = S.step.noteInViewer?.(image) ?? "";
-  viewer.querySelector(".flag").textContent = image.dropped ? "丢弃" : whyExcluded(image);
+  viewer.querySelector(".flag").textContent = whyExcluded(image) || (image.dropped ? "丢弃" : "");
   if (picture.dataset.key !== image.key) {
     picture.dataset.key = image.key;
     picture.src = thumb(image.key);

@@ -12,7 +12,9 @@ const withoutTag = (tags, tag) => tags.filter(existing => existing !== tag);
 function chip(group, tag) {
   const images = countImagesWith(tag);
   // 列表里只有图片上出现过的 tag，通配符和没有图片带的 tag 用搜索来看
-  const whereToLook = isPattern(tag) || !images ? {query: tag} : {tag};
+  const what = isPattern(tag) || !images ? {query: tag} : {tag};
+  // 带着被排除的 tag 的图片都在「已排除」里
+  const whereToLook = {...what, filter: group.kind === "exclude" ? "excluded" : "all"};
   return el("span", {class: "chip"},
     el("button", {class: "t", onclick: () => emit("goTo", {step: "images", ...whereToLook})}, human(tag)),
     el("span", {class: "n"}, images),

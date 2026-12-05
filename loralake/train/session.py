@@ -6,9 +6,13 @@ from rich.text import Text
 from ..core.buckets import BucketPlan
 from ..core.console import console
 from ..core.errors import ExitCode
+from ..visual.charts import MetricOverSteps, write_charts
+from ..visual.settings import VisualSettings
+from ..visual.stats import StepStats
 from . import diffpipe, guard
 from .layout import RunLayout
 from .logparse import LogEvent
+from .metrics import StepMetricsFromLog
 from .preview import Previewer
 from .progress import TrainingProgress
 from .settings import TrainSettings
@@ -57,29 +61,52 @@ def _after_each_save(layout: RunLayout, final_step: int, upload: diffpipe.SavedC
     return on_saved
 
 
-def _run_once(layout: RunLayout, settings: TrainSettings, buckets: BucketPlan,
+def _write_stats(layout: RunLayout, stats: StepStats, visual: VisualSettings) -> None:
+    if not len(stats):
+        return
+    try:
+        stats.write(layout.step_stats)
+        write_charts(map(MetricOverSteps, visual.charts), stats, visual.averaged_steps(len(stats)), layout.root)
+    except OSError as e:
+        console.print(f"[yellow]保存训练统计和曲线失败：{e}")
+
+
+def _run_once(layout: RunLayout, settings: TrainSettings, visual: VisualSettings, buckets: BucketPlan,
               resume_from: diffpipe.TrainingState | None, keep_existing_log: bool,
               on_saved: diffpipe.SavedCallback) -> int:
-    display = TrainingProgress(console, buckets, settings.max_steps, resume_from.step if resume_from else 0,
-                               settings.repeats.captions_of_each_image)
-    watcher = diffpipe.SaveWatcher(layout, on_saved)
+    # 续训从保存的那一步接着跑，那一步之后记下的会重新练一遍，所以不要
+    stats = StepStats.read(layout.step_stats, up_to_step=resume_from.step) if resume_from else StepStats()
+    metrics = StepMetricsFromLog(stats)
+    display = TrainingProgress(console, buckets, settings.max_steps, stats, visual,
+                               resume_from.step if resume_from else 0, settings.repeats.captions_of_each_image)
+
+    def on_saved_with_stats(label: str) -> None:
+        _write_stats(layout, stats, visual)
+        on_saved(label)
+
+    watcher = diffpipe.SaveWatcher(layout, on_saved_with_stats)
 
     def on_event(event: LogEvent | None) -> None:
-        display.handle(event)
+        # 保存完成是从下一步的输出里看出来的，所以先交给 watcher，这时记下的统计正好到保存的那一步为止
         watcher.handle(event)
+        metrics.handle(event)
+        display.handle(event)
 
     with display:
-        exit_code = diffpipe.run_training(layout, resume_from, keep_existing_log, on_event)
+        try:
+            exit_code = diffpipe.run_training(layout, resume_from, keep_existing_log, on_event)
+        finally:
+            _write_stats(layout, stats, visual)
         display.finish(exit_code == ExitCode.OK)
     return exit_code
 
 
-def _train(layout: RunLayout, settings: TrainSettings, buckets: BucketPlan,
+def _train(layout: RunLayout, settings: TrainSettings, visual: VisualSettings, buckets: BucketPlan,
            resume_from: diffpipe.TrainingState | None, on_saved: diffpipe.SavedCallback) -> int:
     known_before_training = diffpipe.nan_event_files(layout)
     try:
-        exit_code = _run_once(layout, settings, buckets, resume_from, keep_existing_log=resume_from is not None,
-                              on_saved=on_saved)
+        exit_code = _run_once(layout, settings, visual, buckets, resume_from,
+                              keep_existing_log=resume_from is not None, on_saved=on_saved)
     except KeyboardInterrupt:
         diffpipe.collect_adapters(layout, settings.max_steps)
         console.print(f"\n[yellow]训练已中断，已保存的 LoRA 在 {layout.root}")
@@ -118,14 +145,14 @@ def _render_final_previews(previewer: Previewer, layout: RunLayout) -> None:
         console.print("\n[yellow]已跳过剩下的预览图")
 
 
-def run_session(layout: RunLayout, settings: TrainSettings, buckets: BucketPlan,
+def run_session(layout: RunLayout, settings: TrainSettings, visual: VisualSettings, buckets: BucketPlan,
                 resume_from: diffpipe.TrainingState | None, uploader: RunUploader | None,
                 previewer: Previewer | None) -> int:
     upload = uploader.request if uploader else None
     if previewer is not None:
         previewer.start()
     try:
-        exit_code = _train(layout, settings, buckets, resume_from,
+        exit_code = _train(layout, settings, visual, buckets, resume_from,
                            _after_each_save(layout, settings.max_steps, upload, previewer))
         if previewer is not None:
             previewer.stop_notifying()  # 之后统一上传最终结果

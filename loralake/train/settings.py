@@ -6,7 +6,7 @@ from operator import attrgetter
 from pathlib import Path
 from typing import Literal
 
-from ..core.buckets import BucketPlan
+from ..core.buckets import DEFAULT_RESOLUTIONS, SIZE_MULTIPLE, BucketPlan
 from ..core.errors import LoralakeError
 from . import guard
 from .models import AnimaModels
@@ -40,15 +40,12 @@ class Repeats:
 
 @dataclass(frozen=True)
 class DatasetSettings:
-    resolutions: tuple[int, ...] = (1024,)
+    # 写几个，每个 epoch 就把所有图过几遍，每个分辨率各一遍
+    resolutions: tuple[int, ...] = DEFAULT_RESOLUTIONS
     # diffusion-pipe 把每个桶的「图片数 × num_repeats × cache_shuffle_num」截到 batch 的整数倍，
     # 两者的乘积是 batch 的倍数时不丢图。auto 就取刚好做到这一点的值
     num_repeats: CountOrAuto = AUTO
     cache_shuffle_num: CountOrAuto = 0
-
-    @property
-    def resolution(self) -> int:
-        return self.resolutions[0]
 
     def repeats_with(self, batch_size: int) -> Repeats:
         cache_shuffle_num = batch_size if self.cache_shuffle_num == AUTO else self.cache_shuffle_num
@@ -129,6 +126,8 @@ PAUSE_BASE_SECONDS = 120
 PAUSE_SECONDS_PER_SAMPLE = 60
 NO_SHIFT = 1.0
 MINIMUM_RESOLUTION = 256
+# 分辨率再多 diffusion-pipe 就拒绝启动，除非加 --i_know_what_i_am_doing
+MAXIMUM_RESOLUTIONS = 3
 MINIMUM_OF_INTEGER_SETTING = {"adapter.rank": 1, "max_steps": 1, "micro_batch_size_per_gpu": 1,
                               "save_every_n_steps": 1, "warmup_steps": 0, "sample_count": 0, "sample_steps": 1}
 # diffusion-pipe 的 train.py 按名字（不分大小写）认优化器。这里只列带 Kahan 补偿、并且收得下 AdamW 参数
@@ -150,16 +149,24 @@ def _is_same_optimizer(name: str, other: str) -> bool:
     return name.lower() == other.lower()
 
 
+def _check_resolutions(resolutions: tuple[int, ...]) -> None:
+    if not 1 <= len(resolutions) <= MAXIMUM_RESOLUTIONS:
+        raise SettingsError(f"dataset.resolutions 要写 1～{MAXIMUM_RESOLUTIONS} 个分辨率（现在是 {list(resolutions)}）")
+    if min(resolutions) < MINIMUM_RESOLUTION:
+        raise SettingsError(f"dataset.resolutions 不能小于 {MINIMUM_RESOLUTION}（现在有 {min(resolutions)}）")
+    in_order = sorted(resolutions)
+    for lower, higher in zip(in_order, in_order[1:]):
+        # 离得再近，同一个宽高比在两个分辨率下会取整成同一个尺寸，diffusion-pipe 把它们并成一个桶
+        if higher - lower < SIZE_MULTIPLE:
+            raise SettingsError(f"dataset.resolutions 里的分辨率至少要相差 {SIZE_MULTIPLE}（现在有 {lower} 和 {higher}）")
+
+
 def check_settings(settings: TrainSettings) -> None:
     for name, minimum in MINIMUM_OF_INTEGER_SETTING.items():
         if (value := attrgetter(name)(settings)) < minimum:
             raise SettingsError(f"{name} 不能小于 {minimum}（现在是 {value}）")
     settings.dataset.repeats_with(settings.micro_batch_size_per_gpu)  # 取值不合法时报错
-    resolutions = settings.dataset.resolutions
-    if len(resolutions) != 1:
-        raise SettingsError(f"dataset.resolutions 只支持一个分辨率（现在是 {list(resolutions)}）")
-    if settings.dataset.resolution < MINIMUM_RESOLUTION:
-        raise SettingsError(f"dataset.resolutions 不能小于 {MINIMUM_RESOLUTION}（现在是 {settings.dataset.resolution}）")
+    _check_resolutions(settings.dataset.resolutions)
     if not _is_finite_and(settings.optimizer.lr, 0, exclusive=True):
         raise SettingsError(f"optimizer.lr 应大于 0（现在是 {settings.optimizer.lr:g}）")
     if settings.warmup_steps >= settings.max_steps:

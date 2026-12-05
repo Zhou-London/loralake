@@ -10,7 +10,7 @@ from contextlib import contextmanager
 from dataclasses import dataclass
 from pathlib import Path
 
-from ..core.buckets import BucketPlan
+from ..core.buckets import ASPECT_RATIO_DIGITS, BucketPlan
 from ..core.config import REPO_ROOT
 from ..core.errors import LoralakeError
 from ..core.files import folder_size
@@ -36,10 +36,14 @@ LATEST_FILE = "latest"
 CACHE_DIR = "cache"
 CACHE_LOCK_FILE = "in_use.lock"
 CACHE_METADATA_DIR = "metadata"
-# 每个桶的缓存目录名里带着三位小数的宽高比：ar_frames_0.703_1、cache_0.703x864x1216x1、grouped_metadata_0.703_1
-ASPECT_RATIO_DIGITS_IN_CACHE_NAMES = 3
-CACHE_OF_A_BUCKET = re.compile(
-    rf"^(?:ar_frames|cache|grouped_metadata)_(\d+\.\d{{{ASPECT_RATIO_DIGITS_IN_CACHE_NAMES}}})[_x]")
+# 每个桶的缓存目录名里带着三位小数的宽高比：ar_frames_0.703_1、cache_0.703x864x1216x1、grouped_metadata_0.703_1。
+# latent 缓存（cache_ 开头）每个分辨率各一个，名字里还带着这个分辨率下的宽高
+CACHE_OF_A_BUCKET = re.compile(rf"^(?:ar_frames|cache|grouped_metadata)_(\d+\.\d{{{ASPECT_RATIO_DIGITS}}})[_x]")
+LATENT_CACHE_PREFIX = "cache_"
+IMAGE_FRAMES = 1
+# diffusion-pipe 每次训练都把图片重新列一遍，按进程数分片写成 metadata_00000_of_00008.arrow 这样的文件（只有一片时是
+# metadata.arrow）。datasets 见到上次留下的分片就沿用它的片数，图片比片数少时切片越界，报 IndexError
+FILE_LIST_CACHES = ("metadata.arrow", "metadata_*_of_*.arrow")
 READ_CHUNK = 1 << 16
 LOG_TAIL_LINES = 25
 UNKNOWN_COMMIT = "unknown"
@@ -147,23 +151,40 @@ def caches_in_use(view_dir: Path) -> Iterator[None]:
 
 
 def _aspect_ratio_in_cache_names(aspect_ratio: float) -> str:
-    digits = ASPECT_RATIO_DIGITS_IN_CACHE_NAMES
-    return f"{round(aspect_ratio, digits):.{digits}f}"
+    return f"{round(aspect_ratio, ASPECT_RATIO_DIGITS):.{ASPECT_RATIO_DIGITS}f}"
+
+
+def _latent_caches_in_use(buckets: BucketPlan) -> set[str]:
+    return {f"{LATENT_CACHE_PREFIX}{_aspect_ratio_in_cache_names(ratio)}x{width}x{height}x{IMAGE_FRAMES}"
+            for ratio in buckets.aspect_ratios for width, height in buckets.sizes_of(ratio)}
 
 
 def _caches_of_other_buckets(view_dir: Path, buckets: BucketPlan) -> list[Path]:
-    used = set(map(_aspect_ratio_in_cache_names, buckets.aspect_ratios))
+    ratios_in_use = set(map(_aspect_ratio_in_cache_names, buckets.aspect_ratios))
+    latents_in_use = _latent_caches_in_use(buckets)
+
+    def is_in_use(name: str, ratio: str) -> bool:
+        return name in latents_in_use if name.startswith(LATENT_CACHE_PREFIX) else ratio in ratios_in_use
+
     candidates = [*(view_dir / CACHE_DIR).glob("*/*"), *(view_dir / CACHE_DIR).glob(f"*/{CACHE_METADATA_DIR}/*")]
     return [directory for directory in candidates
-            if directory.is_dir() and (bucket := CACHE_OF_A_BUCKET.match(directory.name)) and bucket[1] not in used]
+            if directory.is_dir() and (bucket := CACHE_OF_A_BUCKET.match(directory.name))
+            and not is_in_use(directory.name, bucket[1])]
 
 
-def remove_caches_of_other_buckets(view_dir: Path, buckets: BucketPlan) -> RemovedCaches | None:
+def _file_lists_of_the_last_training(view_dir: Path) -> list[Path]:
+    return [file for pattern in FILE_LIST_CACHES
+            for file in (view_dir / CACHE_DIR).glob(f"*/{CACHE_METADATA_DIR}/{pattern}")]
+
+
+def remove_stale_caches(view_dir: Path, buckets: BucketPlan) -> RemovedCaches | None:
     with _cache_lock_file(view_dir).open("a") as lock:
         try:
             fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
         except BlockingIOError:
             return None
+        for file in _file_lists_of_the_last_training(view_dir):
+            file.unlink()
         unused = _caches_of_other_buckets(view_dir, buckets)
         size = sum(map(folder_size, unused))
         for directory in unused:

@@ -47,7 +47,7 @@ def _print_selection(dataset_dir: Path, available: int, selection: Selection) ->
 def what_does_not_fill_a_batch(buckets: BucketPlan) -> str | None:
     if not buckets.dropped:
         return None
-    if buckets.uses_of_each_image == 1:
+    if buckets.uses_of_each_image_in_an_epoch == 1:
         return f"{buckets.dropped:,} 张凑不满 batch、训练时用不上"
     return f"每个 epoch 有 {buckets.dropped:,} 次凑不满 batch 被截掉（有的图少用几次）"
 

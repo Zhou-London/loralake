@@ -73,6 +73,15 @@ def _tags(comma_separated: str | None) -> TagSet | None:
     return None if comma_separated is None else canonical_tags(comma_separated.split(","))
 
 
+def _integers(ctx: typer.Context, flag: str, comma_separated: str | None) -> tuple[int, ...] | None:
+    if comma_separated is None:
+        return None
+    try:
+        return tuple(int(part) for part in comma_separated.split(","))
+    except ValueError:
+        raise _usage_error(ctx, f"{flag} 应为逗号分隔的整数（现在是 {comma_separated}）") from None
+
+
 def _load_preset(name: str | None) -> Preset:
     preset = load_preset(name)
     if preset.source:
@@ -161,8 +170,9 @@ def main(
         min=1, metavar="N", rich_help_panel=TRAIN, help="训练的总步数")] = None,
     micro_batch_size_per_gpu: Annotated[int | None, typer.Option(
         min=1, metavar="N", rich_help_panel=TRAIN, help="batch 大小（--review 按它算分桶）")] = None,
-    resolutions: Annotated[int | None, typer.Option(
-        min=256, metavar="N", rich_help_panel=TRAIN, help="训练分辨率")] = None,
+    resolutions: Annotated[str | None, typer.Option(
+        metavar="N[,N...]", rich_help_panel=TRAIN,
+        help="训练分辨率，逗号分隔；写几个，每个 epoch 就把所有图过几遍")] = None,
     save_every_n_steps: Annotated[int | None, typer.Option(
         min=1, metavar="N", rich_help_panel=TRAIN, help="每 N 步保存一次 LoRA 和训练状态")] = None,
     activation_checkpointing: Annotated[bool | None, typer.Option(
@@ -211,7 +221,7 @@ def main(
             include_images=_tags(include_images), exclude_images=_tags(exclude_images), dedup=dedup,
             trigger=None if trigger is None else trigger.strip(), remove_tags=_tags(remove_tags),
             rank=rank, lr=lr, max_steps=max_steps, micro_batch_size_per_gpu=micro_batch_size_per_gpu,
-            resolutions=None if resolutions is None else (resolutions,), save_every_n_steps=save_every_n_steps,
+            resolutions=_integers(ctx, "--resolutions", resolutions), save_every_n_steps=save_every_n_steps,
             activation_checkpointing=activation_checkpointing, attention_backend=attention_backend,
             auto_upload=auto_upload)
         preset = overrides.apply_to(_load_preset(preset_name))

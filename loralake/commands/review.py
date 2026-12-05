@@ -140,7 +140,7 @@ def _print_buckets(session: ReviewSession) -> None:
     buckets = session.buckets
     not_filling = what_does_not_fill_a_batch(buckets)
     dropped = f"[yellow]{not_filling}，可以在页面的「分桶」里调整[/]" if not_filling else "不丢图"
-    console.print(f"分桶: batch {buckets.batch_size}，每个 epoch 每张图用 {buckets.uses_of_each_image} 次，"
+    console.print(f"分桶: batch {buckets.batch_size}，每个 epoch 每张图用 {buckets.uses_of_each_image_in_an_epoch} 次，"
                   f"{len(buckets.aspect_ratios)} 种宽高比，{dropped}")
 
 
@@ -155,7 +155,8 @@ def _start_session(dataset_dir: Path, preset: Preset, config: Config) -> ReviewS
         dedup = find_duplicates(dataset_dir, curated, excluded_keys, curation, options)
         session = ReviewSession(dataset_dir, records, dedup, missing_tags,
                                 config.derived_dir / dataset_dir.name / THUMBNAIL_DIR, options,
-                                settings.micro_batch_size_per_gpu, settings.repeats.uses_of_each_image)
+                                settings.micro_batch_size_per_gpu, settings.repeats.uses_of_each_image,
+                                settings.dataset.resolutions)
     _print_options(options)
     console.print(f"数据集: {dataset_dir}（{len(session.records):,} 张，排除 {session.excluded_count:,} 张）")
     if dedup is not None:

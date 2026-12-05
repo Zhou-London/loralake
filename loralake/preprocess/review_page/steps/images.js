@@ -1,3 +1,4 @@
+import {invert, restoreAll} from "../actions.js";
 import {toggleCondition} from "../conditions.js";
 import {el, emptyView} from "../dom.js";
 import {DATA, S, emit, isExcluded, isKept} from "../state.js";
@@ -5,9 +6,13 @@ import {makeTagList} from "../taglist.js";
 import {matches, parseQuery, tagIndex, tagSet} from "../tags.js";
 import {tile} from "../tiles.js";
 
+const isCandidate = image => !isExcluded(image);
+// 可选的图片和已排除的图片分开看，前四个筛选只在可选的图片里筛
 const SHOWN_BY_FILTER = {
-  all: () => true, kept: isKept, excluded: isExcluded, dropped: image => image.dropped, edited: image => image.edited,
+  all: isCandidate, kept: isKept, dropped: image => isCandidate(image) && image.dropped,
+  edited: image => isCandidate(image) && image.edited, excluded: isExcluded,
 };
+const FILTERS_OF_CANDIDATES = ["all", "kept", "dropped"];
 const count = filter => DATA.images.filter(SHOWN_BY_FILTER[filter]).length;
 const CONDITIONS = [{kind: "include", option: "includeImages", sign: "+", title: "只包含"},
                     {kind: "exclude", option: "excludeImages", sign: "−", title: "排除"}];
@@ -43,16 +48,34 @@ const step = {
   },
 
   filters() {
-    return [["all", "全部"], ["kept", "保留"], ["excluded", "条件外"], ["dropped", "丢弃"], ["edited", "改过 tag"]]
+    return [["all", "可选"], ["kept", "保留"], ["dropped", "丢弃"], ["edited", "改过 tag"]]
       .map(([key, label]) => [key, label, count(key)]);
+  },
+
+  filtersApart() {
+    return [["excluded", "已排除", count("excluded")]];
+  },
+
+  // 反选和重置的范围跟着列表里选的 tag 和搜索走，和上面看的是保留还是丢弃无关
+  tools() {
+    if (!FILTERS_OF_CANDIDATES.includes(this.filter)) return [];
+    const candidates = this.matching().filter(isCandidate);
+    const keys = candidates.map(image => image.key);
+    const dropped = candidates.filter(image => image.dropped).length;
+    return [el("button", {class: "btn", disabled: !keys.length, onclick: () => invert(keys)},
+               "反选", el("b", {}, keys.length.toLocaleString())),
+            el("button", {class: "btn", disabled: !dropped, onclick: () => restoreAll(keys)},
+               "重置", el("b", {}, dropped.toLocaleString()))];
+  },
+
+  matching() {
+    const terms = parseQuery(S.query);
+    return DATA.images.filter(image => matches(image, terms) && (!this.tag || tagSet(image).has(this.tag)));
   },
 
   render(main) {
     if (!tagIndex.has(this.tag)) this.tag = null;
-    const terms = parseQuery(S.query);
-    const keys = DATA.images.filter(image => SHOWN_BY_FILTER[this.filter](image) && matches(image, terms)
-                                             && (!this.tag || tagSet(image).has(this.tag)))
-      .map(image => image.key);
+    const keys = this.matching().filter(SHOWN_BY_FILTER[this.filter]).map(image => image.key);
     main.classList.add("split");
     main.replaceChildren(list.render(), el("div", {class: "content"},
       keys.length ? el("div", {class: "grid"}, keys.map(tile)) : emptyView("∅")));
@@ -64,9 +87,7 @@ const step = {
   },
 
   goTo({tag}) {
-    if (tag === undefined) return;
-    this.tag = tag;
-    this.filter = "all";
+    if (tag !== undefined) this.tag = tag;
   },
 };
 

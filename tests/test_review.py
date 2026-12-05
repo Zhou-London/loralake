@@ -15,7 +15,7 @@ from loralake.commands.preprocess import with_options_of_the_last_review
 from loralake.commands.review import _with_conditions_of_the_last_review
 from loralake.core.console import console
 from loralake.core.dataset import METADATA_FILE, available_records
-from loralake.preprocess.curation import Curation, SelectOptions
+from loralake.preprocess.curation import REVIEW_FILE, Curation, SelectOptions
 from loralake.preprocess.fingerprint import file_signature
 from loralake.preprocess.missing_tags import MissingTags
 from loralake.preprocess.review import PAGE_DIR, PAGE_FILE, ReviewServer, ReviewSession, bind_to_first_free_port
@@ -59,7 +59,7 @@ def dataset_dir(tmp_path: Path) -> Path:
 
 
 def _session(dataset_dir: Path, options: SelectOptions = OPTIONS, batch_size: int = BATCH_SIZE,
-             uses_of_each_image: int = 1) -> ReviewSession:
+             uses_of_each_image: int = 1, resolutions: tuple[int, ...] = (1024,)) -> ReviewSession:
     records = available_records(dataset_dir)
     curation = Curation.load(dataset_dir)
     missing_tags = MissingTags.of(dataset_dir, curation)
@@ -67,7 +67,7 @@ def _session(dataset_dir: Path, options: SelectOptions = OPTIONS, batch_size: in
     excluded_keys = {record.key for record in curated if is_excluded(record, options)}
     dedup = find_duplicates(dataset_dir, curated, excluded_keys, curation, options)
     return ReviewSession(dataset_dir, records, dedup, missing_tags, dataset_dir.parent / "thumbnails", options,
-                         batch_size, uses_of_each_image)
+                         batch_size, uses_of_each_image, resolutions)
 
 
 def _used_for_training(session: ReviewSession) -> list[str]:
@@ -153,6 +153,34 @@ def test_dropping_and_editing_tags_are_saved_to_the_dataset(server: ReviewServer
     _post(server, "/api/drop", {"keys": ["danbooru_2"], "dropped": False})
     _post(server, "/api/tags", {"revert": ["danbooru_1"]})
     assert Curation.load(session.dataset_dir) == Curation()
+
+
+def test_images_dropped_as_duplicates_are_told_apart_from_the_ones_dropped_by_hand(server: ReviewServer) -> None:
+    session = server.session
+    _post(server, "/api/drop", {"keys": ["danbooru_2"], "dropped": True, "asDuplicates": True})
+    _post(server, "/api/drop", {"keys": ["danbooru_1"], "dropped": True})
+    as_shown = {image["key"]: image for image in session.page_data()["images"]}
+    assert (as_shown["danbooru_1"]["dropped"], as_shown["danbooru_1"]["duplicate"]) == (True, False)
+    assert (as_shown["danbooru_2"]["dropped"], as_shown["danbooru_2"]["duplicate"]) == (True, True)
+    saved = Curation.load(session.dataset_dir)
+    assert (saved.dropped_keys, saved.dropped_as_duplicates) == ({"danbooru_1", "danbooru_2"}, {"danbooru_2"})
+    assert _used_for_training(session) == []
+
+    _post(server, "/api/drop", {"keys": ["danbooru_1", "danbooru_2"], "dropped": False})
+    assert Curation.load(session.dataset_dir) == Curation()
+
+
+def test_drops_recorded_before_the_reason_was_kept_count_as_duplicates_inside_a_group(dataset_dir: Path) -> None:
+    _add_post(dataset_dir, 4, seed=4)
+    (dataset_dir / REVIEW_FILE).write_text(json.dumps({"dropped": ["danbooru_2", "danbooru_4"]}), encoding="utf-8")
+    assert not Curation.load(dataset_dir).knows_why_dropped
+    session = _session(dataset_dir)
+    assert session.curation.dropped_as_duplicates == {"danbooru_2"}
+
+    session.drop({"keys": ["danbooru_4"], "dropped": False})
+    saved = Curation.load(dataset_dir)
+    assert saved.knows_why_dropped
+    assert (saved.dropped_keys, saved.dropped_as_duplicates) == ({"danbooru_2"}, {"danbooru_2"})
 
 
 def test_suggested_tags_are_added_unless_rejected(server: ReviewServer) -> None:
@@ -287,6 +315,16 @@ def test_repeating_images_leaves_no_image_out_of_the_buckets(dataset_dir: Path) 
     buckets = _session(dataset_dir, uses_of_each_image=BATCH_SIZE).page_data()["buckets"]
     assert (buckets["uses"], buckets["dropped"], buckets["stepsPerEpoch"]) == (BATCH_SIZE, 0, 3)
     assert buckets["ratios"] == [PORTRAIT]
+
+
+def test_every_resolution_goes_through_all_the_images_once_more(dataset_dir: Path) -> None:
+    _add_post(dataset_dir, 4, seed=4, width=96, height=64)
+    at_one = _session(dataset_dir, uses_of_each_image=BATCH_SIZE).page_data()["buckets"]
+    at_two = _session(dataset_dir, uses_of_each_image=BATCH_SIZE, resolutions=(512, 1024)).page_data()["buckets"]
+    assert (at_one["resolutions"], at_one["stepsPerEpoch"], at_one["sizes"]) == (1, 3, [[(832, 1248)]])
+    assert (at_two["resolutions"], at_two["stepsPerEpoch"]) == (2, 6)
+    assert at_two["sizes"] == [[(416, 624), (832, 1248)]]
+    assert (at_two["uses"], at_two["ratios"]) == (at_one["uses"], at_one["ratios"])
 
 
 def test_training_keeps_using_the_options_of_the_last_review(dataset_dir: Path) -> None:

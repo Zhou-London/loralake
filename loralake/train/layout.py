@@ -32,6 +32,10 @@ class RunLayout:
         return self.root / "train.log"
 
     @property
+    def step_stats(self) -> Path:
+        return self.root / "stats.csv"
+
+    @property
     def checkpoints(self) -> Path:
         return self.root / "checkpoints"
 

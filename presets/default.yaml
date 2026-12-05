@@ -19,13 +19,13 @@ preprocess:
   include_artist: false
 
 train:
-  max_steps: 4000
+  max_steps: 2000
   micro_batch_size_per_gpu: 4
-  warmup_steps: 200
-  save_every_n_steps: 500
+  warmup_steps: 50
+  save_every_n_steps: 50
   activation_checkpointing: true
   uncond_fraction: 0.1
-  compile: true
+  compile: false
   dataset:
     resolutions: [1024]
     num_repeats: 1
@@ -37,27 +37,30 @@ train:
     rank: 32
   optimizer:
     type: adamw_optimi
-    lr: 2.0e-5
+    lr: 1e-4
     weight_decay: 0.01
-  attention_backend: flash
-  sample_count: 5
+  attention_backend: cudnn
+  sample_count: 4
   sample_prompts:
     [
-      "2girls, multiple girls, elaina (majo no tabitabi), saya (majo no tabitabi), majo no tabitabi, bare shoulders, black cloak, black hair, black robe, black shorts, black thighhighs, blue eyes, blue skirt, brooch, cloak, flower, grass, jewelry, long sleeves, looking at viewer, lying, on back, open clothes, open robe, outdoors, robe, shirt, shorts, skirt, smile, thighhighs, white hair, white shirt, witch",
+      "1girl, elaina (majo no tabitabi), majo no tabitabi, alternate costume, animal, bag, bare legs, bikini, bikini under clothes, black choker, black coat, black hat, blue eyes, cat, choker, closed mouth, coat, coat on shoulders, dress shirt, flower, food, frilled thigh strap, hat, hibiscus, holding, holding food, holding popsicle, long hair, long sleeves, looking at viewer, open clothes, open shirt, ponytail, popsicle, shirt, slippers, smile, solo, string bikini, swimsuit, thigh strap, white bikini, white hair, white shirt, witch hat, sandals, sitting, nail polish",
 
-      "1girl, elaina (majo no tabitabi), majo no tabitabi, black hat, black robe, blue eyes, blue ribbon, boots, broom, brown vest, collared shirt, dress, full body, hat, hat ornament, holding, holding broom, long sleeves, looking at viewer, neck ribbon, open clothes, open robe, red dress, ribbon, robe, shirt, simple background, solo, vest, white background, white hair, white shirt, witch, witch hat",
+      "1girl, elaina (majo no tabitabi), majo no tabitabi, ahoge, ankle boots, black dress, black thighhighs, blue eyes, blurry, boots, bow, broken glass, chair, closed mouth, collarbone, depth of field, dress, full body, glass, grey hair, hair between eyes, hair bow, indoors, jacket, knee up, long hair, long sleeves, looking at viewer, on chair, open clothes, over-kneehighs, plant, red jacket, reflective floor, shoes, short dress, sidelocks, single boot, single shoe, sitting, sleeves past wrists, solo, spaghetti strap, striped clothes, striped jacket, textless cover page, thighhighs, thighs, tree, unworn shoes, vertical-striped clothes, vertical-striped jacket, water drop, window, zettai ryouiki, rain, blurry foreground, shirt, unworn boots",
 
-      "1girl, formidable (azur lane), azur lane, aircraft, airplane, biplane, black dress, black shoes, bomber, breasts, cleavage, clock, dress, earrings, eyebrows, eyelashes, fairey fulmar, fairey swordfish, flight deck, frilled dress, frills, full body, gem, grey hair, hair flowing over, hair ornament, hair ribbon, hair spread out, high heels, holding own dress, jewelry, large breasts, leg up, long hair, looking at viewer, low twintails, military vehicle, pantyhose, propeller fighter, red eyes, ribbon, rigging, rudder footwear, shoes, smile, solo, tachi-e, torpedo bomber, transparent background, twintails, very long hair, white pantyhose, absurdly long hair, between breasts, roman numeral, wings, long sleeves",
+      "1girl, elaina (majo no tabitabi), majo no tabitabi, ahoge, black coat, black dress, black ribbon, blue eyes, bottle, closed mouth, coat, collarbone, dress, earrings, hair ribbon, head tilt, holding, jewelry, long hair, long sleeves, looking at viewer, off shoulder, open clothes, open coat, ribbon, sidelocks, simple background, smile, solo, upper body, water bottle, white background, white hair, crescent, crescent earrings, shirt, skirt, white shirt, black skirt, hair between eyes",
 
-      "1girl, dido (azur lane), azur lane, alternate costume, animal, bird, blue ribbon, blunt bangs, blush, breasts, deer, dress, full body, goat, grey hair, large breasts, long hair, long sleeves, looking at viewer, obi, red eyes, ribbon, sash, sideboob, sketch, solo, standing, tassel, water, white dress, wide sleeves, wristband, hairband, chinese clothes, bell, jewelry, flower",
-
-      "1girl, blue hair, long hair, blue eyes, blue serafuku, white thighhighs, mary janes, looking at viewer, one eye closed, spoken heart, blue background, outside border"
+      "1girl, elaina (majo no tabitabi), majo no tabitabi, ahoge, beach, bikini, black choker, blue eyes, choker, cloud, cowboy shot, frilled bikini, frilled thigh strap, frills, grey hair, halterneck, long hair, long sleeves, looking at viewer, looking back, off shoulder, outdoors, palm tree, purple eyes, sidelocks, solo, standing, sunset, swimsuit, swimsuit cover-up, thigh strap, tree, wading, water, wet, wet clothes, wet hair, white hair, witch, bare shoulders, parted lips, see-through clothes, breasts, from side, sky, white bikini, small breasts",
     ]
   sample_positive: "masterpiece, best quality, score_7"
   sample_negative: "worst quality, low quality, score_1, score_2, score_3, artist name, blurry, jpeg artifacts, chromatic aberration"
-  sample_seeds: [10000, 20000, 30000, 40000, 50000]
+  sample_seeds: [1,1,1,1]
   sample_steps: 30
   sample_cfg: 5
   sample_preload: true
-  sample_pause: true
-  auto_upload: true
+  sample_pause: false
+  auto_upload: false
+
+visual:
+  charts: [loss]
+  average_fraction: 0.1
+  average_min_steps: 10

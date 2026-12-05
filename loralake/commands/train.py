@@ -17,11 +17,13 @@ from ..preprocess.views import materialize_view
 from ..presets import Preset, PresetOverrides
 from ..train import diffpipe, preview
 from ..train.layout import MANIFEST_FILE, RunLayout
+from ..train.metrics import METRICS
 from ..train.models import AnimaModels, locate_anima_models
 from ..train.preview import Previewer
 from ..train.session import print_loras, run_session
 from ..train.settings import SettingsError, check_settings, dataset_config, to_toml, training_config
 from ..transfer.auto_upload import AutoUploader
+from ..visual.settings import VisualSettingsError, check_visual_settings
 from .preprocess import (select_images, training_view_dir, what_does_not_fill_a_batch,
                          with_options_of_the_last_review)
 
@@ -48,19 +50,21 @@ class TrainingJob:
         table.add_row("触发词", self.preset.caption.trigger or "[dim]无[/]")
         epochs = settings.max_steps / buckets.steps_per_epoch
         table.add_row("训练量", f"{settings.max_steps:,} 步 × batch {settings.micro_batch_size_per_gpu}"
-                                f"（每张图约用 {epochs * buckets.uses_of_each_image:.1f} 次；"
+                                f"（每张图约用 {epochs * buckets.uses_of_each_image_in_an_epoch:.1f} 次；"
                                 f"约 {epochs:.1f} 个 epoch，每个 epoch {buckets.steps_per_epoch:,} 步）")
         repeats = settings.repeats
         shuffled = (f"、{repeats.cache_shuffle_num} 种打乱顺序的 caption（整条打乱，触发词也不固定在最前）"
                     if repeats.cache_shuffle_num else "")
-        table.add_row("重复", f"每个 epoch 每张图用 {repeats.uses_of_each_image} 次"
-                              f"（num_repeats {repeats.num_repeats}{shuffled}）")
+        resolutions = settings.dataset.resolutions
+        in_each_resolution = f"、{len(resolutions)} 个分辨率各一遍" if len(resolutions) > 1 else ""
+        table.add_row("重复", f"每个 epoch 每张图用 {buckets.uses_of_each_image_in_an_epoch} 次"
+                              f"（num_repeats {repeats.num_repeats}{shuffled}{in_each_resolution}）")
         table.add_row("分桶", f"{len(buckets.aspect_ratios)} 种宽高比，"
                               f"{what_does_not_fill_a_batch(buckets) or '不丢图'}，平均裁切 {buckets.mean_crop:.1%}")
         warmup = f"，预热 {settings.warmup_steps:,} 步" if settings.warmup_steps else ""
         table.add_row("LoRA", f"rank {settings.adapter.rank}，学习率 {settings.optimizer.lr:g}{warmup}，"
                               f"{settings.optimizer.type}")
-        table.add_row("分辨率", f"{settings.dataset.resolution}"
+        table.add_row("分辨率", "、".join(map(str, resolutions))
                                 + ("，激活检查点" if settings.activation_checkpointing else "")
                                 + ("，编译" if settings.compile else ""))
         table.add_row("注意力后端", settings.attention_backend)
@@ -74,7 +78,7 @@ class TrainingJob:
         if self.uploader is not None:
             table.add_row("自动上传", f"每次保存后上传到 {self.uploader.url}")
         console.print(table)
-        if buckets.dropped and buckets.uses_of_each_image == 1:
+        if buckets.dropped and buckets.uses_of_each_image_in_an_epoch == 1:
             console.print(f"[yellow]{buckets.dropped} 张图片凑不满 batch，整个训练都用不上，具体哪几张由 diffusion-pipe 决定；"
                           f"想自己挑: llk --review {self.dataset_dir.name}，或把预设的 dataset.num_repeats 设成 auto")
         elif buckets.dropped:
@@ -84,11 +88,11 @@ class TrainingJob:
             console.print(f"[dim]{small} 个桶的图片不足一个 batch，它们的 batch 里会重复出现同一张图")
 
     def _remove_caches_no_longer_used(self, view_dir: Path) -> None:
-        removed = diffpipe.remove_caches_of_other_buckets(view_dir, self.buckets)
+        removed = diffpipe.remove_stale_caches(view_dir, self.buckets)
         if removed is None:
             console.print("[dim]另一个训练正在用这个数据集的编码缓存，这次不清理旧缓存")
         elif removed.directories:
-            console.print(f"[dim]清理了分桶变化后不再用到的编码缓存: {human_size(removed.size)}")
+            console.print(f"[dim]清理了分桶或分辨率变化后不再用到的编码缓存: {human_size(removed.size)}")
 
     def write_configs(self, config: Config) -> Path:
         with console.status("正在生成训练视图 ..."):
@@ -109,8 +113,8 @@ class TrainingJob:
     def run(self, config: Config, resume_from: diffpipe.TrainingState | None) -> int:
         view_dir = self.write_configs(config)
         with diffpipe.caches_in_use(view_dir):
-            return run_session(self.layout, self.preset.train, self.buckets, resume_from, self.uploader,
-                               self.previewer)
+            return run_session(self.layout, self.preset.train, self.preset.visual, self.buckets, resume_from,
+                               self.uploader, self.previewer)
 
 
 def _locate_models(config: Config) -> AnimaModels:
@@ -121,7 +125,8 @@ def _locate_models(config: Config) -> AnimaModels:
 def _select_and_bucket(dataset_dir: Path, preset: Preset) -> tuple[Selection, BucketPlan]:
     selection = select_images(dataset_dir, preset.select)
     buckets = plan_buckets((image_aspect_ratio(dataset_dir / record.file) for record in selection.records),
-                           preset.train.micro_batch_size_per_gpu, preset.train.repeats.uses_of_each_image)
+                           preset.train.micro_batch_size_per_gpu, preset.train.repeats.uses_of_each_image,
+                           preset.train.dataset.resolutions)
     if buckets.steps_per_epoch == 0:
         raise CommandError(f"图片数少于 batch 大小 {preset.train.micro_batch_size_per_gpu}，请用 --micro-batch-size-per-gpu 调小")
     return selection, buckets
@@ -132,7 +137,7 @@ def _previewer(layout: RunLayout, preset: Preset, selection: Selection, buckets:
     preview.ensure_installed()
     settings = preset.train
     captions = [anima_caption(record, preset.caption) for record in selection.records]
-    return Previewer(layout, models, settings, preview.preview_size(buckets, settings.dataset.resolution),
+    return Previewer(layout, models, settings, preview.preview_size(buckets),
                      preview.pick_prompts(settings, captions), on_rendered=uploader.request if uploader else None)
 
 
@@ -149,6 +154,10 @@ def _check_settings(preset: Preset) -> None:
         check_settings(preset.train)
     except SettingsError as e:
         raise CommandError(f"训练设置有误: {e}") from e
+    try:
+        check_visual_settings(preset.visual, METRICS)
+    except VisualSettingsError as e:
+        raise CommandError(f"visual 设置有误: {e}") from e
 
 
 def train(dataset: str, preset: Preset, name: str | None, assume_yes: bool, config: Config) -> int:

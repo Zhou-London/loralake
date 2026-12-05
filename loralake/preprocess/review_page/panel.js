@@ -1,6 +1,6 @@
-import {addTag, editTags, keepOnly, removeTag, revertTags, setRejected, toggleDrop} from "./actions.js";
+import {addTag, editTags, removeTag, revertTags, setRejected, toggleDrop} from "./actions.js";
 import {$, el, ICON} from "./dom.js";
-import {DATA, S, emit, images, isExcluded, isKept, on, selectedInOrder} from "./state.js";
+import {S, emit, images, isExcluded, on, selectedInOrder} from "./state.js";
 import {attachSuggest} from "./suggest.js";
 import {TYPED_CATEGORIES, canonical, categoryOfTypedTag, human, isPattern, isRejected, percent, splitTypedCategory,
         suggestedTags} from "./tags.js";
@@ -12,13 +12,13 @@ const MOST_THUMBNAILS_STACKED = 8;
 
 function header(shown) {
   if (shown.length > 1) {
-    const dropped = shown.filter(image => image.dropped).length;
     const excluded = shown.filter(isExcluded).length;
+    const dropped = shown.filter(image => image.dropped && !isExcluded(image)).length;
     return [
       el("div", {class: "stack"}, shown.slice(0, MOST_THUMBNAILS_STACKED).map(image =>
         el("img", {src: thumb(image.key), class: image.dropped ? "dropped" : "", alt: ""}))),
       el("div", {class: "meta"}, el("span", {class: "count"}, `${shown.length} 张`),
-         dropped ? el("span", {}, `丢弃 ${dropped}`) : null, excluded ? el("span", {}, `条件外 ${excluded}`) : null),
+         dropped ? el("span", {}, `丢弃 ${dropped}`) : null, excluded ? el("span", {}, `已排除 ${excluded}`) : null),
     ];
   }
   const [image] = shown;
@@ -36,12 +36,9 @@ function actions(shown, keys) {
   const kept = shown.filter(image => !image.dropped).length;
   const edited = shown.filter(image => image.edited).length;
   const several = shown.length > 1;
-  const keptElsewhere = DATA.images.filter(isKept).length - shown.filter(isKept).length;
   return el("div", {class: "actions"},
     el("button", {class: "btn " + (kept ? "drop" : "keep"), onclick: () => toggleDrop(keys, false)},
        (kept ? "丢弃" : "恢复") + (several ? ` ${kept || shown.length} 张` : ""), el("kbd", {}, "D")),
-    several && keptElsewhere ? el("button", {class: "btn", onclick: () => keepOnly(keys)},
-                                  `只留这 ${shown.length} 张`) : null,
     S.step.panelAction?.(keys),
     edited ? el("button", {class: "btn", onclick: () => revertTags(keys)},
                 "还原 tag" + (several ? ` ${edited} 张` : "")) : null);

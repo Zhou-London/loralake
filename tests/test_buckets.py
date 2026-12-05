@@ -3,7 +3,7 @@ from collections import Counter
 import numpy as np
 import pytest
 
-from loralake.core.buckets import BucketPlan, plan_buckets
+from loralake.core.buckets import BucketPlan, bucket_size, plan_buckets
 
 BATCH_SIZE = 4
 
@@ -46,3 +46,23 @@ def test_uses_that_do_not_divide_into_batches_are_cut_off() -> None:
 def test_a_few_odd_images_join_a_bucket_rather_than_fill_batches_alone() -> None:
     plan = plan_buckets([0.7] * 20 + [0.75] * 2, BATCH_SIZE, uses_of_each_image=BATCH_SIZE)
     assert (plan.aspect_ratios, plan.images) == ((0.7,), (22,))
+
+
+def test_every_resolution_cuts_its_own_buckets_to_whole_batches() -> None:
+    at_one = plan_buckets([1.0] * 23, BATCH_SIZE, uses_of_each_image=10)
+    at_three = plan_buckets([1.0] * 23, BATCH_SIZE, uses_of_each_image=10, resolutions=(512, 768, 1024))
+    assert (at_three.aspect_ratios, at_three.images) == (at_one.aspect_ratios, at_one.images)
+    assert (at_three.dropped, at_three.steps_per_epoch) == (3 * at_one.dropped, 3 * at_one.steps_per_epoch)
+    assert (at_one.uses_of_each_image_in_an_epoch, at_three.uses_of_each_image_in_an_epoch) == (10, 30)
+
+
+@pytest.mark.parametrize(("aspect_ratio", "resolution", "size"), [
+    (1.0, 1024, (1024, 1024)),
+    (0.7080078125, 1024, (864, 1216)),
+    (0.6, 1024, (800, 1328)),
+    (0.9389, 1024, (992, 1056)),
+    (0.7080078125, 512, (432, 608)),
+])
+def test_bucket_sizes_are_the_ones_diffusion_pipe_names_its_latent_caches_after(
+        aspect_ratio: float, resolution: int, size: tuple[int, int]) -> None:
+    assert bucket_size(aspect_ratio, resolution) == size

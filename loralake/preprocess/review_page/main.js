@@ -35,9 +35,11 @@ function renderSteps() {
 }
 
 function renderToolbar() {
-  $("filters").replaceChildren(...S.step.filters().map(([key, label, count]) =>
+  const filterButton = ([key, label, count]) =>
     el("button", {class: key === S.step.filter ? "on" : "", onclick: () => { S.step.filter = key; refresh(); }},
-       label, el("b", {}, count.toLocaleString()))));
+       label, el("b", {}, count.toLocaleString()));
+  $("filters").replaceChildren(...S.step.filters().map(filterButton));
+  $("filtersApart").replaceChildren(...(S.step.filtersApart?.() ?? []).map(filterButton));
   $("tools").replaceChildren(...(S.step.tools?.() ?? []));
   $("conditions").hidden = !S.step.showsConditions;
   if (S.step.showsConditions) renderConditions($("conditions"));
@@ -62,7 +64,7 @@ function show(step, destination = {}) {
   step.goTo?.(destination);
   if (destination.query !== undefined || destination.tag !== undefined) {
     search.value = S.query = destination.query ?? "";
-    step.filter = "all";
+    step.filter = destination.filter ?? "all";
   }
   refresh();
   (main.querySelector(".content") ?? main).scrollTop = 0;

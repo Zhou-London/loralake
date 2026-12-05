@@ -1,6 +1,5 @@
 import importlib.util
 import json
-import math
 import subprocess
 import sys
 import threading
@@ -9,7 +8,7 @@ from dataclasses import dataclass
 from pathlib import Path
 
 from ..core.background import BackgroundQueue
-from ..core.buckets import BucketPlan
+from ..core.buckets import BucketPlan, ImageSize, bucket_size
 from ..core.console import console
 from ..core.errors import LoralakeError
 from . import diffpipe, sample
@@ -22,9 +21,7 @@ COMFYUI_DIR = diffpipe.DIFFUSION_PIPE_DIR / "submodules" / "ComfyUI"
 # Anima 模型卡里作者常用的采样器之一
 SAMPLER = "er_sde"
 SCHEDULER = "simple"
-SIZE_MULTIPLE = 16
 
-type ImageSize = tuple[int, int]
 type SampleProcess = subprocess.Popen[str]
 
 
@@ -51,14 +48,8 @@ def ensure_installed() -> None:
                            "不需要预览图时把预设里的 sample_count 设为 0")
 
 
-def _multiple_of_latent_patch(length: float) -> int:
-    return max(round(length / SIZE_MULTIPLE), 1) * SIZE_MULTIPLE
-
-
-def preview_size(buckets: BucketPlan, resolution: int) -> ImageSize:
-    ratio = buckets.most_common_aspect_ratio
-    return (_multiple_of_latent_patch(resolution * math.sqrt(ratio)),
-            _multiple_of_latent_patch(resolution / math.sqrt(ratio)))
+def preview_size(buckets: BucketPlan) -> ImageSize:
+    return bucket_size(buckets.most_common_aspect_ratio, max(buckets.resolutions))
 
 
 def pick_prompts(settings: TrainSettings, captions: Sequence[str]) -> list[str]:

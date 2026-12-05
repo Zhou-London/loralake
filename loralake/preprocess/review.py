@@ -12,7 +12,7 @@ from urllib.parse import unquote
 
 from PIL import Image
 
-from ..core.buckets import BucketPlan, image_aspect_ratio, plan_buckets
+from ..core.buckets import BucketPlan, ImageSize, image_aspect_ratio, plan_buckets
 from ..core.dataset import Record, TagsByCategory
 from ..core.files import replaced_atomically
 from ..core.images import has_transparency
@@ -72,6 +72,7 @@ class TagsJson(TypedDict):
 class ImageJson(CopyJson, TagsJson):
     rating: str
     dropped: bool
+    duplicate: bool
 
 
 class AutoDroppedJson(TypedDict):
@@ -96,7 +97,9 @@ class BucketsJson(TypedDict):
     revision: int
     batch: int
     uses: int
+    resolutions: int
     ratios: list[float]
+    sizes: list[list[ImageSize]]
     of: dict[str, int]
     dropped: int
     stepsPerEpoch: int
@@ -139,7 +142,7 @@ def _is_tags_by_category(value: object) -> TypeGuard[TagsByCategory]:
 class ReviewSession:
     def __init__(self, dataset_dir: Path, records: list[Record], dedup: DedupResult | None,
                  missing_tags: MissingTags, thumbnail_dir: Path, options: SelectOptions, batch_size: int,
-                 uses_of_each_image: int) -> None:
+                 uses_of_each_image: int, resolutions: tuple[int, ...]) -> None:
         auto_dropped = dedup.auto_dropped if dedup else frozenset()
         self.dataset_dir = dataset_dir
         self.thumbnail_dir = thumbnail_dir
@@ -149,9 +152,14 @@ class ReviewSession:
         self.groups = dedup.groups if dedup else []
         self.missing_tags = missing_tags
         self.curation = missing_tags.curation
+        if not self.curation.knows_why_dropped:
+            in_a_group = {key for group in self.groups for key in group.keys}
+            self.curation.dropped_as_duplicates = self.curation.dropped_keys & in_a_group
+            self.curation.knows_why_dropped = True
         self.options = options
         self.batch_size = batch_size
         self.uses_of_each_image = uses_of_each_image
+        self.resolutions = resolutions
         self.aspect_ratios = {key: image_aspect_ratio(dataset_dir / record.file)
                               for key, record in self.records.items()}
         self.lock = threading.Lock()
@@ -190,7 +198,7 @@ class ReviewSession:
         kept = frozenset(self.kept_keys)
         if self._planned is None or self._planned[0] != kept:
             self._planned = (kept, plan_buckets((self.aspect_ratios[key] for key in kept), self.batch_size,
-                                                self.uses_of_each_image))
+                                                self.uses_of_each_image, self.resolutions))
         return self._planned[1]
 
     def _buckets(self) -> BucketsJson:
@@ -198,7 +206,9 @@ class ReviewSession:
         self._replies_with_buckets += 1
         bucket_of = plan.buckets_of(list(self.aspect_ratios.values())) if plan.aspect_ratios else []
         return {"revision": self._replies_with_buckets, "batch": plan.batch_size, "uses": plan.uses_of_each_image,
-                "ratios": list(plan.aspect_ratios), "of": dict(zip(self.aspect_ratios, bucket_of)),
+                "resolutions": len(plan.resolutions), "ratios": list(plan.aspect_ratios),
+                "sizes": [plan.sizes_of(ratio) for ratio in plan.aspect_ratios],
+                "of": dict(zip(self.aspect_ratios, bucket_of)),
                 "dropped": plan.dropped, "stepsPerEpoch": plan.steps_per_epoch, "meanCrop": plan.mean_crop}
 
     def _tags(self, record: Record) -> TagsJson:
@@ -222,7 +232,8 @@ class ReviewSession:
 
     def _image(self, record: Record) -> ImageJson:
         return {**self._copy(record), **self._tags(record), "rating": record.rating,
-                "dropped": record.key in self.curation.dropped_keys}
+                "dropped": record.key in self.curation.dropped_keys,
+                "duplicate": record.key in self.curation.dropped_as_duplicates}
 
     def _auto_dropped(self) -> list[AutoDroppedJson]:
         copies_of: dict[str, list[CopyJson]] = {}
@@ -277,9 +288,9 @@ class ReviewSession:
         keys, dropped = set(self._known_keys(body.get("keys"))), bool(body.get("dropped"))
         with self.lock:
             if dropped:
-                self.curation.dropped_keys |= keys
+                self.curation.drop(keys, as_duplicates=bool(body.get("asDuplicates")))
             else:
-                self.curation.dropped_keys -= keys
+                self.curation.restore(keys)
             self.curation.save(self.dataset_dir)
             return {"buckets": self._buckets()}
 

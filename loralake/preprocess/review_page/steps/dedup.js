@@ -3,7 +3,7 @@ import {api} from "../server.js";
 import {setSelection} from "../selection.js";
 import {DATA, S, emit, images, isKept} from "../state.js";
 import {human, matches, parseQuery, tagSet} from "../tags.js";
-import {full, thumb, tile} from "../tiles.js";
+import {full, thumb, tile, whyOutOfConditions} from "../tiles.js";
 
 const LEAVING_MILLISECONDS = 300;
 const groupOf = new Map();
@@ -80,7 +80,9 @@ const step = {
   id: "dedup",
   label: "去重",
   filter: "pending",
+  dropsAsDuplicates: true,
   isOff: () => !DATA.options.dedup,
+  decorate: image => ({badge: whyOutOfConditions(image)}),
 
   count() {
     const pending = pendingCount();

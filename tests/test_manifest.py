@@ -9,6 +9,7 @@ from loralake.manifest import ManifestError, read_manifest, write_manifest
 from loralake.presets import Preset
 from loralake.train.layout import RunLayout
 from loralake.train.models import AnimaModels
+from loralake.visual.settings import VisualSettings
 from loralake.train.settings import AdapterSettings, DatasetSettings, ModelSettings, OptimizerSettings, TrainSettings
 
 BUCKETS = BucketPlan(aspect_ratios=(0.7, 1.4), images=(10, 6), batch_size=4, dropped=4, mean_crop=0.02)
@@ -106,3 +107,24 @@ def test_an_unreadable_manifest_names_the_file(tmp_path: Path, damage: dict[str,
 def test_a_missing_manifest_is_reported(tmp_path: Path) -> None:
     with pytest.raises(ManifestError):
         read_manifest(RunLayout(tmp_path))
+
+
+def test_runs_started_before_resolutions_were_recorded_with_the_buckets_keep_theirs(tmp_path: Path) -> None:
+    layout = _written(tmp_path, Preset())
+    manifest = json.loads(layout.manifest.read_text(encoding="utf-8"))
+    assert manifest["buckets"]["resolutions"] == [1024]
+    del manifest["buckets"]["resolutions"]
+    _rewritten(layout, buckets=manifest["buckets"])
+    recorded = read_manifest(layout)
+    assert recorded.same_buckets(BUCKETS)
+    assert not recorded.same_buckets(replace(BUCKETS, resolutions=(512, 1024)))
+
+
+def test_visual_settings_are_recorded_and_runs_started_before_they_existed_get_the_defaults(tmp_path: Path) -> None:
+    visual = VisualSettings(charts=("loss", "grad_norm"), average_fraction=0.05, average_min_steps=50)
+    layout = _written(tmp_path, replace(Preset(), visual=visual))
+    assert read_manifest(layout).preset.visual == visual
+    manifest = json.loads(layout.manifest.read_text(encoding="utf-8"))
+    del manifest["visual"]
+    layout.manifest.write_text(json.dumps(manifest), encoding="utf-8")
+    assert read_manifest(layout).preset.visual == VisualSettings()

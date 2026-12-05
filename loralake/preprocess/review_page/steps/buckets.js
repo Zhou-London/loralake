@@ -24,7 +24,9 @@ function shape(ratio) {
   return el("i", {class: "shape", style: `width: ${width}px; height: ${height}px`});
 }
 
+// 每个分辨率下的同一个桶各自截到 batch 的整数倍，零头都是这么多
 const cutOffIn = images => images * DATA.buckets.uses % DATA.buckets.batch;
+const usesInAnEpoch = () => DATA.buckets.uses * DATA.buckets.resolutions;
 
 function fewestToChange(kept, direction) {
   for (let images = 1; images <= DATA.buckets.batch; images++)
@@ -41,18 +43,19 @@ function lastBatch(kept) {
 }
 
 function summary() {
-  const {batch, dropped, uses, stepsPerEpoch, meanCrop} = DATA.buckets;
+  const {batch, dropped, stepsPerEpoch, meanCrop} = DATA.buckets;
   const stat = (label, value, alert) => el("span", {class: alert ? "alert" : ""}, label, el("b", {}, value));
   return el("div", {class: "bucket-summary"},
-    dropped ? stat(uses > 1 ? "截掉" : "用不上", dropped, true) : null,
-    stat("batch", batch), stat("每张", `×${uses}`), stat("步 / epoch", stepsPerEpoch),
+    dropped ? stat(usesInAnEpoch() > 1 ? "截掉" : "用不上", dropped, true) : null,
+    stat("batch", batch), stat("每张", `×${usesInAnEpoch()}`), stat("步 / epoch", stepsPerEpoch),
     stat("裁切", `${(meanCrop * 100).toFixed(1)}%`));
 }
 
-function bucketSection(ratio, members, shown) {
+function bucketSection(ratio, sizes, members, shown) {
   const kept = members.filter(isKept).length;
   return el("section", {class: "bucket"},
-    el("h2", {}, shape(ratio), asFraction(ratio), el("span", {}, kept), lastBatch(kept)),
+    el("h2", {}, shape(ratio), asFraction(ratio), el("span", {}, kept), lastBatch(kept),
+      el("span", {class: "sizes"}, sizes.map(([width, height]) => `${width}×${height}`).join(" · "))),
     el("div", {class: "grid"}, shown.map(image => tile(image.key))));
 }
 
@@ -75,7 +78,7 @@ export default {
     const sections = DATA.buckets.ratios.map((ratio, index) => {
       const members = candidates().filter(image => DATA.buckets.of[image.key] === index);
       const shown = members.filter(image => (showsDropped || isKept(image)) && matches(image, terms));
-      return {section: bucketSection(ratio, members, shown), shown};
+      return {section: bucketSection(ratio, DATA.buckets.sizes[index], members, shown), shown};
     });
     main.replaceChildren(...(sections.length ? [summary(), ...sections.map(({section}) => section)]
                                               : [emptyView("∅")]));

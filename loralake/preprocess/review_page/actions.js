@@ -1,6 +1,6 @@
 import {api, offerUndo} from "./server.js";
 import {move} from "./selection.js";
-import {DATA, images, emit, isKept} from "./state.js";
+import {DATA, S, images, emit} from "./state.js";
 import {rebuildTagIndex} from "./tags.js";
 
 function applyBuckets(buckets) {
@@ -12,22 +12,38 @@ function applyBuckets(buckets) {
 export async function setDropped(keys, dropped) {
   keys = keys.filter(key => images.get(key).dropped !== dropped);
   if (!keys.length) return;
-  const apply = value => {
-    for (const key of keys) images.get(key).dropped = value;
+  const asDuplicates = dropped && S.step.dropsAsDuplicates === true;
+  const before = keys.map(key => [images.get(key), images.get(key).duplicate]);
+  const apply = (value, duplicateOf) => {
+    for (const [image, wasDuplicate] of before) {
+      Object.assign(image, {dropped: value, duplicate: duplicateOf(wasDuplicate)});
+    }
     emit("imagesChanged", keys);
   };
-  apply(dropped);
+  apply(dropped, () => asDuplicates);
   let reply;
-  try { reply = await api("/api/drop", {keys, dropped}); } catch { return apply(!dropped); }
+  try {
+    reply = await api("/api/drop", {keys, dropped, asDuplicates});
+  } catch {
+    return apply(!dropped, wasDuplicate => wasDuplicate);
+  }
   applyBuckets(reply.buckets);
 }
 
-export async function keepOnly(keys) {
-  const chosen = new Set(keys);
-  const others = DATA.images.filter(image => isKept(image) && !chosen.has(image.key)).map(image => image.key);
-  const restored = keys.filter(key => images.get(key).dropped);
-  await Promise.all([setDropped(others, true), setDropped(restored, false)]);
-  offerUndo(`丢弃 ${others.length} 张`, () => Promise.all([setDropped(others, false), setDropped(restored, true)]));
+export async function invert(keys) {
+  const kept = keys.filter(key => !images.get(key).dropped);
+  const dropped = keys.filter(key => images.get(key).dropped);
+  const swap = (drop, restore) => Promise.all([setDropped(drop, true), setDropped(restore, false)])
+    .then(() => emit("viewChanged"));
+  await swap(kept, dropped);
+  offerUndo(`反选 ${keys.length} 张`, () => swap(dropped, kept));
+}
+
+export async function restoreAll(keys) {
+  const dropped = keys.filter(key => images.get(key).dropped);
+  await setDropped(dropped, false);
+  emit("viewChanged");
+  offerUndo(`恢复 ${dropped.length} 张`, () => setDropped(dropped, true).then(() => emit("viewChanged")));
 }
 
 export function toggleDrop(keys, advance) {

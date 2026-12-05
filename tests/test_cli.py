@@ -16,6 +16,7 @@ def test_no_arguments_shows_help() -> None:
     (["-t", "a", "-d", "b"], "--download 和 --train 不能同时使用"),
     (["stray"], "需要 --search"),
     (["-r", "some_run", "--rank", "4", "--lr", "1e-4", "-c", "default"], "不能再指定 --config, --rank, --lr"),
+    (["-t", "some_dataset", "--resolutions", "512,big"], "--resolutions 应为逗号分隔的整数（现在是 512,big）"),
 ])
 def test_usage_mistakes_are_explained_without_a_traceback(arguments: list[str], complaint: str) -> None:
     result = runner.invoke(app, arguments)
