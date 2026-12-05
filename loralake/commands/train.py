@@ -62,8 +62,10 @@ class TrainingJob:
         table.add_row("分桶", f"{len(buckets.aspect_ratios)} 种宽高比，"
                               f"{what_does_not_fill_a_batch(buckets) or '不丢图'}，平均裁切 {buckets.mean_crop:.1%}")
         warmup = f"，预热 {settings.warmup_steps:,} 步" if settings.warmup_steps else ""
-        table.add_row("LoRA", f"rank {settings.adapter.rank}，学习率 {settings.optimizer.lr:g}{warmup}，"
-                              f"{settings.optimizer.type}")
+        learning_rate = (f"学习率由 {settings.optimizer.type} 估计（d_coef {settings.optimizer.d_coef:g}）"
+                         if settings.optimizer.estimates_step_size else f"学习率 {settings.optimizer.lr:g}")
+        table.add_row("LoRA", f"rank {settings.adapter.rank}，{learning_rate}{warmup}，{settings.optimizer.type}，"
+                              f"训练时权重 {settings.adapter.dtype}")
         table.add_row("分辨率", "、".join(map(str, resolutions))
                                 + ("，激活检查点" if settings.activation_checkpointing else "")
                                 + ("，编译" if settings.compile else ""))

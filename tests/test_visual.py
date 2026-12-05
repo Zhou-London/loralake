@@ -5,13 +5,15 @@ from pathlib import Path
 
 import numpy as np
 import pytest
+from matplotlib.axes import Axes
+from matplotlib.figure import Figure
 from PIL import Image, ImageColor
 
-from loralake.visual.charts import AVERAGE_LINE, HEIGHT, WIDTH, MetricOverSteps, write_charts
+from loralake.visual.charts import AVERAGE_LINE, HEIGHT, WIDTH, Limit, MetricOverSteps, write_charts
 from loralake.visual.settings import VisualSettings, VisualSettingsError, check_visual_settings
 from loralake.visual.stats import StepStats, trailing_mean
 
-RECORDED_METRICS = ("loss", "grad_norm")
+RECORDED_METRICS = ("loss", "grad_norm", "prodigy_d")
 
 
 def _stats_with(losses: Iterable[float], metric: str = "loss") -> StepStats:
@@ -82,7 +84,7 @@ def test_more_steps_are_averaged_the_longer_the_training_has_run_unless_set_othe
 
 
 @pytest.mark.parametrize(("settings", "complaint"), [
-    (VisualSettings(charts=("loss", "lr")), "charts 里的 lr 不是训练时记录的指标（可用: loss, grad_norm）"),
+    (VisualSettings(charts=("loss", "lr")), "charts 里的 lr 不是训练时记录的指标（可用: loss, grad_norm, prodigy_d）"),
     (VisualSettings(average_fraction=1.5), "average_fraction 应在 0～1 之间（现在是 1.5）"),
     (VisualSettings(average_fraction=-0.1), "average_fraction 应在 0～1 之间（现在是 -0.1）"),
     (VisualSettings(average_min_steps=0), "average_min_steps 不能小于 1（现在是 0）"),
@@ -108,11 +110,42 @@ def test_a_chart_is_an_image_with_the_average_drawn_on_it(tmp_path: Path, losses
     assert list(tmp_path.iterdir()) == [tmp_path / "loss.png"]
 
 
+def _drawn(chart: MetricOverSteps, values: Iterable[float]) -> Axes:
+    axes = Figure().add_subplot()
+    assert chart.draw(axes, _stats_with(values, chart.metric), 10)
+    return axes
+
+
+def test_on_a_log_scale_every_step_is_inside_the_chart_and_what_cannot_be_drawn_is_left_out() -> None:
+    chart = MetricOverSteps("grad_norm", log_scale=True)
+    axes = _drawn(chart, [0.05, 0.03, 0.0, -1.0, math.nan, math.inf, 0.04] * 20 + [0.7])
+    low, high = axes.get_ylim()
+    assert 0.02 < low < 0.03 and 0.7 < high < 1
+    assert {0.05, 0.1, 0.2, 0.5} <= set(axes.get_yticks())
+    axes = _drawn(chart, [1e-6, 1e-2, 30.0])
+    low, high = axes.get_ylim()
+    assert low < 1e-6 and high > 30 and 2e-6 not in axes.get_yticks()
+    for values in ([0.5], [0.5, 0.5, 0.5]):
+        low, high = _drawn(chart, values).get_ylim()
+        assert 0 < low < 0.5 < high
+    assert _drawn(MetricOverSteps("grad_norm"), [0.05] * 99 + [0.7]).get_ylim()[1] < 0.7
+
+
+@pytest.mark.parametrize(("log_scale", "values", "drawn"), [
+    (True, [0.05, 0.2, 0.7], True), (True, [0.5, 3.0, 0.8], True), (True, [0.001, 0.002, 0.09], False),
+    (False, [0.5, 3.0, 0.8], True), (False, [0.05, 0.2, 0.7], False)])
+def test_a_limit_is_drawn_when_the_values_come_near_it(log_scale: bool, values: list[float], drawn: bool) -> None:
+    axes = _drawn(MetricOverSteps("grad_norm", log_scale=log_scale, limit=Limit(1.0, "gradient clipping")), values)
+    low, high = axes.get_ylim()
+    assert (low <= 1.0 <= high) == drawn
+    assert ("gradient clipping" in [line.get_label() for line in axes.get_lines()]) == drawn
+
+
 def test_every_chart_asked_for_gets_its_own_file_unless_it_has_no_numbers_to_draw(tmp_path: Path) -> None:
     stats = StepStats()
     for step in range(1, 30):
-        stats.record(step, {"loss": 0.1 + step / 100, "grad_norm": 0.5, "lora_max": math.nan})
-    charts = [MetricOverSteps("loss"), MetricOverSteps("grad_norm"), MetricOverSteps("lora_max"),
-              MetricOverSteps("never recorded")]
+        stats.record(step, {"loss": 0.1 + step / 100, "grad_norm": 0.5, "lora_max": math.nan, "skipped": 0})
+    charts = [MetricOverSteps("loss"), MetricOverSteps("grad_norm", log_scale=True), MetricOverSteps("lora_max"),
+              MetricOverSteps("skipped", log_scale=True), MetricOverSteps("never recorded")]
     assert write_charts(charts, stats, 5, tmp_path) == [tmp_path / "loss.png", tmp_path / "grad_norm.png"]
     assert sorted(file.name for file in tmp_path.iterdir()) == ["grad_norm.png", "loss.png"]

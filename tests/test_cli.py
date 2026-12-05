@@ -1,3 +1,5 @@
+from pathlib import Path
+
 import pytest
 from typer.testing import CliRunner
 
@@ -23,6 +25,16 @@ def test_usage_mistakes_are_explained_without_a_traceback(arguments: list[str], 
     assert result.exit_code == USAGE_ERROR_EXIT_CODE
     assert complaint in result.output
     assert "Traceback" not in result.output
+
+
+def test_a_learning_rate_cannot_be_given_to_an_optimizer_that_estimates_its_own(tmp_path: Path) -> None:
+    preset = tmp_path / "prodigy.yaml"
+    preset.write_text("train:\n  optimizer:\n    type: Prodigy\n  adapter:\n    dtype: float32\n", encoding="utf-8")
+    result = runner.invoke(app, ["-t", "no_such_dataset_anywhere", "-c", str(preset), "--lr", "1e-4"])
+    assert result.exit_code == USAGE_ERROR_EXIT_CODE
+    assert "学习率由它自己估计，--lr 不起作用" in result.output
+    without_lr = runner.invoke(app, ["-t", "no_such_dataset_anywhere", "-c", str(preset)])
+    assert without_lr.exit_code == 1 and "--lr" not in without_lr.output
 
 
 def test_the_attention_backend_can_be_changed_when_resuming() -> None:

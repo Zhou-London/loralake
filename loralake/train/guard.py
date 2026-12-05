@@ -32,7 +32,7 @@ if TYPE_CHECKING:
 
 
 class PrepareInputs(Protocol):
-    def __call__(self, batch: dict[str, list[str]], *args: object, **kwargs: object) -> FeaturesAndLabel: ...
+    def __call__(self, batch: Batch, *args: object, **kwargs: object) -> FeaturesAndLabel: ...
 
 
 class DiffusionPipeModel(Protocol):
@@ -67,6 +67,13 @@ HOLD_POLL_SECONDS = 0.2
 MAX_LISTED = 20
 MAX_REMEMBERED_BATCHES = 8
 UNKNOWN_IMAGE_CAPTION_EXCERPT = 30
+TAG_SEPARATOR = ","
+# 日志里一步一行，t 和 images 两栏都是一个样本一项，用它隔开
+SAMPLE_SEPARATOR = ","
+# 这个样本的 caption 被换成了空的（uncond_fraction），diffusion-pipe 把它是哪张图也一并抹掉了
+NO_CAPTION_IMAGE = "uncond"
+# 没有时间步可写时也占住这一栏，后面的 images 才不会错位
+NO_TIMESTEPS = "nan"
 LAYER_INDEX = re.compile(r"^(\d+)\.")
 MAIN_PROCESS_RANK = "0"
 MAX_SEED = 2**31
@@ -93,8 +100,15 @@ class DatasetToml(TypedDict, total=False):
     directory: list[DirectoryToml]
 
 
+class Batch(TypedDict, total=False):
+    caption: list[str]
+    # 每个样本是（tar 文件, 图片路径）；caption 被换成空的那些样本两项都是 None
+    image_spec: list[tuple[str | None, str | None]]
+
+
 class BatchInfo(TypedDict, total=False):
     captions: list[str]
+    image_files: list[str | None]
     t: list[float]
     shape: list[int]
 
@@ -125,13 +139,25 @@ def _argument(flag: str) -> str:
     raise SystemExit(f"{LOG_PREFIX} 缺少参数 {flag}")
 
 
-def _image_names_by_caption(config: TrainToml) -> dict[str, str]:
-    names: dict[str, str] = {}
+def _tags(caption: str) -> frozenset[str]:
+    # cache_shuffle_num 大于 0 时，每次用的 caption 是打乱了标签顺序的，所以按标签的集合认，不按原文
+    return frozenset(tag.strip() for tag in caption.split(TAG_SEPARATOR))
+
+
+def _image_files(batch: Batch) -> list[str | None]:
+    try:
+        return [image_file for _, image_file in batch.get("image_spec") or []]
+    except (TypeError, ValueError):  # 认不出图片不能连时间步也一起丢掉
+        return []
+
+
+def _image_names_by_tags(config: TrainToml) -> dict[frozenset[str], str]:
+    names: dict[frozenset[str], str] = {}
     try:
         dataset = cast(DatasetToml, tomllib.loads(Path(config["dataset"]).read_text(encoding="utf-8")))
         for directory in dataset.get("directory", []):
             for caption_file in Path(directory["path"]).glob("*.txt"):
-                names.setdefault(caption_file.read_text(encoding="utf-8").strip(), caption_file.stem)
+                names.setdefault(_tags(caption_file.read_text(encoding="utf-8")), caption_file.stem)
     except (OSError, KeyError, tomllib.TOMLDecodeError):
         pass
     return names
@@ -151,18 +177,19 @@ def _write_json(path: Path, data: NanReport) -> None:
 
 
 class BatchRecorder:
-    def __init__(self, image_names_by_caption: dict[str, str]) -> None:
-        self.image_names_by_caption = image_names_by_caption
+    def __init__(self, image_names_by_tags: dict[frozenset[str], str]) -> None:
+        self.image_names_by_tags = image_names_by_tags
         self.info_by_latents_pointer: dict[int, BatchInfo] = {}
         self.current: FeaturesAndLabel | None = None
         self.current_epoch: int | None = None
 
-    def remember(self, features: Tensors, batch: dict[str, list[str]]) -> None:
+    def remember(self, features: Tensors, batch: Batch) -> None:
         import torch
         try:
             t = features[1]
             info: BatchInfo = {
                 "captions": list(batch.get("caption") or []),
+                "image_files": _image_files(batch),
                 "t": t.detach().float().flatten().tolist() if torch.is_tensor(t) else [],
                 "shape": list(features[0].shape),
             }
@@ -181,8 +208,19 @@ class BatchRecorder:
             return {}
 
     def image_names(self, info: BatchInfo) -> list[str]:
-        return [self.image_names_by_caption.get(caption.strip(), caption[:UNKNOWN_IMAGE_CAPTION_EXCERPT])
-                for caption in info.get("captions", [])]
+        captions = info.get("captions", [])
+        image_files = info.get("image_files", [])
+        if len(image_files) != len(captions):
+            image_files = [None] * len(captions)
+        return [self._image_name(caption, image_file) for caption, image_file in zip(captions, image_files)]
+
+    def _image_name(self, caption: str, image_file: str | None) -> str:
+        # diffusion-pipe 把每个样本是哪张图带在 batch 里；没带的时候，按 caption 的标签找 caption 文件
+        if image_file:
+            return Path(image_file).stem
+        if not caption.strip():
+            return NO_CAPTION_IMAGE
+        return self.image_names_by_tags.get(_tags(caption), caption[:UNKNOWN_IMAGE_CAPTION_EXCERPT])
 
 
 class PreviewPause:
@@ -234,12 +272,14 @@ class NanGuard:
 
         step = engine.global_steps + 1
         info = self.recorder.current_info()
-        t = info.get("t") or [float("nan")]
+        timesteps = SAMPLE_SEPARATOR.join(f"{t:.3f}" for t in info.get("t", [])) or NO_TIMESTEPS
         epoch = self.recorder.current_epoch
         epoch_text = f"epoch {epoch} " if epoch is not None else ""
+        step_size_estimate = _step_size_estimate(engine)
+        step_size_text = f"d {step_size_estimate:.4g} " if step_size_estimate is not None else ""
         _say(f"step {step} {epoch_text}loss {loss_value:.4g} grad_norm {grad_norm:.4g} "
-             f"lora_max {weight_max_value:.4g} t {min(t):.3f}-{max(t):.3f} "
-             f"images {','.join(self.recorder.image_names(info))}")
+             f"lora_max {weight_max_value:.4g} {step_size_text}t {timesteps} "
+             f"images {SAMPLE_SEPARATOR.join(self.recorder.image_names(info))}")
         if all_finite:
             self.updates_skipped_in_a_row = 0
             return True
@@ -277,6 +317,15 @@ class NanGuard:
             sys.stdout.flush()
             sys.stderr.flush()
             os._exit(NAN_EXIT_CODE)
+
+
+def _step_size_estimate(engine: DeepSpeedEngine) -> float | None:
+    # Prodigy 这类自己估计步长的优化器把估计值 d 放在参数组里，diffusion-pipe 往 TensorBoard 写的也是它。
+    # 在更新之前读到的，正是这一步要用的那个
+    try:
+        return float(engine.optimizer.param_groups[0]["d"])
+    except (AttributeError, IndexError, KeyError, TypeError, ValueError):
+        return None
 
 
 def _no_update(*args: object, **kwargs: object) -> None:
@@ -369,7 +418,7 @@ def install(recorder: BatchRecorder, nan_guard: NanGuard, checkpoint_every_n_ste
         if not getattr(model, ALREADY_RECORDING_INPUTS_MARK, False):
             prepare_inputs = model.prepare_inputs
 
-            def prepare_and_remember(batch: dict[str, list[str]], *a: object, **k: object) -> FeaturesAndLabel:
+            def prepare_and_remember(batch: Batch, *a: object, **k: object) -> FeaturesAndLabel:
                 features, label = prepare_inputs(batch, *a, **k)
                 recorder.remember(features, batch)
                 return features, label
@@ -438,7 +487,7 @@ def main() -> None:
     options = config.get(CONFIG_TABLE, {})
     use_attention_backend(options.get(ATTENTION_BACKEND, FLASH_ATTENTION))
     output_dir = Path(config["output_dir"])
-    recorder = BatchRecorder(_image_names_by_caption(config))
+    recorder = BatchRecorder(_image_names_by_tags(config))
     pause_seconds = float(options.get(PAUSE_AFTER_SAVE_SECONDS, 0))
     install(recorder, NanGuard(seed, output_dir / EVENTS_DIR, recorder),
             checkpoint_every_n_steps=int(options.get(CHECKPOINT_EVERY_N_STEPS, 0)) or None,

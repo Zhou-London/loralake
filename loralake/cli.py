@@ -225,6 +225,9 @@ def main(
             activation_checkpointing=activation_checkpointing, attention_backend=attention_backend,
             auto_upload=auto_upload)
         preset = overrides.apply_to(_load_preset(preset_name))
+        if lr is not None and preset.train.optimizer.estimates_step_size:
+            raise _usage_error(ctx, f"预设里的优化器是 {preset.train.optimizer.type}，学习率由它自己估计，--lr 不起作用；"
+                                    "要让步子大一些或小一些，改预设里的 optimizer.d_coef")
         if review_dataset:
             return review(dataset, preset, frozenset(overrides.given), port, config)
         if preprocess_dataset:

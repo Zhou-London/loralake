@@ -6,7 +6,8 @@ from . import guard
 
 ANSI_ESCAPE = re.compile(r"\x1b\[[0-9;]*[A-Za-z]")
 STEP_FINISHED = re.compile(r"steps: (\d+) loss: (\S+)")
-GUARD_STEP = re.compile(re.escape(guard.LOG_PREFIX) + r" step (\d+) (?:epoch (\d+) )?.*?grad_norm (\S+)")
+GUARD_STEP = re.compile(re.escape(guard.LOG_PREFIX)
+                        + r" step (\d+) (?:epoch (\d+) )?.*?grad_norm (\S+)(?: lora_max \S+(?: d (\S+))? t (\S+))?")
 GUARD_PAUSED = re.compile(re.escape(guard.LOG_PREFIX) + r" paused step (\d+)")
 GUARD_SKIPPED = re.compile(re.escape(guard.LOG_PREFIX) + r" skipped step (\d+)")
 DATASET_LOADING = re.compile(r"Grouped metadata is not cached|Found grouped metadata cache")
@@ -36,6 +37,10 @@ class StepFinished:
 class GuardStepLogged:
     epoch: int | None
     grad_norm: str
+    # 这一步 batch 里每个样本的时间步，和日志里一样用逗号隔开
+    timesteps: str = guard.NO_TIMESTEPS
+    # 优化器估计的步长，只有 Prodigy 这类自己估计步长的优化器有
+    step_size_estimate: str | None = None
 
 
 @dataclass(frozen=True)
@@ -125,7 +130,7 @@ def parse_line(raw_line: str) -> LogEvent | None:
     if match := STEP_FINISHED.search(line):
         return StepFinished(int(match[1]), match[2])
     if match := GUARD_STEP.search(line):
-        return GuardStepLogged(int(match[2]) if match[2] else None, match[3])
+        return GuardStepLogged(int(match[2]) if match[2] else None, match[3], match[5] or guard.NO_TIMESTEPS, match[4])
     if GUARD_PAUSED.search(line):
         return PausedForPreviews()
     if match := GUARD_SKIPPED.search(line):

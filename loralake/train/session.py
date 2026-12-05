@@ -6,13 +6,13 @@ from rich.text import Text
 from ..core.buckets import BucketPlan
 from ..core.console import console
 from ..core.errors import ExitCode
-from ..visual.charts import MetricOverSteps, write_charts
+from ..visual.charts import write_charts
 from ..visual.settings import VisualSettings
 from ..visual.stats import StepStats
 from . import diffpipe, guard
 from .layout import RunLayout
 from .logparse import LogEvent
-from .metrics import StepMetricsFromLog
+from .metrics import StepMetricsFromLog, chart_of
 from .preview import Previewer
 from .progress import TrainingProgress
 from .settings import TrainSettings
@@ -66,7 +66,7 @@ def _write_stats(layout: RunLayout, stats: StepStats, visual: VisualSettings) ->
         return
     try:
         stats.write(layout.step_stats)
-        write_charts(map(MetricOverSteps, visual.charts), stats, visual.averaged_steps(len(stats)), layout.root)
+        write_charts(map(chart_of, visual.charts), stats, visual.averaged_steps(len(stats)), layout.root)
     except OSError as e:
         console.print(f"[yellow]保存训练统计和曲线失败：{e}")
 

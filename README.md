@@ -306,7 +306,7 @@ llk -t hatsune_miku --trigger miku --max-steps 1500 --name miku_v1
 |---|---|---|---|
 | `--name NAME` | 输出目录名 | | `<数据集>_<时间>` |
 | `--rank N` | LoRA rank | `adapter.rank` | 32 |
-| `--lr X` | 学习率 | `optimizer.lr` | 2e-5 |
+| `--lr X` | 学习率；优化器是 Prodigy 时不能用（见「[自动估计学习率](#自动估计学习率prodigy)」） | `optimizer.lr` | 2e-5 |
 | `--max-steps N` | 训练的总步数（一步是一个 batch 的一次权重更新） | `max_steps` | 2000 |
 | `--micro-batch-size-per-gpu N` | batch 大小 | `micro_batch_size_per_gpu` | 4 |
 | `--resolutions N[,N...]` | 训练分辨率，逗号分隔（如 `768,1024`）；写几个，每个 epoch 就按每个分辨率把所有图各过一遍（见下文「[分桶和重复](#分桶和重复)」） | `dataset.resolutions` | 1024 |
@@ -325,7 +325,7 @@ output/<name>/
 ├── <name>.safetensors           练完全部步数的 LoRA（本身就是 ComfyUI 格式）
 ├── <name>-<步数>.safetensors    中间各次保存的 LoRA，训练中每保存一次就多一个
 ├── samples/                     各次保存的 LoRA 出的预览图（`sample_count` 大于 0 时才有）
-├── stats.csv / loss.png         每一步的统计和画出来的曲线，每次保存时更新（见下文「[训练统计和曲线](#训练统计和曲线visual)」）
+├── stats.csv / <指标>.png       每一步的统计和画出来的曲线（loss.png、grad_norm.png），每次保存时更新（见下文「[训练统计和曲线](#训练统计和曲线visual)」）
 ├── run.json                     本次用到的全部设置，续训时沿用
 ├── train.log                    diffusion-pipe 的完整输出
 ├── dataset.toml / train.toml    生成的 diffusion-pipe 配置
@@ -369,14 +369,16 @@ llk --resume miku_v1
 
 每次保存 LoRA 时，llk 把到这一步为止的统计写到 `output/<name>/` 下，训练结束、中断或失败时再写一次；开了 `auto_upload` 时和 LoRA 一起上传：
 
-- `stats.csv`：一步一行，列是 `step` 和训练时记录的各个指标：`epoch`、`loss`、`grad_norm`（梯度范数）、`skipped`（1 表示这一步梯度出现 NaN/inf、没有更新权重）。想换一种平滑方式或者和别的训练对比，用这份数据自己画。
+- `stats.csv`：一步一行，列是 `step` 和训练时记录的各个指标：`epoch`、`loss`、`grad_norm`（梯度范数）、`timestep`（这一步 batch 里各个样本时间步的平均，0～1，越大噪声越强）、`skipped`（1 表示这一步梯度出现 NaN/inf、没有更新权重）；优化器是 Prodigy 时还有 `prodigy_d`（它估计的步长）。单步的 loss 和梯度范数主要随 `timestep` 变，比较两段训练时按它分组再比，比直接比平均干净。想换一种平滑方式或者和别的训练对比，用这份数据自己画。
 - `loss.png`：浅色是每一步的 loss，深色是近 N 步的平均，N 写在图例里。整条曲线都按画图时的 N 平均，最右端就是进度条上的数；所以后面保存的图里，前面那段曲线会比当时画的更平。纵轴只包住单步值中间 90% 的范围，跳得更高或更低的画到图框为止。
+- `grad_norm.png`：每一步裁剪之前的梯度范数，同样是浅色的单步值和深色的近 N 步平均。偶尔的一步会比平时大十倍以上，这些尖峰正是要看的，所以纵轴是对数的，每一步都画在图里，不截掉。红色虚线是梯度裁剪的阈值（1.0）：超过它的那几步，梯度被按比例缩小到 1.0 再更新权重。最大的一步还不到阈值的十分之一时不画这条线。梯度是 NaN/inf 的那一步（见「[出现 NaN 时](#出现-nan-时)」）在图上是空的。
+- `prodigy_d.png`：只有优化器是 Prodigy 时才有，是它估计的步长 d，对数纵轴（见「[自动估计学习率](#自动估计学习率prodigy)」）。
 
 画哪些图、怎么平均，在预设的 `visual` 一节里设：
 
 | 键 | 作用 | 内置默认 |
 |---|---|---|
-| `charts` | 画哪些指标，每个指标一张 `<指标>.png`；`stats.csv` 里除 `step` 以外的列都可以写，如 `[loss, grad_norm]`；写 `[]` 就只存 `stats.csv` | `[loss]` |
+| `charts` | 画哪些指标，每个指标一张 `<指标>.png`；`stats.csv` 里除 `step` 以外的列都可以写；写 `[]` 就只存 `stats.csv`；这次训练没有记录的指标不出图 | `[loss, grad_norm, prodigy_d]` |
 | `average_fraction` | 平均的窗口 N 占已记录步数的比例（0～1）。调大更平，调小反应更快 | 0.1 |
 | `average_min_steps` | N 最少是多少步；上一项写 0 时就是固定取这么多步 | 10 |
 
@@ -416,6 +418,17 @@ llk --resume miku_v1
 
 已知的一个来源是 PyTorch 在 H100/H200/B200/B300 上默认使用的 cuDNN 注意力后端，它的反向传播偶尔会算出 NaN（[pytorch/pytorch#196678](https://github.com/pytorch/pytorch/issues/196678)）。默认的 `attention_backend: flash` 把它关掉，改用 flash attention，`train.log` 开头有一行「注意力后端: flash」。
 
+### 自动估计学习率：Prodigy
+
+预设里把 `optimizer.type` 写成 `Prodigy`、`adapter.dtype` 写成 `float32`，学习率就不用自己试了：它从一个很小的步长（1e-6）起步，在训练中估计合适的步长 d。用的是 diffusion-pipe 从 [pytorch_optimizer](https://github.com/kozistr/pytorch_optimizer) 里取的实现，估计步长和更新权重的公式与[官方的 Prodigy](https://github.com/konstmish/prodigy) 一致。
+
+- `optimizer.lr` 不起作用，llk 传给它的学习率固定是 1（作者的建议），命令行也不能再加 `--lr`。觉得学得太猛或太慢，改 `optimizer.d_coef`：估计出来的步长乘上它，比如 0.5 或 2。
+- `warmup_steps` 可以设 0，留着也行：llk 总是打开 `safeguard_warmup`，预热不会让它把步长估大。同时打开的还有 `bias_correction`，这两项加上 `weight_decay: 0.01` 是作者对训练扩散模型的建议。
+- `model.llm_adapter_lr` 必须是 0：它对所有参数用同一个步长，不能给 LLM adapter 单独设学习率。
+- `adapter.dtype` 必须是 `float32`，写 `bfloat16` 会报错。别的几个优化器带 Kahan 补偿，bf16 权重上很小的更新不会被舍入掉；Prodigy 没有。
+- 进度条上多一项 `d`，`stats.csv` 多一列 `prodigy_d`，并画成 `prodigy_d.png`。d 乘上学习率（1，预热期间更小）就是实际的步长，可以和手动设学习率时的 `optimizer.lr` 比较。
+- 梯度裁剪、NaN 时跳过更新、续训都和别的优化器一样；d 随训练状态一起保存。
+
 ### 注意力后端：`attention_backend`
 
 Anima 的注意力都经过 PyTorch 的 `scaled_dot_product_attention`，由哪个实现来算可以在预设的 `train` 里用 `attention_backend` 选，也可以在训练或续训时加 `--attention-backend`：
@@ -432,7 +445,7 @@ Anima 的注意力都经过 PyTorch 的 `scaled_dot_product_attention`，由哪�
 - `fa4` 需要 `flash-attn-4`。Docker 镜像里已经装了；用 `install.sh` 装的环境要自己装：`pip install -e '.[fa4]' -c env/constraints.txt`。
 - 哪个更快取决于显卡和 cuDNN 的版本，没有现成的数字，要在自己的机器上各跑几十步比 `train.log` 里的 `iter time`。
 
-每跳过一步，`output/<name>/checkpoints/nan_events/` 下多一个 `.json`，记着步数、时间步 t、loss、这一步用到的图片和梯度出问题的层。`train.log` 里每一步多一行 `[loralake]`，记录 loss、梯度范数、LoRA 权重最大值、时间步和图片；开头一行是这次的随机种子，设置环境变量 `LORALAKE_SEED=<种子>` 再训练可以复现同样的随机数。
+每跳过一步，`output/<name>/checkpoints/nan_events/` 下多一个 `.json`，记着步数、时间步 t、loss、这一步用到的图片和梯度出问题的层。`train.log` 里每一步多一行 `[loralake]`，记录 loss、梯度范数、LoRA 权重最大值，以及 batch 里每个样本的时间步（`t`）和图片（`images`，caption 文件名），两栏都用逗号隔开、顺序相同，可以查某一步的尖峰对应哪几张图；按 `uncond_fraction` 去掉了 caption 的样本，图片一栏写的是 `uncond`；开头一行是这次的随机种子，设置环境变量 `LORALAKE_SEED=<种子>` 再训练可以复现同样的随机数。
 
 ## 预设
 
@@ -461,7 +474,6 @@ preprocess:
 train:
   max_steps: 2000         # 训练的总步数，一步是一个 batch 的一次权重更新
   micro_batch_size_per_gpu: 4   # batch 大小
-  warmup_steps: 0         # 开头这么多步里学习率从接近 0 线性升到 optimizer.lr（diffusion-pipe 的示例配置是 100）
   save_every_n_steps: 200 # 每隔多少步保存 LoRA，llk 同时保存训练状态（用于 --resume）；结束时总会保存
   activation_checkpointing: true   # 激活检查点，省显存
   uncond_fraction: 0      # 以空 caption 训练的比例
@@ -470,15 +482,20 @@ train:
     resolutions: [1024]   # 训练分辨率，可以写 1～3 个（如 [768, 1024]），每个 epoch 按每个分辨率把所有图各过一遍
     num_repeats: auto     # 每个 epoch 每张图用几次；auto 取让每个桶都凑满 batch 的值（见「分桶和重复」）
     cache_shuffle_num: 0  # 每张图生成几种打乱 tag 顺序的 caption，0 是不打乱，auto 等于 batch 大小
-  model:
-    llm_adapter_lr: 0     # LLM adapter 的学习率，0 是不训练它（作者的建议；数据很多、全新概念很多时才值得试）
-    shift: 1              # 时间步偏移，大于 1 时多训练噪声大的时间步，1 是不偏移
   adapter:
     rank: 32
+    dtype: bfloat16       # 训练时 LoRA 权重的精度：bfloat16 或 float32。优化器的状态跟着它；float32 多占一点显存。
+                          # 保存出来的 LoRA 总是 bf16，前向计算也总是 bf16
   optimizer:
-    type: adamw_optimi    # 也可用 StableAdamW、AdamW8bitKahan（LoRA 权重是 bf16，只支持带 Kahan 补偿的优化器）
-    lr: 2.0e-5            # Anima 作者的建议：rank 32 的 LoRA 从 2e-5 起步，再按效果增减
+    type: adamw_optimi    # 也可用 StableAdamW、AdamW8bitKahan，或者自己估计学习率的 Prodigy（要配 adapter.dtype: float32，见「自动估计学习率」）
     weight_decay: 0.01    # 权重衰减
+    d_coef: 1             # 只有 Prodigy 用：它估计出来的步长乘上这个数
+    # 下面三项是手动设学习率时才要管的，type 是 Prodigy 时可以不动
+    lr: 2.0e-5            # 学习率，Prodigy 不用它。Anima 作者的建议：rank 32 的 LoRA 从 2e-5 起步，再按效果增减
+  warmup_steps: 0         # 开头这么多步里学习率从接近 0 线性升上去（diffusion-pipe 的示例配置是 100）；用 Prodigy 时可以是 0
+  model:
+    llm_adapter_lr: 0     # LLM adapter 的学习率，0 是不训练它（作者的建议；数据很多、全新概念很多时才值得试）；用 Prodigy 时必须是 0
+    shift: 1              # 时间步偏移，大于 1 时多训练噪声大的时间步，1 是不偏移
   attention_backend: flash   # 注意力后端：flash、cudnn 或 fa4（见「注意力后端」）
   sample_count: 0         # 每次保存 LoRA 后用它出几张预览图，0 是不出图（见「训练中出预览图」）
   sample_prompts: []      # 预览图的正向提示词（列表），轮流使用；不写就从训练集的 caption 里固定挑几条
@@ -494,7 +511,7 @@ train:
   auto_upload: false      # 每次保存后在后台把训练输出上传到 HF_REPO（见「训练时自动上传」）
 
 visual:                   # 训练统计画成什么图（见「训练统计和曲线」）
-  charts: [loss]          # 每次保存时画哪些指标，可以写 loss、grad_norm、epoch、skipped
+  charts: [loss, grad_norm, prodigy_d]  # 每次保存时画哪些指标，还可以写 timestep、epoch、skipped
   average_fraction: 0.1   # 进度条和图上的平均取最近多少步：已记录步数的这么一部分
   average_min_steps: 10   # 这个平均最少取多少步；上一项写 0 时就是固定取这么多步
 ```
@@ -573,7 +590,8 @@ loralake/
 │                  模型查找（models）、配置生成（settings）、旧版设置的换算（legacy）
 ├── transfer/      打包和解压（archive）、Hugging Face 仓库（hub）、训练中自动上传（auto_upload）
 └── visual/        统计和画图，不依赖训练：一步一行的指标表和滑动平均（stats）、
-                   图表（charts，一种图一个类）、预设的 visual 一节（settings）
+                   图表（charts，一种图一个类）、预设的 visual 一节（settings）；
+                   哪个指标用哪种画法由 train/metrics 定
 tests/             单元测试，几秒钟跑完，不需要显卡和网络
 ```
 

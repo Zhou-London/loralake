@@ -6,8 +6,8 @@ import pytest
 from loralake.core.buckets import BucketPlan
 from loralake.train import guard
 from loralake.train.models import AnimaModels
-from loralake.train.settings import (DatasetSettings, Repeats, SettingsError, TrainSettings, check_settings,
-                                     dataset_config, training_config)
+from loralake.train.settings import (AdapterSettings, DatasetSettings, ModelSettings, OptimizerSettings, Repeats,
+                                     SettingsError, TrainSettings, check_settings, dataset_config, training_config)
 
 MODELS = AnimaModels(dit=Path("dit.safetensors"), qwen3=Path("qwen3.safetensors"), vae=Path("vae.safetensors"))
 BUCKETS = BucketPlan(aspect_ratios=(1.0,), images=(8,), batch_size=4, dropped=0, mean_crop=0.0)
@@ -101,3 +101,73 @@ def test_the_epochs_given_to_diffusion_pipe_count_every_resolution() -> None:
     at_two = training_config(MODELS, settings, replace(BUCKETS, resolutions=(512, 1024)), Path("dataset.toml"),
                              Path("checkpoints"))
     assert (BUCKETS.steps_per_epoch, at_one["epochs"], at_two["epochs"]) == (2, 51, 26)
+
+
+PRODIGY = replace(TrainSettings(), optimizer=OptimizerSettings(type="Prodigy"), adapter=AdapterSettings(dtype="float32"))
+
+
+def _config_with(optimizer: OptimizerSettings, adapter: AdapterSettings = AdapterSettings()) -> dict[str, object]:
+    settings = replace(TrainSettings(), optimizer=optimizer, adapter=adapter, warmup_steps=100)
+    check_settings(settings)
+    return dict(training_config(MODELS, settings, BUCKETS, Path("dataset.toml"), Path("checkpoints")))
+
+
+def test_optimizers_with_a_set_learning_rate_train_at_that_rate() -> None:
+    config = _config_with(OptimizerSettings(type="adamw_optimi", lr=1e-4, weight_decay=0.02, d_coef=3.0))
+    assert config["optimizer"] == {"type": "adamw_optimi", "lr": 1e-4, "betas": [0.9, 0.99], "weight_decay": 0.02,
+                                   "eps": 1e-8, "foreach": True}
+
+
+@pytest.mark.parametrize("optimizer", ["adamw_optimi", "StableAdamW", "AdamW8bitKahan"])
+@pytest.mark.parametrize("dtype", ["bfloat16", "float32"])
+def test_lora_weights_are_trained_in_the_precision_asked_for_and_saved_as_bf16(optimizer: str, dtype: str) -> None:
+    config = _config_with(OptimizerSettings(type=optimizer), AdapterSettings(rank=16, dtype=dtype))
+    assert config["adapter"] == {"type": "lora", "rank": 16, "dtype": dtype}
+    assert config["save_dtype"] == "bfloat16"
+    assert AdapterSettings().dtype == "bfloat16"
+
+
+@pytest.mark.parametrize("name", ["Prodigy", "prodigy", "PRODIGY"])
+def test_prodigy_estimates_the_learning_rate_itself(name: str) -> None:
+    config = _config_with(OptimizerSettings(type=name, lr=1e-4, weight_decay=0.02, d_coef=0.5),
+                          AdapterSettings(dtype="float32"))
+    # pytorch_optimizer 里的名字，大小写一字不差；lr 是 1，预设里写的 lr 不起作用
+    assert config["optimizer"] == {"type": "Prodigy", "lr": 1.0, "betas": [0.9, 0.99], "weight_decay": 0.02,
+                                   "eps": 1e-8, "d_coef": 0.5, "safeguard_warmup": True, "bias_correction": True}
+    assert config["adapter"] == {"type": "lora", "rank": 32, "dtype": "float32"}
+    assert (config["save_dtype"], config["warmup_steps"], config["gradient_clipping"]) == ("bfloat16", 100, 1.0)
+
+
+def test_the_options_given_to_prodigy_are_ones_it_has() -> None:
+    import inspect
+
+    from pytorch_optimizer import Prodigy
+
+    options = dict(_config_with(PRODIGY.optimizer, PRODIGY.adapter)["optimizer"])  # type: ignore[call-overload]
+    assert options.pop("type") == Prodigy.__name__
+    # Prodigy 收下任何多余的参数而不报错，写错名字的选项会悄悄不起作用
+    assert set(options) <= set(inspect.signature(Prodigy.__init__).parameters) - {"self", "params", "kwargs"}
+
+
+@pytest.mark.parametrize(("settings", "complaint"), [
+    (replace(PRODIGY, model=ModelSettings(llm_adapter_lr=1e-6)),
+     "Prodigy 对所有参数用同一个步长，不能给 LLM adapter 单独设学习率；请把 model.llm_adapter_lr 设成 0（现在是 1e-06）"),
+    (replace(PRODIGY, optimizer=OptimizerSettings(type="Prodigy", d_coef=0)), "optimizer.d_coef 应大于 0（现在是 0）"),
+    (replace(PRODIGY, adapter=AdapterSettings()),
+     "Prodigy 没有 Kahan 补偿，不能训练 bfloat16 的 LoRA 权重；请把 adapter.dtype 设成 float32，或者换一个优化器"),
+    (replace(TrainSettings(), optimizer=OptimizerSettings(type="prodigy")), "不能训练 bfloat16 的 LoRA 权重"),
+    (replace(TrainSettings(), adapter=AdapterSettings(dtype="float16")),
+     "不支持的 adapter.dtype float16（可用: bfloat16, float32）"),
+    (replace(TrainSettings(), adapter=AdapterSettings(dtype="bf16")), "不支持的 adapter.dtype bf16"),
+    (replace(TrainSettings(), optimizer=OptimizerSettings(d_coef=float("nan"))), "optimizer.d_coef 应大于 0"),
+    (replace(TrainSettings(), optimizer=OptimizerSettings(type="ProdigyPlus")),
+     "不支持的 optimizer.type ProdigyPlus（可用: adamw_optimi, StableAdamW, AdamW8bitKahan, Prodigy）"),
+])
+def test_optimizer_settings_that_would_not_do_what_they_say_are_rejected(settings: TrainSettings,
+                                                                        complaint: str) -> None:
+    with pytest.raises(SettingsError, match=complaint.replace("(", r"\(").replace(")", r"\)")):
+        check_settings(settings)
+
+
+def test_the_llm_adapter_can_have_its_own_learning_rate_with_other_optimizers() -> None:
+    check_settings(replace(TrainSettings(), model=ModelSettings(llm_adapter_lr=1e-6)))

@@ -22,6 +22,76 @@ def _guard(tmp_path: Path) -> guard.NanGuard:
     return guard.NanGuard(seed=7, events_dir=tmp_path / guard.EVENTS_DIR, recorder=guard.BatchRecorder({}))
 
 
+def _recorder_of(dataset_dir: Path, captions: dict[str, str]) -> guard.BatchRecorder:
+    dataset_dir.mkdir()
+    for image, caption in captions.items():
+        (dataset_dir / f"{image}.txt").write_text(caption, encoding="utf-8")
+    dataset_config = dataset_dir / "dataset.toml"
+    dataset_config.write_text(f'[[directory]]\npath = "{dataset_dir.as_posix()}"\n', encoding="utf-8")
+    return guard.BatchRecorder(guard._image_names_by_tags({"dataset": str(dataset_config)}))
+
+
+def _batch_in_training(recorder: guard.BatchRecorder, batch: guard.Batch, timesteps: list[float]) -> None:
+    features = (torch.zeros(len(timesteps), 2), torch.tensor(timesteps))
+    recorder.remember(features, batch)
+    recorder.current = (features, ())
+
+
+def test_each_step_is_logged_with_the_timestep_and_image_of_every_sample(tmp_path: Path,
+                                                                         capsys: pytest.CaptureFixture[str]) -> None:
+    recorder = guard.BatchRecorder({})
+    _batch_in_training(recorder, {"caption": ["solo, 1girl", "", "hat"],
+                                  "image_spec": [(None, "/data/danbooru_12.webp"), (None, None),
+                                                 ("images.tar", "sub/danbooru_7.png")]}, [0.228, 0.5714, 0.9])
+    nan_guard = guard.NanGuard(seed=7, events_dir=tmp_path / guard.EVENTS_DIR, recorder=recorder)
+    engine = _engine([3.0, 4.0])
+    assert nan_guard.has_finite_gradients(engine)
+    (step_line,) = capsys.readouterr().out.splitlines()
+    assert step_line.startswith(f"{guard.LOG_PREFIX} step 42 loss nan grad_norm 5 ")
+    assert step_line.endswith(" t 0.228,0.571,0.900 images danbooru_12,uncond,danbooru_7")
+
+    _set_gradients(engine, [3.0, float("nan")])
+    assert not nan_guard.has_finite_gradients(engine)
+    (record,) = (tmp_path / guard.EVENTS_DIR).glob("*.json")
+    report = json.loads(record.read_text(encoding="utf-8"))
+    assert report["images"] == ["danbooru_12", "uncond", "danbooru_7"]
+    assert report["t"] == pytest.approx([0.228, 0.5714, 0.9])
+
+
+def test_the_step_size_an_optimizer_estimates_is_logged_before_the_timesteps(
+        tmp_path: Path, capsys: pytest.CaptureFixture[str]) -> None:
+    from pytorch_optimizer import Prodigy
+
+    engine = _engine([3.0, 4.0])
+    engine.optimizer = Prodigy(engine.module.parameters(), lr=1.0, d_coef=1.0)
+    nan_guard = _guard(tmp_path)
+    assert nan_guard.has_finite_gradients(engine)
+    (step_line,) = capsys.readouterr().out.splitlines()
+    assert " lora_max " in step_line and step_line.endswith(" d 1e-06 t nan images ")
+
+    engine.optimizer = torch.optim.AdamW(engine.module.parameters())
+    assert nan_guard.has_finite_gradients(engine)
+    assert " d " not in capsys.readouterr().out
+
+
+def test_an_image_the_batch_does_not_name_is_found_by_its_tags_in_whatever_order(tmp_path: Path) -> None:
+    recorder = _recorder_of(tmp_path / "anima", {"danbooru_1": "1girl, solo, long hair\n", "danbooru_2": "1girl, hat"})
+    captions = ["long hair, 1girl, solo", "hat, 1girl", "1girl, solo, long hair", "", "1girl, solo, " + "tag, " * 20]
+    assert recorder.image_names({"captions": captions}) == [
+        "danbooru_1", "danbooru_2", "danbooru_1", "uncond", "1girl, solo, tag, tag, tag, ta"]
+    assert recorder.image_names({"captions": captions[:2], "image_files": [None]}) == ["danbooru_1", "danbooru_2"]
+    assert recorder.image_names({}) == []
+
+
+@pytest.mark.parametrize("image_spec", [None, [], [("only one item",)], 3])
+def test_a_batch_that_does_not_say_which_images_it_holds_still_has_its_timesteps_recorded(
+        image_spec: object) -> None:
+    recorder = guard.BatchRecorder({})
+    _batch_in_training(recorder, {"caption": ["hat"], "image_spec": image_spec}, [0.25])  # type: ignore[typeddict-item]
+    assert recorder.current_info().get("t") == [0.25]
+    assert recorder.image_names(recorder.current_info()) == ["hat"]
+
+
 def test_finite_gradients_pass_and_leave_no_record(tmp_path: Path) -> None:
     assert _guard(tmp_path).has_finite_gradients(_engine([0.5, -2.0]))
     assert not (tmp_path / guard.EVENTS_DIR).exists()

@@ -84,6 +84,7 @@ class TrainingProgress:
         self.images_in_finished_buckets = 0
         self.bucket: _EncodingBucketProgress | None = None
         self.grad_norm = ""
+        self.step_size_estimate: str | None = None
         self.skipped_updates = 0
         self.epoch: int | None = None
 
@@ -147,9 +148,10 @@ class TrainingProgress:
         match event:
             case StepFinished(step):
                 self._on_step(step)
-            case GuardStepLogged(epoch, grad_norm):
+            case GuardStepLogged(epoch, grad_norm, _, step_size_estimate):
                 self.epoch = self.epoch if epoch is None else epoch
                 self.grad_norm = grad_norm
+                self.step_size_estimate = step_size_estimate
             case PausedForPreviews():
                 self._note_while_training("出预览图，训练暂停中")
             case UpdateSkipped():
@@ -227,6 +229,8 @@ class TrainingProgress:
             parts.append(f"近 {averaged_steps:,} 步 loss {loss:.4f}")
         if self.grad_norm:
             parts.append(f"梯度 {self.grad_norm}")
+        if self.step_size_estimate:
+            parts.append(f"d {self.step_size_estimate}")
         if self.skipped_updates:
             parts.append(f"NaN 跳过 {self.skipped_updates:,} 步")
         return " · ".join(parts)

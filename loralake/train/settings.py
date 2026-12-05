@@ -67,6 +67,8 @@ class ModelSettings:
 @dataclass(frozen=True)
 class AdapterSettings:
     rank: int = 32
+    # 训练时 LoRA 权重的精度，优化器的状态跟着它。保存出来的 LoRA 总是 bf16，前向计算也总是 bf16
+    dtype: str = "bfloat16"
 
 
 @dataclass(frozen=True)
@@ -74,6 +76,12 @@ class OptimizerSettings:
     type: str = "adamw_optimi"
     lr: float = 2e-5
     weight_decay: float = 0.01
+    # 只有 Prodigy 用：它估计出来的步长乘上这个数。Prodigy 的作者建议学习率一直留在 1，嫌步子大了小了就调它
+    d_coef: float = 1.0
+
+    @property
+    def estimates_step_size(self) -> bool:
+        return _is_same_optimizer(self.type, PRODIGY)
 
 
 # 除了 attention_backend、sample_* 和 auto_upload，键名和所在的表都和 diffusion-pipe 的配置文件一样
@@ -130,15 +138,23 @@ MINIMUM_RESOLUTION = 256
 MAXIMUM_RESOLUTIONS = 3
 MINIMUM_OF_INTEGER_SETTING = {"adapter.rank": 1, "max_steps": 1, "micro_batch_size_per_gpu": 1,
                               "save_every_n_steps": 1, "warmup_steps": 0, "sample_count": 0, "sample_steps": 1}
-# diffusion-pipe 的 train.py 按名字（不分大小写）认优化器。这里只列带 Kahan 补偿、并且收得下 AdamW 参数
-# （lr、betas、weight_decay、eps）的：LoRA 权重是 bf16，diffusion-pipe 的文档说 bf16 训练要有 Kahan 补偿才算正确
-OPTIMIZERS = ("adamw_optimi", "StableAdamW", "AdamW8bitKahan")
+# diffusion-pipe 的 train.py 按名字（不分大小写）认前三个优化器。它们带 Kahan 补偿、收得下 AdamW 的参数
+# （lr、betas、weight_decay、eps）：LoRA 权重是 bf16，diffusion-pipe 的文档说 bf16 训练要有 Kahan 补偿才算正确。
+# Prodigy 是 train.py 按名字原样从 pytorch_optimizer 包里取的，大小写要一字不差；它没有 Kahan 补偿，
+# 所以只让它训练 float32 的 LoRA 权重
+PRODIGY = "Prodigy"
+OPTIMIZERS = ("adamw_optimi", "StableAdamW", "AdamW8bitKahan", PRODIGY)
 # 这两个是 optimi 的优化器，有 foreach 参数：对全部参数成批更新，结果和逐个更新逐位相同
 OPTIMIZERS_WITH_FOREACH = ("adamw_optimi", "StableAdamW")
 ADAMW_BETAS: list[TomlScalar] = [0.9, 0.99]
 ADAMW_EPS = 1e-8
 GRADIENT_CLIPPING = 1.0
 WEIGHT_DTYPE = "bfloat16"
+FULL_PRECISION_DTYPE = "float32"
+# adapter.dtype 的取值，写法和 diffusion-pipe 的配置文件一样
+ADAPTER_DTYPES = (WEIGHT_DTYPE, FULL_PRECISION_DTYPE)
+# Prodigy 自己估计步长，学习率只是这个步长的倍数；作者建议一直用 1
+PRODIGY_LR = 1.0
 
 
 def _is_finite_and(value: float, at_least: float, exclusive: bool = False) -> bool:
@@ -174,6 +190,18 @@ def check_settings(settings: TrainSettings) -> None:
     for name in ("optimizer.weight_decay", "model.llm_adapter_lr"):
         if not _is_finite_and(value := attrgetter(name)(settings), 0):
             raise SettingsError(f"{name} 不能小于 0（现在是 {value:g}）")
+    if settings.adapter.dtype not in ADAPTER_DTYPES:
+        raise SettingsError(f"不支持的 adapter.dtype {settings.adapter.dtype}（可用: {', '.join(ADAPTER_DTYPES)}）")
+    if settings.optimizer.estimates_step_size and settings.adapter.dtype != FULL_PRECISION_DTYPE:
+        # bf16 权重上比半个最小间隔还小的更新会被舍入掉，别的几个优化器靠 Kahan 补偿把它们攒回来
+        raise SettingsError(f"{PRODIGY} 没有 Kahan 补偿，不能训练 {settings.adapter.dtype} 的 LoRA 权重；"
+                            f"请把 adapter.dtype 设成 {FULL_PRECISION_DTYPE}，或者换一个优化器")
+    if not _is_finite_and(settings.optimizer.d_coef, 0, exclusive=True):
+        raise SettingsError(f"optimizer.d_coef 应大于 0（现在是 {settings.optimizer.d_coef:g}）")
+    if settings.optimizer.estimates_step_size and settings.model.llm_adapter_lr > 0:
+        # pytorch_optimizer 的 Prodigy 只看第一个参数组的学习率，别的组写多少都按它来
+        raise SettingsError(f"{PRODIGY} 对所有参数用同一个步长，不能给 LLM adapter 单独设学习率；"
+                            f"请把 model.llm_adapter_lr 设成 0（现在是 {settings.model.llm_adapter_lr:g}），或者换一个优化器")
     if not _is_finite_and(settings.model.shift, 0, exclusive=True):
         raise SettingsError(f"model.shift 应大于 0（现在是 {settings.model.shift:g}）")
     if settings.sample_seeds and len(settings.sample_seeds) != settings.sample_count:
@@ -244,6 +272,11 @@ def _optimizer_table(settings: OptimizerSettings) -> dict[str, TomlValue]:
         "weight_decay": settings.weight_decay,
         "eps": ADAMW_EPS,
     }
+    if settings.estimates_step_size:
+        # safeguard_warmup 和 bias_correction 是 Prodigy 的作者对训练扩散模型的建议（官方 README 里叫
+        # use_bias_correction）；前者还让 warmup_steps 不至于使它把步长估大
+        table.update({"type": PRODIGY, "lr": PRODIGY_LR, "d_coef": settings.d_coef, "safeguard_warmup": True,
+                      "bias_correction": True})
     if any(_is_same_optimizer(settings.type, name) for name in OPTIMIZERS_WITH_FOREACH):
         table["foreach"] = True
     return table
@@ -278,7 +311,8 @@ def training_config(models: AnimaModels, settings: TrainSettings, buckets: Bucke
         "caching_batch_size": settings.micro_batch_size_per_gpu,
         "steps_per_print": 1,
         "model": _model_table(models, settings.model),
-        "adapter": {"type": "lora", "rank": settings.adapter.rank, "dtype": WEIGHT_DTYPE},
+        # 保存出来的 LoRA 不跟着 adapter.dtype 变：diffusion-pipe 保存时按上面的 save_dtype 转
+        "adapter": {"type": "lora", "rank": settings.adapter.rank, "dtype": settings.adapter.dtype},
         "optimizer": _optimizer_table(settings.optimizer),
         # diffusion-pipe 自己只能按 epoch 或分钟保存训练状态，按步数保存、出预览图时的暂停和选注意力后端由 guard.py 做
         guard.CONFIG_TABLE: _guard_table(settings),
