@@ -1,6 +1,34 @@
-# loralake
+<div align="center">
+
+<img src="https://capsule-render.vercel.app/api?type=soft&color=0:1e3a8a,50:0e7490,100:0891b2&height=190&section=header&text=loralake&fontSize=76&fontColor=ffffff&fontAlignY=42&desc=From%20Danbooru%20tags%20to%20an%20Anima%20LoRA&descSize=20&descAlignY=70" width="100%" alt="loralake" />
+
+<p><b>简体中文</b> · <a href="README.en.md">English</a></p>
+
+<p>
+<a href="#安装"><img src="https://img.shields.io/badge/Python-3.12-3776AB?style=flat-square&logo=python&logoColor=white" alt="Python 3.12" /></a>
+<a href="#安装"><img src="https://img.shields.io/badge/PyTorch-2.14.0-EE4C2C?style=flat-square&logo=pytorch&logoColor=white" alt="PyTorch 2.14.0" /></a>
+<a href="#安装"><img src="https://img.shields.io/badge/CUDA-13.0-76B900?style=flat-square&logo=nvidia&logoColor=white" alt="CUDA 13.0" /></a>
+<a href="#安装"><img src="https://img.shields.io/badge/Ubuntu-22.04%20%7C%2024.04%20%7C%20WSL2-E95420?style=flat-square&logo=ubuntu&logoColor=white" alt="Ubuntu 22.04 | 24.04 | WSL2" /></a>
+<br />
+<a href="#docker"><img src="https://img.shields.io/badge/Docker-supported-2496ED?style=flat-square&logo=docker&logoColor=white" alt="Docker" /></a>
+<a href="#google-colab"><img src="https://img.shields.io/badge/Colab-notebook-F9AB00?style=flat-square&logo=googlecolab&logoColor=white" alt="Google Colab" /></a>
+<a href="https://huggingface.co/circlestone-labs/Anima"><img src="https://img.shields.io/badge/Model-Anima-FFD21E?style=flat-square&logo=huggingface&logoColor=black" alt="Model: Anima" /></a>
+<a href="https://github.com/tdrussell/diffusion-pipe"><img src="https://img.shields.io/badge/Trainer-diffusion--pipe-6E56CF?style=flat-square" alt="Trainer: diffusion-pipe" /></a>
+<a href="#代码结构"><img src="https://img.shields.io/badge/mypy-strict-2A6DB2?style=flat-square" alt="mypy strict" /></a>
+<a href="#代码结构"><img src="https://img.shields.io/badge/tests-pytest-0A9EDC?style=flat-square&logo=pytest&logoColor=white" alt="pytest" /></a>
+</p>
+
+</div>
 
 从 Danbooru 下载图片、整理 caption、用 [diffusion-pipe](https://github.com/tdrussell/diffusion-pipe) 训练 Anima LoRA 的命令行工具。运行在 Ubuntu（原生或 WSL2）+ NVIDIA GPU 上。
+
+| 环节 | 做什么 |
+|---|---|
+| **下载** | 按 tag 从 Hugging Face 镜像和 Danbooru CDN 取图，中断后可以续传 |
+| **整理** | 在浏览器里定选图条件、去重、检查模型补的 tag、看分桶 |
+| **训练** | 按步数训练，随时中断和续训；NaN 梯度自动跳过；Prodigy 自动估计学习率 |
+| **观察** | 每一步的统计存成 `stats.csv` 并画成曲线；每次保存后用刚存的 LoRA 出预览图 |
+| **搬运** | 数据集打包；训练输出和数据集经 Hugging Face 私有仓库中转，训练中可自动上传 |
 
 典型流程：
 
@@ -325,7 +353,7 @@ output/<name>/
 ├── <name>.safetensors           练完全部步数的 LoRA（本身就是 ComfyUI 格式）
 ├── <name>-<步数>.safetensors    中间各次保存的 LoRA，训练中每保存一次就多一个
 ├── samples/                     各次保存的 LoRA 出的预览图（`sample_count` 大于 0 时才有）
-├── stats.csv / <指标>.png       每一步的统计和画出来的曲线（loss.png、grad_norm.png），每次保存时更新（见下文「[训练统计和曲线](#训练统计和曲线visual)」）
+├── stats.csv / <指标>.png       每一步的统计和画出来的曲线（loss.png、grad_norm.png，用 Prodigy 时还有 prodigy_d.png），每次保存时更新（见下文「[训练统计和曲线](#训练统计和曲线visual)」）
 ├── run.json                     本次用到的全部设置，续训时沿用
 ├── train.log                    diffusion-pipe 的完整输出
 ├── dataset.toml / train.toml    生成的 diffusion-pipe 配置
@@ -386,6 +414,20 @@ llk --resume miku_v1
 
 续训时接着保存点之前的记录往下记，曲线是连续的；有这个功能之前开始的训练，续训后的曲线从续训那一步开始。loss 降不降只说明训练有没有出问题，画得好不好还是要看预览图。
 
+### 逐步日志：`train.log`
+
+`train.log` 里每一步有一行 `[loralake] step`，形如：
+
+```
+[loralake] step 1200 epoch 3 loss 0.0834 grad_norm 0.0412 lora_max 0.118 d 3.2e-05 t 0.512,0.087,0.933,0.401 images danbooru_1234567,danbooru_2345678,uncond,danbooru_3456789
+```
+
+依次是步数、epoch、loss、裁剪之前的梯度范数、LoRA 权重最大值、Prodigy 估计的步长（`d`，只有优化器是 Prodigy 时才有），以及 batch 里每个样本的时间步（`t`）和图片（`images`，图片的文件名，不带扩展名）。
+
+- `t` 和 `images` 两栏都用逗号隔开、顺序相同，可以查某一步的尖峰对应哪几张图。
+- 按 `uncond_fraction` 去掉了 caption 的样本，diffusion-pipe 不再带着它是哪张图，图片一栏写的是 `uncond`。
+- 日志开头有一行是这次的随机种子，设置环境变量 `LORALAKE_SEED=<种子>` 再训练可以复现同样的随机数。
+
 ### 训练中出预览图：`sample_count`
 
 在预设的 `train` 里把 `sample_count` 设成大于 0 的数，每次保存 LoRA 后 llk 会另起一个进程，用刚保存的 LoRA 出这么多张图，放在 `output/<name>/samples/` 下，文件名是 `<LoRA 文件名>-<序号>.png`（如 `miku_v1-000400-1.png`）；练完后的最终 LoRA 也会出一组。开了 `auto_upload` 时图出完会一并上传。
@@ -414,6 +456,7 @@ llk --resume miku_v1
 
 - 跳过这一步的更新，训练接着跑。权重、优化器的动量都不动，也不做权重衰减；步数和学习率照常往前走，相当于这一步的 batch 没有参与训练。
 - `train.log` 里多一行 `[loralake] skipped step <步数>`，进度条上显示「NaN 跳过 N 步」，训练结束时终端里报一共跳过了多少步。
+- `output/<name>/checkpoints/nan_events/` 下多一个 `.json`，记着步数、时间步 t、loss、这一步用到的图片和梯度出问题的层。
 - 连续 10 步都是 NaN/inf 时停止训练：那说明权重或设置出了问题，接着跑只是空转。这时权重还是好的，可以 `llk --resume <name>` 从最近一次保存的训练状态继续，比如换一个 `--attention-backend`。
 
 已知的一个来源是 PyTorch 在 H100/H200/B200/B300 上默认使用的 cuDNN 注意力后端，它的反向传播偶尔会算出 NaN（[pytorch/pytorch#196678](https://github.com/pytorch/pytorch/issues/196678)）。默认的 `attention_backend: flash` 把它关掉，改用 flash attention，`train.log` 开头有一行「注意力后端: flash」。
@@ -444,8 +487,6 @@ Anima 的注意力都经过 PyTorch 的 `scaled_dot_product_attention`，由哪�
 - 训练中途某个后端出了问题，可以换一个后端续训：`llk --resume <name> --attention-backend flash`。`run.json` 里记的还是开始训练时的后端，以后每次续训都要带上这个参数。
 - `fa4` 需要 `flash-attn-4`。Docker 镜像里已经装了；用 `install.sh` 装的环境要自己装：`pip install -e '.[fa4]' -c env/constraints.txt`。
 - 哪个更快取决于显卡和 cuDNN 的版本，没有现成的数字，要在自己的机器上各跑几十步比 `train.log` 里的 `iter time`。
-
-每跳过一步，`output/<name>/checkpoints/nan_events/` 下多一个 `.json`，记着步数、时间步 t、loss、这一步用到的图片和梯度出问题的层。`train.log` 里每一步多一行 `[loralake]`，记录 loss、梯度范数、LoRA 权重最大值，以及 batch 里每个样本的时间步（`t`）和图片（`images`，caption 文件名），两栏都用逗号隔开、顺序相同，可以查某一步的尖峰对应哪几张图；按 `uncond_fraction` 去掉了 caption 的样本，图片一栏写的是 `uncond`；开头一行是这次的随机种子，设置环境变量 `LORALAKE_SEED=<种子>` 再训练可以复现同样的随机数。
 
 ## 预设
 
@@ -516,7 +557,15 @@ visual:                   # 训练统计画成什么图（见「训练统计和�
   average_min_steps: 10   # 这个平均最少取多少步；上一项写 0 时就是固定取这么多步
 ```
 
-仓库自带的 [presets/default.yaml](presets/default.yaml) 改了其中几项（学习率 4e-5、每 100 步保存一次、排除 AI 图和低质量图、caption 不含评级 / 年份 / 画师）。不加 `-c` 时用的是它，而不是上面的内置默认，可以按自己的需要修改。
+仓库自带的 [presets/default.yaml](presets/default.yaml) 是作者自己在用的一份，和上面的内置默认差得不少：
+
+- 优化器是 Prodigy，`adapter.dtype: float32`，`warmup_steps: 100`。
+- 10000 步，每 200 步保存一次，`compile: true`，`uncond_fraction: 0.1`，`attention_backend: cudnn`。
+- `num_repeats: 1` 加 `cache_shuffle_num: auto`。
+- 每次保存出 4 张预览图，提示词写的是具体的角色，要换成自己的。
+- 排除 AI 图和低质量图，caption 不含评级 / 年份 / 画师。
+
+不加 `-c` 时用的是它，而不是内置默认，可以按自己的需要修改。
 
 ## 在机器之间搬数据
 
@@ -597,7 +646,7 @@ tests/             单元测试，几秒钟跑完，不需要显卡和网络
 
 依赖只有一个方向：`core` ← `visual` ← `download` / `preprocess` / `train` / `transfer` ← `presets` ← `manifest` ← `commands` ← `cli`，中间四个包互不依赖（`tests/test_layering.py` 会检查）。这四个包只做事和抛出错误（都继承 `core.errors.LoralakeError`），不决定退出码；提示、确认和退出码都在 `commands/` 和 `cli.py`。
 
-diffusion-pipe 作为子模块放在 `third_party/`，不修改它的文件：`train/guard.py` 在训练进程启动时挂上检查，`train/logparse.py` 里的正则是 llk 依赖的全部 diffusion-pipe 输出格式，升级子模块后训练进度显示不对时先看这里。
+diffusion-pipe 作为子模块放在 `third_party/`，用的是 [Zhou-London/diffusion-pipe](https://github.com/Zhou-London/diffusion-pipe) 的 `reduce-step-overhead` 分支：在[上游](https://github.com/tdrussell/diffusion-pipe)之上只多了几个减少每一步开销的提交。llk 自己不改它的文件：`train/guard.py` 在训练进程启动时挂上检查，`train/logparse.py` 里的正则是 llk 依赖的全部 diffusion-pipe 输出格式，升级子模块后训练进度显示不对时先看这里。
 
 改代码之后的检查（`pip install -e ".[dev]"` 装上 mypy 和 pytest）：
 
@@ -608,3 +657,7 @@ mypy
 ```bash
 pytest
 ```
+
+<div align="center">
+<img src="https://capsule-render.vercel.app/api?type=waving&color=0:1e3a8a,50:0e7490,100:0891b2&height=90&section=footer" width="100%" alt="" />
+</div>
