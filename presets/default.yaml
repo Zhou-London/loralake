@@ -12,7 +12,7 @@ preprocess:
     - bad_proportions
     - bad_perspective
   add_missing_tags: true
-  remove_tags: ["absurdres", "highres", "novel illustration", "official art"]
+  remove_tags: ["absurdres", "highres", "novel illustration", "official art", "textless cover page"]
   prefix_tags: []
   include_rating: false
   include_year: false
@@ -22,7 +22,10 @@ train:
   max_steps: 10000
   micro_batch_size_per_gpu: 4
   save_every_n_steps: 200
-  activation_checkpointing: true
+
+  # > 80G VRAM
+  activation_checkpointing: false
+
   uncond_fraction: 0.1
   compile: true
 
@@ -51,26 +54,31 @@ train:
   model:
     llm_adapter_lr: 0
     shift: 1
-  attention_backend: cudnn
-  sample_count: 4
+
+  # fa4 (B200/B300, fastest) | flash (RTX) | cudnn (RTX, Hopper)
+  attention_backend: fa4
+
+  sample_count: 5
   sample_prompts:
     [
-      "1girl, elaina (majo no tabitabi), majo no tabitabi, alternate costume, animal, bag, bare legs, bikini, bikini under clothes, black choker, black coat, black hat, blue eyes, cat, choker, closed mouth, coat, coat on shoulders, dress shirt, flower, food, frilled thigh strap, hat, hibiscus, holding, holding food, holding popsicle, long hair, long sleeves, looking at viewer, open clothes, open shirt, ponytail, popsicle, shirt, slippers, smile, solo, string bikini, swimsuit, thigh strap, white bikini, white hair, white shirt, witch hat, sandals, sitting, nail polish",
+      "1girl, elaina (majo no tabitabi), majo no tabitabi, :d, ahoge, animal, arabian clothes, architecture, awning, bare shoulders, blue eyes, blue flower, blue sky, cat, cloud, cover, dancer, day, flower, gold trim, hair between eyes, hair flower, hair ornament, hexagram, holding, holding unworn clothes, light particles, long hair, looking at viewer, middle eastern architecture, multicolored clothes, navel, open mouth, outdoors, palm tree, pond, scenery, sidelocks, sky, smile, solo, standing, stomach, teeth, tower, tree, upper teeth only, vase, vial, water, waterfall, white hair, jewelry, harem outfit, skirt",
 
-      "1girl, elaina (majo no tabitabi), majo no tabitabi, ahoge, ankle boots, black dress, black thighhighs, blue eyes, blurry, boots, bow, broken glass, chair, closed mouth, collarbone, depth of field, dress, full body, glass, grey hair, hair between eyes, hair bow, indoors, jacket, knee up, long hair, long sleeves, looking at viewer, on chair, open clothes, over-kneehighs, plant, red jacket, reflective floor, shoes, short dress, sidelocks, single boot, single shoe, sitting, sleeves past wrists, solo, spaghetti strap, striped clothes, striped jacket, textless cover page, thighhighs, thighs, tree, unworn shoes, vertical-striped clothes, vertical-striped jacket, water drop, window, zettai ryouiki, rain, blurry foreground, shirt, unworn boots",
+      "1girl, elaina (majo no tabitabi), majo no tabitabi, ahoge, bird, birdcage, blue eyes, blue sky, book, braid, cage, chestnut mouth, cloud, coat, collarbone, collared shirt, convenient censoring, convenient leg, cover, cup, curtains, flower, hair between eyes, holding, holding cup, knees up, leg up, long hair, long sleeves, looking to the side, messy hair, mug, no pants, open window, parted lips, pillow, shirt, sidelocks, sitting, sky, solo, steam, thighs, unbuttoned, white hair, white shirt, window, indoors, black coat, feet out of frame, antenna hair, bare legs, off shoulder",
 
-      "1girl, elaina (majo no tabitabi), majo no tabitabi, ahoge, black coat, black dress, black ribbon, blue eyes, bottle, closed mouth, coat, collarbone, dress, earrings, hair ribbon, head tilt, holding, jewelry, long hair, long sleeves, looking at viewer, off shoulder, open clothes, open coat, ribbon, sidelocks, simple background, smile, solo, upper body, water bottle, white background, white hair, crescent, crescent earrings, shirt, skirt, white shirt, black skirt, hair between eyes",
+      "1girl, elaina (majo no tabitabi), majo no tabitabi, ahoge, ankle boots, black dress, black thighhighs, blue eyes, blurry, boots, bow, broken glass, chair, closed mouth, collarbone, depth of field, dress, full body, glass, grey hair, hair between eyes, hair bow, indoors, jacket, knee up, long hair, long sleeves, looking at viewer, on chair, open clothes, over-kneehighs, plant, red jacket, reflective floor, shoes, short dress, sidelocks, single boot, single shoe, sitting, sleeves past wrists, solo, spaghetti strap, striped clothes, striped jacket, thighhighs, thighs, tree, unworn shoes, vertical-striped clothes, vertical-striped jacket, water drop, window, zettai ryouiki, alternate hair style, aged up, rain, blurry foreground, shirt, unworn boots",
+
+      "1girl, elaina (majo no tabitabi), majo no tabitabi, ahoge, black coat, black dress, black ribbon, blue eyes, bottle, closed mouth, coat, collarbone, dress, earrings, hair ribbon, head tilt, holding, jewelry, long hair, long sleeves, looking at viewer, off shoulder, open clothes, open coat, ribbon, sidelocks, simple background, smile, solo, upper body, water bottle, white background, white hair, low ponytail, ponytail, alternate hairstyle, crescent, crescent earrings, shirt, skirt, white shirt, black skirt, hair between eyes",
 
       "1girl, elaina (majo no tabitabi), majo no tabitabi, ahoge, beach, bikini, black choker, blue eyes, choker, cloud, cowboy shot, frilled bikini, frilled thigh strap, frills, grey hair, halterneck, long hair, long sleeves, looking at viewer, looking back, off shoulder, outdoors, palm tree, purple eyes, sidelocks, solo, standing, sunset, swimsuit, swimsuit cover-up, thigh strap, tree, wading, water, wet, wet clothes, wet hair, white hair, witch, bare shoulders, parted lips, see-through clothes, breasts, from side, sky, white bikini, small breasts",
     ]
   sample_positive: "masterpiece, best quality, score_7"
   sample_negative: "worst quality, low quality, score_1, score_2, score_3, artist name, blurry, jpeg artifacts, chromatic aberration"
-  sample_seeds: [1, 1, 1, 1]
+  sample_seeds: [1, 1, 1, 1, 1]
   sample_steps: 30
   sample_cfg: 5
   sample_preload: true
   sample_pause: false
-  auto_upload: false
+  auto_upload: true
 
 visual:
   charts: [loss, grad_norm, prodigy_d]
