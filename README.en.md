@@ -104,13 +104,13 @@ docker compose exec loralake bash     # enter it and run llk -t miku and so on i
 
 ### Google Colab
 
-Use [colab.ipynb](colab.ipynb): upload it to Colab (or open it from GitHub in Colab) and run the cells in order.
+Use [colab.ipynb](colab.ipynb): upload it to Colab (or open it from GitHub in Colab), fill in the settings and run the cells in order (or "Run all").
 
-- Choose an L4 or better GPU as the runtime type. The T4 (free tier) does not support bf16 and is not suitable for training.
-- `install.sh` detects Colab and uses `--system` mode, keeping Colab's own PyTorch. At the time of writing (2026-11) Colab has Ubuntu 24.04, Python 3.13, torch 2.14.1+cu130 and driver 580.82.07.
-- The contents of `config` and `presets/default.yaml` are each in one cell that holds only the text to edit; after editing, run the "apply" cell that follows to write them into the repository (the preset is also saved to Drive).
-- `MyDrive/loralake/` on Google Drive keeps presets, models, datasets and training output for the long term. At start-up the contents of Drive are copied to the local `/content/work`, and everything is read and written locally from then on; after downloading or training, run the "save to Drive" cell, which syncs new datasets back to Drive and moves the training output to `output/` on Drive. Anything not saved before the session disconnects is lost.
-- Other presets in `presets/` on Drive override the presets of the same name in the repository; choose one with `-c name`.
+- Choose an L4 or better GPU (A100 / H100) as the runtime type. The T4 (free tier) does not support bf16 and is not suitable for training.
+- `install.sh` detects Colab and uses `--system` mode, keeping Colab's own PyTorch (to use `fa4` on an H100, set `INSTALL_FA4` to `True` in the cell). At the time of writing (2026-11) Colab has Ubuntu 24.04, Python 3.13, torch 2.14.1+cu130 and driver 580.82.07.
+- Google Drive is not mounted; everything runs on local disk under `/content/loralake`: `config` and the preset are each in their own cell (`HF_API_KEY`, when left empty, falls back to `HF_TOKEN` in the environment or Colab Secrets) and are written and checked when run; the models are pulled from Hugging Face with [`install_models.sh`](#download-the-models-install_modelssh); datasets are pulled from your private Hugging Face repository with [`llk --fetch`](#through-hugging-face---upload----fetch) (optional cells also cover Danbooru download and `--review`).
+- The preset turns [`auto_upload`](#upload-during-training-auto_upload) on by default, syncing outputs and training states to `HF_REPO` at every save so an interrupted run can be fetched and resumed with `llk --resume` in a new session.
+- Once `llk --upload` succeeds in the final cell, it releases the Colab runtime (`runtime.unassign()`) automatically so an idle session does not spend compute units; set `SHUTDOWN = False` to keep the session open.
 
 ### Download the models: `install_models.sh`
 

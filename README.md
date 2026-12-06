@@ -102,13 +102,13 @@ docker compose exec loralake bash     # 进入容器，在里面运行 llk -t mi
 
 ### Google Colab
 
-用 [colab.ipynb](colab.ipynb)：上传到 Colab（或在 Colab 里从 GitHub 打开），按顺序运行即可。
+用 [colab.ipynb](colab.ipynb)：上传到 Colab（或在 Colab 里从 GitHub 打开），填好参数后按顺序运行（或「全部运行」）即可。
 
-- 运行时类型选 L4 或更好的 GPU。T4（免费版）不支持 bf16，不适合训练。
-- `install.sh` 检测到 Colab 会自动使用 `--system` 模式，沿用 Colab 自带的 PyTorch。编写时（2026-11）Colab 的环境为 Ubuntu 24.04、Python 3.13、torch 2.14.1+cu130、驱动 580.82.07。
-- `config` 和 `presets/default.yaml` 的内容各在一个单元格里，只有要改的文本；改完运行后面的「应用」单元格写入仓库（预设同时保存到 Drive）。
-- Google Drive 的 `MyDrive/loralake/` 用来长期保存预设、模型、数据集和训练输出。启动时把 Drive 上的内容复制到本地 `/content/work`，之后全部在本地读写；下载或训练后运行「保存到 Drive」单元格，把新增的数据集同步回 Drive、把训练输出移动到 Drive 的 `output/`。会话断开前没保存的内容会丢失。
-- Drive 上 `presets/` 里的其他预设会覆盖仓库里的同名预设，用 `-c 名称` 选择。
+- 运行时类型选 L4 或更好的 GPU（A100 / H100）。T4（免费版）不支持 bf16，不适合训练。
+- `install.sh` 检测到 Colab 会自动使用 `--system` 模式，沿用 Colab 自带的 PyTorch（若在 H100 上要用 `fa4`，把单元格里的 `INSTALL_FA4` 设为 `True`）。编写时（2026-11）Colab 的环境为 Ubuntu 24.04、Python 3.13、torch 2.14.1+cu130、驱动 580.82.07。
+- 不挂载 Google Drive，全部在本地磁盘 `/content/loralake` 下运行：`config` 和预设各在一个单元格里（`HF_API_KEY` 留空时会读取环境变量或 Colab Secrets 里的 `HF_TOKEN`），运行即写入并校验；模型通过 [`install_models.sh`](#下载模型install_modelssh) 从 Hugging Face 拉取；数据集通过 [`llk --fetch`](#经-hugging-face-中转--upload----fetch) 从自己的 Hugging Face 私有仓库拉取（也保留了可选的 Danbooru 下载和在线 `--review` 单元格）。
+- 预设默认开启 [`auto_upload`](#训练时自动上传auto_upload)，训练中每次保存都会把输出和训练状态同步到 `HF_REPO`，中断后可在新会话里自动拉取并 `llk --resume` 续训。
+- 最后一格在 `llk --upload` 上传成功后会自动释放当前 Colab 会话（`runtime.unassign()`），避免空闲消耗计算单元；不想自动断开时把 `SHUTDOWN` 设为 `False`。
 
 ### 下载模型：`install_models.sh`
 
