@@ -4,7 +4,7 @@ from pathlib import Path
 
 from rich.table import Table
 
-from ..core.buckets import BucketPlan, image_aspect_ratio, plan_buckets
+from ..core.buckets import BucketPlan, image_aspect_ratio
 from ..core.config import Config
 from ..core.console import confirm_or_cancel, console
 from ..core.dataset import METADATA_FILE, dataset_name, find_dataset, require_dataset
@@ -20,8 +20,8 @@ from ..train.metrics import METRICS
 from ..train.models import AnimaModels, locate_anima_models
 from ..train.preview import Previewer
 from ..train.session import print_loras, run_session
-from ..train.settings import (DEFAULT_LR_SCHEDULER, SettingsError, check_settings, dataset_config, to_toml,
-                              training_config)
+from ..train.settings import (DEFAULT_LR_SCHEDULER, SettingsError, check_settings, dataset_config,
+                              plan_dataset_buckets, to_toml, training_config)
 from ..transfer.auto_upload import AutoUploader
 from ..visual.settings import VisualSettingsError, check_visual_settings
 from .preprocess import (select_images, training_view_dir, what_does_not_fill_a_batch,
@@ -148,9 +148,8 @@ def _locate_models(config: Config) -> AnimaModels:
 
 def _select_and_bucket(dataset_dir: Path, preset: Preset) -> tuple[Selection, BucketPlan]:
     selection = select_images(dataset_dir, preset.select)
-    buckets = plan_buckets((image_aspect_ratio(dataset_dir / record.file) for record in selection.records),
-                           preset.train.batch_size, preset.train.repeats.uses_of_each_image,
-                           preset.train.dataset.resolutions)
+    buckets = plan_dataset_buckets((image_aspect_ratio(dataset_dir / record.file) for record in selection.records),
+                                   preset.train)
     if buckets.steps_per_epoch == 0:
         raise CommandError(f"图片数少于 batch 大小 {preset.train.batch_size}，请用 --micro-batch-size-per-gpu 调小")
     return selection, buckets

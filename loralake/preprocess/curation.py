@@ -4,6 +4,7 @@ from dataclasses import dataclass, field, replace
 from pathlib import Path
 from typing import NotRequired, Self, TypedDict
 
+from ..core.buckets import MAX_BUCKETS
 from ..core.dataset import TAG_CATEGORIES, Record, TagsByCategory
 from ..core.files import write_text_atomically
 from ..core.jsonio import parse_json
@@ -23,6 +24,12 @@ class SelectionJson(TypedDict):
     add_missing_tags: bool
 
 
+class BucketOptionsJson(TypedDict, total=False):
+    max_buckets: int
+    min_bucket_size: int
+    ar_buckets: list[float]
+
+
 class ReviewJson(TypedDict, total=False):
     dropped: list[str]
     dropped_as_duplicates: list[str]
@@ -30,6 +37,7 @@ class ReviewJson(TypedDict, total=False):
     tags: dict[str, TagsByCategory]
     rejected_tags: dict[str, list[str]]
     selection: SelectionJson
+    buckets: BucketOptionsJson
 
 
 def ordered_pair(a: str, b: str) -> KeyPair:
@@ -85,6 +93,27 @@ class SelectOptions:
         return result
 
 
+@dataclass(frozen=True)
+class BucketOptions:
+    max_buckets: int = MAX_BUCKETS
+    min_bucket_size: int = 0
+    ar_buckets: tuple[float, ...] = ()
+
+    @classmethod
+    def from_json(cls, data: BucketOptionsJson) -> Self:
+        return cls(
+            max_buckets=int(data.get("max_buckets", MAX_BUCKETS)),
+            min_bucket_size=int(data.get("min_bucket_size", 0)),
+            ar_buckets=tuple(float(ratio) for ratio in data.get("ar_buckets", [])),
+        )
+
+    def to_json(self) -> BucketOptionsJson:
+        result: BucketOptionsJson = {"max_buckets": self.max_buckets, "min_bucket_size": self.min_bucket_size}
+        if self.ar_buckets:
+            result["ar_buckets"] = list(self.ar_buckets)
+        return result
+
+
 @dataclass
 class Curation:
     dropped_keys: set[str] = field(default_factory=set)
@@ -97,6 +126,8 @@ class Curation:
     rejected_tags: dict[str, set[str]] = field(default_factory=dict)
     # --review 时生效的筛选条件（页面上改过就是改过之后的），-p / -t 沿用它而不是预设里的；没 --review 过是 None
     reviewed_with: SelectOptions | None = None
+    # 在 --review 的「分桶」页面手动调过或合并过的分桶设置，-t 沿用它；没改过是 None
+    bucket_options: BucketOptions | None = None
 
     @classmethod
     def load(cls, dataset_dir: Path) -> Self:
@@ -106,13 +137,15 @@ class Curation:
             return cls()
         data = parse_json(existing.read_text(encoding="utf-8"), ReviewJson)
         reviewed_with = data.get("selection")
+        buckets = data.get("buckets")
         return cls(dropped_keys=set(data.get("dropped", [])),
                    dropped_as_duplicates=set(data.get("dropped_as_duplicates", [])),
                    knows_why_dropped="dropped_as_duplicates" in data,
                    confirmed_pairs={ordered_pair(a, b) for a, b in data.get("reviewed", [])},
                    edited_tags={key: normalize_tags(tags) for key, tags in data.get("tags", {}).items()},
                    rejected_tags={key: set(tags) for key, tags in data.get("rejected_tags", {}).items()},
-                   reviewed_with=None if reviewed_with is None else SelectOptions.from_json(reviewed_with))
+                   reviewed_with=None if reviewed_with is None else SelectOptions.from_json(reviewed_with),
+                   bucket_options=None if buckets is None else BucketOptions.from_json(buckets))
 
     def save(self, dataset_dir: Path) -> None:
         data: ReviewJson = {"dropped": sorted(self.dropped_keys),
@@ -122,6 +155,8 @@ class Curation:
                             "rejected_tags": {key: sorted(tags) for key, tags in sorted(self.rejected_tags.items())}}
         if self.reviewed_with is not None:
             data["selection"] = self.reviewed_with.to_json()
+        if self.bucket_options is not None:
+            data["buckets"] = self.bucket_options.to_json()
         write_text_atomically(dataset_dir / REVIEW_FILE, json.dumps(data, ensure_ascii=False, indent=1) + "\n")
         (dataset_dir / LEGACY_REVIEW_FILE).unlink(missing_ok=True)
 

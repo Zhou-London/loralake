@@ -53,14 +53,22 @@ def what_does_not_fill_a_batch(buckets: BucketPlan) -> str | None:
 
 
 def with_options_of_the_last_review(dataset_dir: Path, preset: Preset) -> Preset:
-    reviewed_with = Curation.load(dataset_dir).reviewed_with
-    if reviewed_with is None:
-        return preset
-    given = asdict(preset.select)
-    if different := [name for name, value in asdict(reviewed_with).items() if value != given[name]]:
-        console.print(f"[yellow]筛选条件沿用 --review 时的，预设和命令行里的 {'、'.join(different)} 不生效；"
-                      f"要改就重新运行 llk --review {dataset_dir.name}")
-    return replace(preset, select=reviewed_with)
+    curation = Curation.load(dataset_dir)
+    if (reviewed_with := curation.reviewed_with) is not None:
+        given = asdict(preset.select)
+        if different := [name for name, value in asdict(reviewed_with).items() if value != given[name]]:
+            console.print(f"[yellow]筛选条件沿用 --review 时的，预设和命令行里的 {'、'.join(different)} 不生效；"
+                          f"要改就重新运行 llk --review {dataset_dir.name}")
+        preset = replace(preset, select=reviewed_with)
+    if (buckets := curation.bucket_options) is not None:
+        ds = preset.train.dataset
+        updated_ds = replace(ds, max_buckets=buckets.max_buckets, min_bucket_size=buckets.min_bucket_size,
+                             ar_buckets=buckets.ar_buckets)
+        if updated_ds != ds:
+            console.print(f"[yellow]分桶设置沿用 --review 页面上调整过的，预设和命令行里的分桶参数不生效；"
+                          f"要改就重新运行 llk --review {dataset_dir.name}")
+            preset = replace(preset, train=replace(preset.train, dataset=updated_ds))
+    return preset
 
 
 def select_images(dataset_dir: Path, options: SelectOptions) -> Selection:

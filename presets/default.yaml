@@ -20,12 +20,12 @@ preprocess:
   include_artist: false
 
 train:
-  max_steps: 10000
-  micro_batch_size_per_gpu: 8
+  max_steps: 8000
+  micro_batch_size_per_gpu: 4
   gradient_accumulation_steps: 1
-  save_every_n_steps: 500
+  save_every_n_steps: 400
 
-  # > 80G VRAM
+  # False when > 80G VRAM
   activation_checkpointing: true
 
   uncond_fraction: 0.1
@@ -38,11 +38,14 @@ train:
   huber_delta: 0
 
   dataset:
-    resolutions: [768]
-    num_repeats: auto
-    cache_shuffle_num: 0
+    resolutions: [768, 1024]
+    num_repeats: 1
+    cache_shuffle_num: auto
     shuffle_tags: true
     tag_dropout: 0.1
+    max_buckets: 9
+    # 0 uses smart regularization; > 0 forces every bucket to have at least N images
+    min_bucket_size: 0
 
   adapter:
     rank: 32
@@ -56,17 +59,17 @@ train:
     weight_decay: 0.01
 
     # For Prodigy
-    d_coef: 2
+    d_coef: 1
 
     # Ignored by Prodigy
-    lr: 1
+    lr: 2e-5
 
   warmup_steps: 100
   model:
     llm_adapter_lr: 0
     # 3 matches Anima's inference schedule; or set flux_shift: true for resolution-adaptive shift
     shift: 3
-    flux_shift: false
+    flux_shift: true
     cache_text_embeddings: false
 
   # fa4 (B200/B300, fastest) | flash (RTX) | cudnn (RTX, Hopper)

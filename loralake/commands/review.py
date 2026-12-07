@@ -10,7 +10,7 @@ from ..core.dataset import Record, available_records, record_parents, require_da
 from ..core.errors import CommandError, ExitCode
 from ..core.net import RemoteFile, RequestError, download_verified, make_client
 from ..download.booru import BooruError, Danbooru
-from ..preprocess.curation import REVIEW_FILE, Curation, SelectOptions
+from ..preprocess.curation import REVIEW_FILE, BucketOptions, Curation, SelectOptions
 from ..preprocess.lookalike import MODEL, LookalikeError, embed_new_images, images_without_embedding, model_path
 from ..preprocess.missing_tags import MissingTags, predicted_names_not_checked_yet, record_current_names
 from ..preprocess.review import ReviewSession, bind_to_first_free_port
@@ -154,10 +154,15 @@ def _start_session(dataset_dir: Path, preset: Preset, config: Config) -> ReviewS
         curated = [with_curated_tags(record, options, missing_tags) for record in records]
         excluded_keys = {record.key for record in curated if is_excluded(record, options, dataset_dir)}
         dedup = find_duplicates(dataset_dir, curated, excluded_keys, curation, options)
+        default_buckets = BucketOptions(
+            max_buckets=settings.dataset.max_buckets,
+            min_bucket_size=settings.dataset.min_bucket_size,
+            ar_buckets=settings.dataset.ar_buckets,
+        )
         session = ReviewSession(dataset_dir, records, dedup, missing_tags,
                                 config.derived_dir / dataset_dir.name / THUMBNAIL_DIR, options,
                                 settings.batch_size, settings.repeats.uses_of_each_image,
-                                settings.dataset.resolutions)
+                                settings.dataset.resolutions, default_buckets=default_buckets)
     _print_options(options)
     console.print(f"数据集: {dataset_dir}（{len(session.records):,} 张，排除 {session.excluded_count:,} 张）")
     if dedup is not None:

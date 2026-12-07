@@ -1,22 +1,23 @@
 import errno
 import json
+import math
 import mimetypes
 import threading
 from collections.abc import Callable, Mapping
+from dataclasses import replace
 from http import HTTPStatus
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
-from dataclasses import replace
 from typing import TypedDict, TypeGuard
 from urllib.parse import unquote
 
 from PIL import Image
 
-from ..core.buckets import BucketPlan, image_aspect_ratio, plan_buckets
+from ..core.buckets import BucketPlan, buckets_for_ratios, image_aspect_ratio, plan_buckets
 from ..core.dataset import Record, TagsByCategory
 from ..core.files import replaced_atomically
 from ..core.images import WEBP_METHOD, ImageSize, needs_exif_transpose, to_rgb_or_rgba, with_exif_transposed
-from .curation import SelectOptions, normalize_tags
+from .curation import BucketOptions, SelectOptions, normalize_tags
 from .dedup import DedupResult, Relation, ReviewGroup
 from .missing_tags import MissingTags
 from .selection import exclusion_reasons, is_excluded, required_tags_missing, with_curated_tags
@@ -36,6 +37,8 @@ THUMBNAIL_SIZE = 512
 THUMBNAIL_DECODE_SIZE = THUMBNAIL_SIZE * 2
 THUMBNAIL_QUALITY = 82
 CACHE_SECONDS = 3600
+MAX_UI_BUCKETS = 16
+MAX_MIN_BUCKET_SIZE = 100_000
 TAGS_THAT_HELP_CHOOSING_BETWEEN_DUPLICATES = (
     "textless_version", "english_text", "japanese_text", "chinese_text", "korean_text", "speech_bubble", "logo",
     "watermark", "sample_watermark", "signature", "artist_name", "copyright_notice", "dated", "cropped",
@@ -103,6 +106,9 @@ class BucketsJson(TypedDict):
     dropped: int
     stepsPerEpoch: int
     meanCrop: float
+    maxBuckets: int
+    minBucketSize: int
+    customized: bool
 
 
 class PageJson(TypedDict):
@@ -135,6 +141,13 @@ def _is_list_of_strings(value: object) -> TypeGuard[list[str]]:
     return isinstance(value, list) and all(isinstance(item, str) for item in value)
 
 
+def _is_positive_numbers(value: object) -> TypeGuard[list[int | float]]:
+    return (isinstance(value, list)
+            and 1 <= len(value) <= MAX_UI_BUCKETS
+            and all(isinstance(x, (int, float)) and not isinstance(x, bool) and math.isfinite(x) and x > 0
+                    for x in value))
+
+
 def _is_tags_by_category(value: object) -> TypeGuard[TagsByCategory]:
     return isinstance(value, dict) and all(
         isinstance(category, str) and isinstance(tags, list) and all(isinstance(tag, str) for tag in tags)
@@ -144,7 +157,8 @@ def _is_tags_by_category(value: object) -> TypeGuard[TagsByCategory]:
 class ReviewSession:
     def __init__(self, dataset_dir: Path, records: list[Record], dedup: DedupResult | None,
                  missing_tags: MissingTags, thumbnail_dir: Path, options: SelectOptions, batch_size: int,
-                 uses_of_each_image: int, resolutions: tuple[int, ...]) -> None:
+                 uses_of_each_image: int, resolutions: tuple[int, ...],
+                 default_buckets: BucketOptions = BucketOptions()) -> None:
         auto_dropped = dedup.auto_dropped if dedup else frozenset()
         self.dataset_dir = dataset_dir
         self.thumbnail_dir = thumbnail_dir
@@ -162,10 +176,12 @@ class ReviewSession:
         self.batch_size = batch_size
         self.uses_of_each_image = uses_of_each_image
         self.resolutions = resolutions
+        self.default_bucket_options = default_buckets
+        self.bucket_options = self.curation.bucket_options or default_buckets
         self.aspect_ratios = {key: image_aspect_ratio(dataset_dir / record.file)
                               for key, record in self.records.items()}
         self.lock = threading.Lock()
-        self._planned: tuple[frozenset[str], BucketPlan] | None = None
+        self._planned: tuple[frozenset[str], BucketOptions, BucketPlan] | None = None
         self._replies_with_buckets = 0
 
     def _curated(self, record: Record) -> Record:
@@ -198,20 +214,31 @@ class ReviewSession:
     @property
     def buckets(self) -> BucketPlan:
         kept = frozenset(self.kept_keys)
-        if self._planned is None or self._planned[0] != kept:
-            self._planned = (kept, plan_buckets((self.aspect_ratios[key] for key in kept), self.batch_size,
-                                                self.uses_of_each_image, self.resolutions))
-        return self._planned[1]
+        opts = self.bucket_options
+        if self._planned is None or self._planned[0] != kept or self._planned[1] != opts:
+            ratios = (self.aspect_ratios[key] for key in kept)
+            plan = (buckets_for_ratios(ratios, opts.ar_buckets, self.batch_size,
+                                       self.uses_of_each_image, self.resolutions)
+                    if opts.ar_buckets else
+                    plan_buckets(ratios, self.batch_size, self.uses_of_each_image, self.resolutions,
+                                 max_buckets=opts.max_buckets, min_bucket_size=opts.min_bucket_size))
+            self._planned = (kept, opts, plan)
+        return self._planned[2]
 
     def _buckets(self) -> BucketsJson:
         plan = self.buckets
         self._replies_with_buckets += 1
         bucket_of = plan.buckets_of(list(self.aspect_ratios.values())) if plan.aspect_ratios else []
-        return {"revision": self._replies_with_buckets, "batch": plan.batch_size, "uses": plan.uses_of_each_image,
-                "resolutions": len(plan.resolutions), "ratios": list(plan.aspect_ratios),
-                "sizes": [plan.sizes_of(ratio) for ratio in plan.aspect_ratios],
-                "of": dict(zip(self.aspect_ratios, bucket_of)),
-                "dropped": plan.dropped, "stepsPerEpoch": plan.steps_per_epoch, "meanCrop": plan.mean_crop}
+        return {
+            "revision": self._replies_with_buckets, "batch": plan.batch_size, "uses": plan.uses_of_each_image,
+            "resolutions": len(plan.resolutions), "ratios": list(plan.aspect_ratios),
+            "sizes": [plan.sizes_of(ratio) for ratio in plan.aspect_ratios],
+            "of": dict(zip(self.aspect_ratios, bucket_of)),
+            "dropped": plan.dropped, "stepsPerEpoch": plan.steps_per_epoch, "meanCrop": plan.mean_crop,
+            "maxBuckets": self.bucket_options.max_buckets,
+            "minBucketSize": self.bucket_options.min_bucket_size,
+            "customized": self.bucket_options != self.default_bucket_options,
+        }
 
     def _tags(self, record: Record) -> TagsJson:
         curated = self._curated(record)
@@ -342,6 +369,28 @@ class ReviewSession:
             self.curation.save(self.dataset_dir)
         return {}
 
+    def set_buckets(self, body: RequestBody) -> JsonObject:
+        with self.lock:
+            if body.get("reset") is True:
+                updated = self.default_bucket_options
+            elif "ratios" in body:
+                raw_ratios = body.get("ratios")
+                if not _is_positive_numbers(raw_ratios):
+                    raise BadRequest("ratios")
+                updated = replace(self.bucket_options, ar_buckets=tuple(float(r) for r in raw_ratios))
+            else:
+                max_b = body.get("maxBuckets", self.bucket_options.max_buckets)
+                min_s = body.get("minBucketSize", self.bucket_options.min_bucket_size)
+                if (not isinstance(max_b, int) or isinstance(max_b, bool) or not 1 <= max_b <= MAX_UI_BUCKETS
+                        or not isinstance(min_s, int) or isinstance(min_s, bool)
+                        or not 0 <= min_s <= MAX_MIN_BUCKET_SIZE):
+                    raise BadRequest("buckets")
+                updated = BucketOptions(max_buckets=max_b, min_bucket_size=min_s, ar_buckets=())
+            self.bucket_options = updated
+            self.curation.bucket_options = None if updated == self.default_bucket_options else updated
+            self.curation.save(self.dataset_dir)
+            return {"buckets": self._buckets()}
+
 
 class ReviewServer(ThreadingHTTPServer):
     def __init__(self, port: int, session: ReviewSession) -> None:
@@ -349,7 +398,9 @@ class ReviewServer(ThreadingHTTPServer):
         self.session = session
         self.actions: dict[str, Callable[[RequestBody], JsonObject]] = {
             "/api/drop": session.drop, "/api/tags": session.set_tags, "/api/confirm": session.confirm,
-            "/api/suggestions": session.reject_suggestions, "/api/conditions": session.set_conditions}
+            "/api/suggestions": session.reject_suggestions, "/api/conditions": session.set_conditions,
+            "/api/buckets": session.set_buckets,
+        }
         self.static_files = {file.relative_to(PAGE_DIR).as_posix(): file
                              for file in PAGE_DIR.rglob("*") if file.is_file() and file != PAGE_FILE}
 

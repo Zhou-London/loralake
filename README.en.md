@@ -534,6 +534,9 @@ train:
     cache_shuffle_num: 0  # cached caption permutations per image keeping the structured prefix fixed; 0 is none, auto equals the batch size
     shuffle_tags: false   # shuffle general tags on every step keeping the structured prefix fixed (requires cache_text_embeddings: false)
     tag_dropout: 0        # probability of dropping each general tag per step (requires cache_text_embeddings: false)
+    max_buckets: 9        # maximum number of buckets allowed in automatic planning (1 to 16)
+    min_bucket_size: 0    # minimum images per bucket; smaller buckets merge into adjacent ones (0 uses smart regularization)
+    ar_buckets: []        # explicit aspect ratio list (skips automatic search when non-empty; also editable in --review)
   adapter:
     rank: 32
     dtype: bfloat16       # precision of the LoRA weights while training: bfloat16 or float32. The optimizer's state follows it; float32 takes a little more GPU memory.
@@ -676,7 +679,7 @@ pytest
 
 ### 2026-12-07
 
-- **Batch shuffling & bucketing**: Reshuffle samples and inter-bucket batches every epoch and every `num_repeats` pass without intra-batch duplicates (with persistent seed across `--resume`); deduplicate `plan_buckets` candidates by `16px`-quantized pixel dimensions and compute true pixel-box `mean_crop`.
+- **Batch shuffling & bucketing**: Reshuffle samples and inter-bucket batches every epoch and every `num_repeats` pass without intra-batch duplicates (with persistent seed across `--resume`); deduplicate `plan_buckets` candidates by `16px`-quantized pixel dimensions, suppress micro-bucket fragmentation, add `max_buckets` / `min_bucket_size` / `ar_buckets`, and support interactive bucket tuning and one-click neighbor merging in `--review`.
 - **Conditioning & empty-prompt alignment**: Fix all-zero `attention_mask` on empty prompts (`uncond_fraction`) to match ComfyUI inference; support online text encoding (`model.cache_text_embeddings: false`) with per-step prefix-preserving `shuffle_tags` and general `tag_dropout`.
 - **DiT training optimizations**: Default `model.shift` to `3.0` and add resolution-adaptive `model.flux_shift`; support substring/regex `adapter.exclude_modules` (e.g. `adaln_modulation`); expose `gradient_accumulation_steps`, `lr_scheduler` (`cosine` / `linear` scaled over `max_steps`), `huber_delta`, and zero-VRAM CPU fp32 `ema_decay`.
 - **Preprocessing & concurrency safety**: Transpose EXIF orientation end-to-end, switch training crops to `LANCZOS` with top-biased portrait framing (`centering=(0.5, 0.25)`), add `preprocess.min_size` (`--min-size`), and acquire exclusive view locks before materializing shared views.

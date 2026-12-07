@@ -7,7 +7,8 @@ from loralake.core.buckets import BucketPlan
 from loralake.train import guard
 from loralake.train.models import AnimaModels
 from loralake.train.settings import (AdapterSettings, DatasetSettings, ModelSettings, OptimizerSettings, Repeats,
-                                     SettingsError, TrainSettings, check_settings, dataset_config, training_config)
+                                     SettingsError, TrainSettings, check_settings, dataset_config,
+                                     plan_dataset_buckets, training_config)
 
 MODELS = AnimaModels(dit=Path("dit.safetensors"), qwen3=Path("qwen3.safetensors"), vae=Path("vae.safetensors"))
 BUCKETS = BucketPlan(aspect_ratios=(1.0,), images=(8,), batch_size=4, dropped=0, mean_crop=0.0)
@@ -205,9 +206,19 @@ def test_new_dit_training_optimizations_are_validated_and_serialized() -> None:
 
     with pytest.raises(SettingsError, match="cache_text_embeddings 设成 false"):
         check_settings(TrainSettings(dataset=DatasetSettings(tag_dropout=0.1)))
-    with pytest.raises(SettingsError, match="cache_shuffle_num 设成 0"):
-        check_settings(TrainSettings(dataset=DatasetSettings(cache_shuffle_num=4),
-                                     model=ModelSettings(cache_text_embeddings=False)))
+    folded = TrainSettings(micro_batch_size_per_gpu=4,
+                           dataset=DatasetSettings(num_repeats=1, cache_shuffle_num="auto"),
+                           model=ModelSettings(cache_text_embeddings=False))
+    check_settings(folded)
+    assert folded.repeats == Repeats(num_repeats=4, cache_shuffle_num=0)
+
+    explicit = TrainSettings(dataset=DatasetSettings(ar_buckets=(0.707, 1.414)))
+    check_settings(explicit)
+    assert plan_dataset_buckets([0.7] * 8 + [1.4] * 4, explicit).aspect_ratios == (0.707, 1.414)
+    with pytest.raises(SettingsError, match="dataset.max_buckets"):
+        check_settings(TrainSettings(dataset=DatasetSettings(max_buckets=0)))
+    with pytest.raises(SettingsError, match="dataset.ar_buckets"):
+        check_settings(TrainSettings(dataset=DatasetSettings(ar_buckets=(-0.5,))))
     with pytest.raises(SettingsError, match="不支持的 lr_scheduler"):
         check_settings(TrainSettings(lr_scheduler="polynomial"))
     with pytest.raises(SettingsError, match="ema_decay"):

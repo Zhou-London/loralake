@@ -1,13 +1,14 @@
 import json
 import math
 import re
-from collections.abc import Mapping
+from collections.abc import Iterable, Mapping
 from dataclasses import dataclass, field
 from operator import attrgetter
 from pathlib import Path
 from typing import Literal
 
-from ..core.buckets import DEFAULT_RESOLUTIONS, SIZE_MULTIPLE, BucketPlan
+from ..core.buckets import (DEFAULT_RESOLUTIONS, MAX_BUCKETS, SIZE_MULTIPLE, BucketPlan, buckets_for_ratios,
+                            plan_buckets)
 from ..core.errors import LoralakeError
 from . import guard
 from .models import AnimaModels
@@ -50,6 +51,10 @@ class DatasetSettings:
     # 在线编码文本（model.cache_text_embeddings = false）时每一步动态随机打乱普通 tag、随机丢弃普通 tag
     shuffle_tags: bool = False
     tag_dropout: float = 0.0
+    # 自动分桶的桶数上限、每桶最少图片数（小于它时自动并入最近邻桶），或直接手动指定宽高比列表
+    max_buckets: int = MAX_BUCKETS
+    min_bucket_size: int = 0
+    ar_buckets: tuple[float, ...] = ()
 
     def repeats_with(self, batch_size: int) -> Repeats:
         cache_shuffle_num = batch_size if self.cache_shuffle_num == AUTO else self.cache_shuffle_num
@@ -137,7 +142,11 @@ class TrainSettings:
 
     @property
     def repeats(self) -> Repeats:
-        return self.dataset.repeats_with(self.batch_size)
+        raw = self.dataset.repeats_with(self.batch_size)
+        if not self.model.cache_text_embeddings and raw.cache_shuffle_num > 0:
+            # 在线编码文本时不预先生成多份静态 caption 缓存，直接把总重复次数折算进 num_repeats
+            return Repeats(num_repeats=raw.uses_of_each_image, cache_shuffle_num=0)
+        return raw
 
     @property
     def renders_previews(self) -> bool:
@@ -158,9 +167,10 @@ PAUSE_SECONDS_PER_SAMPLE = 60
 MINIMUM_RESOLUTION = 256
 # 分辨率再多 diffusion-pipe 就拒绝启动，除非加 --i_know_what_i_am_doing
 MAXIMUM_RESOLUTIONS = 3
+MAXIMUM_AR_BUCKETS = 16
 MINIMUM_OF_INTEGER_SETTING = {
     "adapter.rank": 1, "max_steps": 1, "micro_batch_size_per_gpu": 1, "gradient_accumulation_steps": 1,
-    "save_every_n_steps": 1, "warmup_steps": 0, "sample_count": 0, "sample_steps": 1,
+    "save_every_n_steps": 1, "warmup_steps": 0, "sample_count": 0, "sample_steps": 1, "dataset.min_bucket_size": 0,
 }
 # diffusion-pipe 的 train.py 按名字（不分大小写）认前三个优化器。它们带 Kahan 补偿、收得下 AdamW 的参数
 # （lr、betas、weight_decay、eps）：LoRA 权重是 bf16，diffusion-pipe 的文档说 bf16 训练要有 Kahan 补偿才算正确。
@@ -218,14 +228,17 @@ def check_settings(settings: TrainSettings) -> None:
     settings.repeats  # 取值不合法时报错
     _check_resolutions(settings.dataset.resolutions)
     _check_exclude_modules(settings.adapter.exclude_modules)
+    if not 1 <= settings.dataset.max_buckets <= MAXIMUM_AR_BUCKETS:
+        raise SettingsError(f"dataset.max_buckets 应在 1～{MAXIMUM_AR_BUCKETS} 之间（现在是 {settings.dataset.max_buckets}）")
+    if len(settings.dataset.ar_buckets) > MAXIMUM_AR_BUCKETS:
+        raise SettingsError(f"dataset.ar_buckets 最多写 {MAXIMUM_AR_BUCKETS} 个宽高比（现在有 {len(settings.dataset.ar_buckets)} 个）")
+    if bad_ratios := [r for r in settings.dataset.ar_buckets if not _is_finite_and(r, 0, exclusive=True)]:
+        raise SettingsError(f"dataset.ar_buckets 里的宽高比应大于 0（现在有 {bad_ratios[0]:g}）")
     if not (math.isfinite(settings.dataset.tag_dropout) and 0 <= settings.dataset.tag_dropout < 1):
         raise SettingsError(f"dataset.tag_dropout 应在 [0, 1) 之间（现在是 {settings.dataset.tag_dropout:g}）")
     if settings.model.cache_text_embeddings and (settings.dataset.shuffle_tags or settings.dataset.tag_dropout > 0):
         raise SettingsError("dataset.shuffle_tags 和 dataset.tag_dropout 需要在线编码文本才能每步生效；"
                             "请把 model.cache_text_embeddings 设成 false")
-    if not settings.model.cache_text_embeddings and settings.dataset.cache_shuffle_num != 0:
-        raise SettingsError("model.cache_text_embeddings 为 false 时不缓存文本编码，"
-                            "请把 dataset.cache_shuffle_num 设成 0，改用 dataset.shuffle_tags: true")
     if not _is_finite_and(settings.optimizer.lr, 0, exclusive=True):
         raise SettingsError(f"optimizer.lr 应大于 0（现在是 {settings.optimizer.lr:g}）")
     if settings.warmup_steps >= settings.max_steps:
@@ -282,6 +295,15 @@ def to_toml(table: TomlTable) -> str:
                       for key, value in table.items() if not isinstance(value, Mapping))
     sections = [f"[{key}]\n" + to_toml(value) for key, value in table.items() if isinstance(value, Mapping)]
     return "\n".join([scalars, *sections])
+
+
+def plan_dataset_buckets(aspect_ratios: Iterable[float], settings: TrainSettings) -> BucketPlan:
+    ds = settings.dataset
+    if ds.ar_buckets:
+        return buckets_for_ratios(aspect_ratios, ds.ar_buckets, settings.batch_size, settings.repeats.uses_of_each_image,
+                                  ds.resolutions)
+    return plan_buckets(aspect_ratios, settings.batch_size, settings.repeats.uses_of_each_image, ds.resolutions,
+                        max_buckets=ds.max_buckets, min_bucket_size=ds.min_bucket_size)
 
 
 def dataset_config(view_dir: Path, settings: TrainSettings, buckets: BucketPlan) -> str:

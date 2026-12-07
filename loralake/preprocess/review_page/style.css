@@ -148,6 +148,19 @@ aside > * { flex-shrink: 0; }
 .bucket .last-batch { display: inline-flex; gap: 2px; margin-left: 4px; }
 .bucket .last-batch i { width: 9px; height: 9px; border-radius: 2px; box-shadow: inset 0 0 0 1.5px var(--drop); }
 .bucket .last-batch i.cut { background: var(--drop); }
+.bucket .merge-btn { font-size: 12px; font-weight: 500; padding: 1px 8px; border-radius: 5px; color: var(--muted);
+                     box-shadow: inset 0 0 0 1px var(--line); }
+.bucket .merge-btn:hover { background: var(--hover); color: var(--text); }
+.bucket .merge-btn.suggest { color: var(--accent); box-shadow: inset 0 0 0 1px color-mix(in srgb, var(--accent) 45%, transparent); }
+.bucket-ctl { display: inline-flex; align-items: center; gap: 4px; background: var(--bg); padding: 2px 6px 2px 9px;
+              border-radius: 7px; font-variant-numeric: tabular-nums; }
+.bucket-ctl .ctl-label { color: var(--muted); margin-right: 2px; }
+.bucket-ctl .ctl-val { min-width: 34px; text-align: center; font-weight: 600; }
+.bucket-ctl .step-btn { width: 22px; height: 22px; border-radius: 5px; display: grid; place-items: center;
+                        color: var(--text); font-weight: 650; }
+.bucket-ctl .step-btn:hover:not(:disabled) { background: var(--pane); box-shadow: 0 0 0 1px var(--line); }
+.bucket-ctl .step-btn:disabled { opacity: .35; cursor: default; }
+.btn.reset-buckets { padding: 4px 10px; font-size: 12px; }
 
 /* ---------- tag list of the tagger step ---------- */
 .taglist { border-right: 1px solid var(--line); background: var(--pane); display: flex; flex-direction: column; }

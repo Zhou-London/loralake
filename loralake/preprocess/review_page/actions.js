@@ -95,3 +95,9 @@ export async function setRejected(keys, tags, rejected) {
                                              && images.get(key).rejected.includes(tag) !== rejected));
   if (keys.length) applyTags(await api("/api/suggestions", {keys, tags, rejected}));
 }
+
+export async function configureBuckets(body, undoLabel, undoBody) {
+  const reply = await api("/api/buckets", body);
+  applyBuckets(reply.buckets);
+  if (undoLabel && undoBody) offerUndo(undoLabel, () => configureBuckets(undoBody));
+}

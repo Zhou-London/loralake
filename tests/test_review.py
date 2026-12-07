@@ -352,6 +352,32 @@ def test_images_below_min_size_are_excluded_in_both_review_and_selection(dataset
     assert by_key["danbooru_4"]["excluded"] == []
 
 
+def test_buckets_can_be_merged_and_configured_on_the_review_page_and_reused_by_training(server: ReviewServer) -> None:
+    session = server.session
+    _add_post(session.dataset_dir, 4, seed=4, width=96, height=64)
+    _add_post(session.dataset_dir, 5, seed=5, width=96, height=64)
+    reloaded = _session(session.dataset_dir, uses_of_each_image=BATCH_SIZE)
+    assert reloaded.page_data()["buckets"]["ratios"] == [PORTRAIT, LANDSCAPE]
+
+    # 在页面上点击把横图桶并入竖图桶：只留 PORTRAIT，结果记入 review.json 并被训练沿用
+    merged = reloaded.set_buckets({"ratios": [PORTRAIT]})["buckets"]
+    assert (merged["ratios"], merged["customized"]) == ([PORTRAIT], True)  # type: ignore[index]
+    with console.capture() as printed:
+        carried = with_options_of_the_last_review(session.dataset_dir, Preset())
+    assert carried.train.dataset.ar_buckets == (PORTRAIT,)
+    assert "分桶设置沿用" in printed.get()
+
+    # 调整最多桶数 / 每桶最少张数，再恢复默认
+    limited = reloaded.set_buckets({"maxBuckets": 1, "minBucketSize": 4})["buckets"]
+    assert (limited["ratios"], limited["maxBuckets"], limited["minBucketSize"]) == ([PORTRAIT], 1, 4)  # type: ignore[index]
+    reset = reloaded.set_buckets({"reset": True})["buckets"]
+    assert (reset["ratios"], reset["customized"]) == ([PORTRAIT, LANDSCAPE], False)  # type: ignore[index]
+    assert Curation.load(session.dataset_dir).bucket_options is None
+
+    with pytest.raises(HTTPError, match="400"):
+        _post(server, "/api/buckets", {"ratios": []})
+
+
 @pytest.mark.parametrize(("path", "body", "status"), [
     ("/api/drop", {"keys": ["danbooru_999"]}, "400"),
     ("/api/tags", {"tags": {"danbooru_1": {"general": "1girl"}}}, "400"),

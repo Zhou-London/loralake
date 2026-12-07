@@ -13,6 +13,10 @@ from .images import ImageSize, image_size
 MAX_BUCKETS = 9
 MAX_CANDIDATES = 256
 MIN_COST_IMPROVEMENT = 1e-9
+# 多拆出一个桶至少要省下这么多张图的等效裁切面积，避免只为几张图 1%～2% 的微弱裁切差切出微桶
+EXTRA_BUCKET_COST = 0.25
+# 桶内张数刚够 1 个 batch 时仍然每次只能把同一批图绑在一起训练，不足 2 个 batch 时按缺口施加平滑惩罚
+LOW_DIVERSITY_WEIGHT = 0.1
 DEFAULT_RESOLUTIONS = (1024,)
 # diffusion-pipe 把桶的宽高比取到三位小数，把桶的宽高取到 16 的整数倍（Anima 的 pixels_round_to_multiple）
 ASPECT_RATIO_DIGITS = 3
@@ -99,10 +103,11 @@ class _Assignment(NamedTuple):
     dropped: int
     poorly_used_images: float
     cropped_images: float
+    regularization: float
 
     @property
     def cost(self) -> float:
-        return self.poorly_used_images + self.cropped_images
+        return self.poorly_used_images + self.cropped_images + self.regularization
 
 
 def _distinct_pixel_candidates(sampled_ratios: Sequence[float], raw_counts: Counter[float],
@@ -141,9 +146,10 @@ class _Search:
         self.ratios = np.array(sorted(counter), dtype=np.float64)
         self.log_ratios = np.log(self.ratios)
         self.counts = np.array([counter[ratio] for ratio in self.ratios])
+        self.total_images = int(self.counts.sum())
         self.batch_size = batch_size
         self.uses_of_each_image = uses_of_each_image
-        raw_share = np.cumsum(self.counts) / self.counts.sum()
+        raw_share = np.cumsum(self.counts) / self.total_images
         if len(self.ratios) <= MAX_CANDIDATES:
             sampled_indices = list(range(len(self.ratios)))
         else:
@@ -180,7 +186,18 @@ class _Search:
         assigned_pixel_log_ratios = self.candidate_pixel_log_ratios[np.asarray(chosen)[nearest]]
         pixel_distance = np.abs(self.log_ratios[:, None] - assigned_pixel_log_ratios)
         cropped = float((self.counts * (1 - np.exp(-pixel_distance)).mean(axis=1)).sum())
-        return _Assignment(images, int(dropped.sum()), poorly_used, cropped)
+
+        used_buckets = int(np.count_nonzero(images > 0))
+        extra_buckets = max(used_buckets - 1, 0) * EXTRA_BUCKET_COST
+        low_diversity = 0.0
+        if self.total_images >= 2 * self.batch_size and used_buckets > 1:
+            short_of_two_batches = np.where(
+                (images >= self.batch_size) & (images < 2 * self.batch_size),
+                2 * self.batch_size - images,
+                0,
+            )
+            low_diversity = float(short_of_two_batches.sum()) * LOW_DIVERSITY_WEIGHT
+        return _Assignment(images, int(dropped.sum()), poorly_used, cropped, extra_buckets + low_diversity)
 
     def evenly_spread(self, buckets: int) -> Centers:
         picked = set(self._at_quantiles(self.candidate_share, (np.arange(buckets) + 0.5) / buckets))
@@ -209,9 +226,74 @@ class _Search:
                         centers, best_cost, improved = moved, cost, True
         return centers
 
+    def merge_small_buckets(self, centers: Centers, min_bucket_size: int) -> Centers:
+        centers = tuple(index for index, count in zip(centers, self.assign(centers).images_per_bucket) if count > 0)
+        if min_bucket_size <= 0:
+            return centers
+        while len(centers) > 1:
+            images = self.assign(centers).images_per_bucket
+            smallest = int(images.min())
+            if smallest >= min_bucket_size:
+                break
+            candidates_to_drop = [pos for pos, count in enumerate(images) if count <= smallest]
+            drop_pos = min(
+                candidates_to_drop,
+                key=lambda pos: self.assign(centers[:pos] + centers[pos + 1:]).cropped_images,
+            )
+            centers = centers[:drop_pos] + centers[drop_pos + 1:]
+            centers = tuple(index for index, count in zip(centers, self.assign(centers).images_per_bucket) if count > 0)
+        return centers
+
+
+def buckets_for_ratios(aspect_ratios: Iterable[float], bucket_ratios: Sequence[float], batch_size: int,
+                       uses_of_each_image: int = 1,
+                       resolutions: tuple[int, ...] = DEFAULT_RESOLUTIONS) -> BucketPlan:
+    ratios_list = list(aspect_ratios)
+    if not ratios_list or not bucket_ratios:
+        return BucketPlan(aspect_ratios=(), images=(), batch_size=batch_size, dropped=0, mean_crop=0.0,
+                          uses_of_each_image=uses_of_each_image, resolutions=resolutions)
+    # 按像素尺寸合并重复桶并从小到大排列，与 diffusion-pipe 的 dedup_and_sort 对齐
+    by_sizes: dict[BucketSizes, float] = {}
+    for raw in sorted(bucket_ratios, key=lambda r: (_rounded_aspect_ratio(r), r)):
+        sizes = tuple(bucket_size(raw, resolution) for resolution in resolutions)
+        by_sizes.setdefault(sizes, raw)
+    deduped = list(by_sizes.values())
+
+    counter = Counter(ratios_list)
+    unique_ratios = np.array(sorted(counter), dtype=np.float64)
+    counts = np.array([counter[ratio] for ratio in unique_ratios])
+    log_ratios = np.log(unique_ratios)
+    log_centers = np.log(np.array([_rounded_aspect_ratio(r) for r in deduped], dtype=np.float64))
+    nearest = _nearest_in_log_space(log_ratios, log_centers)
+    images = np.bincount(nearest, weights=counts, minlength=len(deduped)).astype(int)
+
+    used_indices = [i for i, count in enumerate(images) if count > 0]
+    if used_indices != list(range(len(deduped))):
+        return buckets_for_ratios(ratios_list, [deduped[i] for i in used_indices], batch_size,
+                                  uses_of_each_image, resolutions)
+
+    pixel_log_ratios = np.array(
+        [[math.log(width / height) for width, height in tuple(bucket_size(r, res) for res in resolutions)]
+         for r in deduped],
+        dtype=np.float64,
+    )
+    pixel_distance = np.abs(log_ratios[:, None] - pixel_log_ratios[nearest])
+    cropped = float((counts * (1 - np.exp(-pixel_distance)).mean(axis=1)).sum())
+    dropped = int(((images * uses_of_each_image) % batch_size).sum()) * len(resolutions)
+    return BucketPlan(
+        aspect_ratios=tuple(float(r) for r in deduped),
+        images=tuple(int(c) for c in images),
+        batch_size=batch_size,
+        dropped=dropped,
+        mean_crop=cropped / int(counts.sum()),
+        uses_of_each_image=uses_of_each_image,
+        resolutions=resolutions,
+    )
+
 
 def plan_buckets(aspect_ratios: Iterable[float], batch_size: int, uses_of_each_image: int = 1,
-                 resolutions: tuple[int, ...] = DEFAULT_RESOLUTIONS, max_buckets: int = MAX_BUCKETS) -> BucketPlan:
+                 resolutions: tuple[int, ...] = DEFAULT_RESOLUTIONS, max_buckets: int = MAX_BUCKETS,
+                 min_bucket_size: int = 0) -> BucketPlan:
     aspect_ratios = list(aspect_ratios)
     if not aspect_ratios:
         return BucketPlan(aspect_ratios=(), images=(), batch_size=batch_size, dropped=0, mean_crop=0.0,
@@ -220,14 +302,15 @@ def plan_buckets(aspect_ratios: Iterable[float], batch_size: int, uses_of_each_i
     refined = [search.refine(search.evenly_spread(buckets))
                for buckets in range(1, min(max_buckets, len(search.candidates)) + 1)]
     best = min(refined, key=lambda centers: search.assign(centers).cost)
-    assignment = search.assign(best)
+    merged = search.merge_small_buckets(best, min_bucket_size)
+    assignment = search.assign(merged)
     used = assignment.images_per_bucket > 0
     return BucketPlan(
-        aspect_ratios=tuple(float(search.candidate_ratios[index]) for index, is_used in zip(best, used) if is_used),
+        aspect_ratios=tuple(float(search.candidate_ratios[index]) for index, is_used in zip(merged, used) if is_used),
         images=tuple(int(count) for count in assignment.images_per_bucket[used]),
         batch_size=batch_size,
         dropped=assignment.dropped * len(resolutions),
-        mean_crop=assignment.cropped_images / int(search.counts.sum()),
+        mean_crop=assignment.cropped_images / search.total_images,
         uses_of_each_image=uses_of_each_image,
         resolutions=resolutions,
     )

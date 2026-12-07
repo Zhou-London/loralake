@@ -530,6 +530,9 @@ train:
     cache_shuffle_num: 0  # 缓存文本编码时每张图生成几种保前缀打乱的 caption，0 是不打乱，auto 等于 batch 大小
     shuffle_tags: false   # 在线文本编码（cache_text_embeddings: false）时每一步保前缀随机打乱普通 tag
     tag_dropout: 0        # 在线文本编码时每一步随机丢弃普通 tag 的概率（如 0.1），固定前缀不丢
+    max_buckets: 9        # 自动分桶允许拆出的最大桶数（1～16）
+    min_bucket_size: 0    # 每桶最少图片张数，不足的自动并入相邻桶（0 为自动按正则代价决定）
+    ar_buckets: []        # 手动指定分桶宽高比列表（非空时跳过自动搜索；也可在 --review 页面交互合并）
   adapter:
     rank: 32
     dtype: bfloat16       # 训练时 LoRA 权重的精度：bfloat16 或 float32。优化器的状态跟着它；float32 多占一点显存。
@@ -672,7 +675,7 @@ pytest
 
 ### 2026-12-07
 
-- **批次重排与分桶修正**：每个 epoch 和每轮 `num_repeats` 重新打乱样本与桶顺序并避免单批内重样（支持持久化种子续训）；`plan_buckets` 按 `16px` 取整后的实际像素尺寸合并候选桶并计算真实裁切率。
+- **批次重排与分桶修正**：每个 epoch 和每轮 `num_repeats` 重新打乱样本与桶顺序并避免单批内重样（支持持久化种子续训）；`plan_buckets` 按 `16px` 取整后的实际像素尺寸合并候选桶、抑制单批微桶碎片化，开放 `max_buckets` / `min_bucket_size` / `ar_buckets`，并在 `--review` 页面支持实时调节桶数与单桶一键「并入邻桶」。
 - **文本条件与空提示词对齐**：修复 `uncond_fraction` 空提示词产生全零掩码的问题，与 ComfyUI 推理对齐；新增在线文本编码（`model.cache_text_embeddings: false`），支持固定触发词与结构化前缀在前的每步随机洗牌（`shuffle_tags`）和普通标签随机丢弃（`tag_dropout`）。
 - **DiT 训练优化**：`model.shift` 默认对齐至 `3.0` 并支持分辨率自适应偏移（`model.flux_shift`）；支持按子串/正则排除模块（`adapter.exclude_modules`，如排除 `adaln_modulation`）；开放 `gradient_accumulation_steps`、`lr_scheduler`（`cosine` / `linear` 按 `max_steps` 比例退火）、`huber_delta` 与零显存 CPU 端 `ema_decay`。
 - **图像预处理与并发安全**：全链路补齐 EXIF 方向转正，训练侧改用 `LANCZOS` 插值与竖图偏上取景（`centering=(0.5, 0.25)`），新增最小物理尺寸过滤 `preprocess.min_size`（`--min-size`）；修复共享训练视图并发加锁顺序与跨盘复制修改时间校验。

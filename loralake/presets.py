@@ -71,6 +71,8 @@ class PresetOverrides:
     micro_batch_size_per_gpu: int | None = None
     gradient_accumulation_steps: int | None = None
     resolutions: tuple[int, ...] | None = None
+    max_buckets: int | None = None
+    min_bucket_size: int | None = None
     save_every_n_steps: int | None = None
     activation_checkpointing: bool | None = None
     attention_backend: str | None = None
@@ -172,6 +174,14 @@ def _integers(value: object, where: str) -> tuple[int, ...]:
     raise PresetError(f"{where} 应为整数列表")
 
 
+def _floats(value: object, where: str) -> tuple[float, ...]:
+    items = _comma_separated(value) if isinstance(value, str) else (value if isinstance(value, list) else [value])
+    try:
+        return tuple(_float(item, where) for item in items)
+    except PresetError:
+        raise PresetError(f"{where} 应为数字列表") from None
+
+
 def _strings(value: object, where: str) -> tuple[str, ...]:
     if isinstance(value, str):
         return tuple(_comma_separated(value))
@@ -204,8 +214,8 @@ def _table[Options: "DataclassInstance"](defaults: Options) -> Coercion:
 
 
 COERCION_OF_FIELD_TYPE: dict[object, Coercion] = {
-    bool: _bool, int: _int, float: _float, str: _str, tuple[int, ...]: _integers, tuple[str, ...]: _strings,
-    TagSet: _tags, Prompts: _prompts_that_may_contain_commas, CountOrAuto: _count_or_auto,
+    bool: _bool, int: _int, float: _float, str: _str, tuple[int, ...]: _integers, tuple[float, ...]: _floats,
+    tuple[str, ...]: _strings, TagSet: _tags, Prompts: _prompts_that_may_contain_commas, CountOrAuto: _count_or_auto,
     DatasetSettings: _table(DatasetSettings()), ModelSettings: _table(ModelSettings()),
     AdapterSettings: _table(AdapterSettings()), OptimizerSettings: _table(OptimizerSettings()),
 }

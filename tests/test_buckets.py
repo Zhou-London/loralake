@@ -5,7 +5,7 @@ import numpy as np
 import pytest
 from PIL import Image
 
-from loralake.core.buckets import BucketPlan, bucket_size, image_aspect_ratio, plan_buckets
+from loralake.core.buckets import BucketPlan, bucket_size, buckets_for_ratios, image_aspect_ratio, plan_buckets
 from loralake.core.dataset import Record
 from loralake.download.downloader import convert_to_webp
 from loralake.preprocess.fingerprint import open_on_white
@@ -137,3 +137,19 @@ def test_copied_view_image_is_refreshed_when_mtime_changes_even_with_same_file_s
     os.utime(src, ns=(src.stat().st_atime_ns, src.stat().st_mtime_ns + 1_000_000))
     assert materialize_view(dataset_dir, [record], view_dir, lambda _: "tag").copied == 1
     assert (view_dir / "danbooru_1.bin").read_bytes() == b"bbbb"
+
+
+def test_tiny_adjacent_micro_buckets_are_merged_and_min_bucket_size_is_enforced() -> None:
+    # 4 张 0.688（640×928）紧挨着 65 张 0.707（640×912），不应为 1.7% 裁切差单独拆出 4 张图的微桶
+    ratios = [0.688] * 4 + [0.707] * 65 + [1.412] * 12
+    plan = plan_buckets(ratios, batch_size=4, uses_of_each_image=4, resolutions=(768,))
+    assert (plan.aspect_ratios, plan.images) == ((0.707, 1.412), (69, 12))
+
+    # 显式指定 min_bucket_size 时，不足该张数的桶自动并入最近邻桶
+    merged = plan_buckets(ratios, batch_size=4, uses_of_each_image=4, resolutions=(768,), min_bucket_size=20)
+    assert (merged.aspect_ratios, merged.images) == ((0.707,), (81,))
+
+    # 手动给定桶列表（例如在 --review 里并入邻桶后留下的列表）自动去重并丢掉空桶
+    custom = buckets_for_ratios(ratios, [1.412, 0.707, 0.708, 2.5], batch_size=4, uses_of_each_image=4,
+                                resolutions=(768,))
+    assert (custom.aspect_ratios, custom.images) == ((0.707, 1.412), (69, 12))

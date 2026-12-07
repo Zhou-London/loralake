@@ -23,8 +23,8 @@ DEFAULT_PREVIEW_COUNT = 5
 USAGE_ERROR_EXIT_CODE = 2
 PARAMETERS_FIXED_WHEN_RESUMING = frozenset({
     "preset_name", "trigger", "remove_tags", "include_images", "exclude_images", "min_size", "name", "rank", "lr",
-    "max_steps", "micro_batch_size_per_gpu", "gradient_accumulation_steps", "resolutions", "save_every_n_steps",
-    "activation_checkpointing", "dedup",
+    "max_steps", "micro_batch_size_per_gpu", "gradient_accumulation_steps", "resolutions", "max_buckets",
+    "min_bucket_size", "save_every_n_steps", "activation_checkpointing", "dedup",
 })
 
 ACTION = "操作（一次只能用一个）"
@@ -180,6 +180,12 @@ def main(
     resolutions: Annotated[str | None, typer.Option(
         metavar="N[,N...]", rich_help_panel=TRAIN,
         help="训练分辨率，逗号分隔；写几个，每个 epoch 就把所有图过几遍")] = None,
+    max_buckets: Annotated[int | None, typer.Option(
+        min=1, max=16, metavar="N", rich_help_panel=TRAIN,
+        help="自动分桶的最多桶数（1～16）")] = None,
+    min_bucket_size: Annotated[int | None, typer.Option(
+        min=0, metavar="N", rich_help_panel=TRAIN,
+        help="每个桶最少图片张数，不足的自动并入邻桶（0 为自动）")] = None,
     save_every_n_steps: Annotated[int | None, typer.Option(
         min=1, metavar="N", rich_help_panel=TRAIN, help="每 N 步保存一次 LoRA 和训练状态")] = None,
     activation_checkpointing: Annotated[bool | None, typer.Option(
@@ -229,7 +235,8 @@ def main(
             trigger=None if trigger is None else trigger.strip(), remove_tags=_tags(remove_tags),
             rank=rank, lr=lr, max_steps=max_steps, micro_batch_size_per_gpu=micro_batch_size_per_gpu,
             gradient_accumulation_steps=gradient_accumulation_steps,
-            resolutions=_integers(ctx, "--resolutions", resolutions), save_every_n_steps=save_every_n_steps,
+            resolutions=_integers(ctx, "--resolutions", resolutions), max_buckets=max_buckets,
+            min_bucket_size=min_bucket_size, save_every_n_steps=save_every_n_steps,
             activation_checkpointing=activation_checkpointing, attention_backend=attention_backend,
             auto_upload=auto_upload)
         preset = overrides.apply_to(_load_preset(preset_name))
