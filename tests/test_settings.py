@@ -223,3 +223,26 @@ def test_new_dit_training_optimizations_are_validated_and_serialized() -> None:
         check_settings(TrainSettings(lr_scheduler="polynomial"))
     with pytest.raises(SettingsError, match="ema_decay"):
         check_settings(TrainSettings(ema_decay=1.0))
+
+
+def test_performance_optimization_settings_are_validated_and_serialized() -> None:
+    settings = TrainSettings(
+        activation_checkpointing="selective",
+        activation_checkpoint_interval=2,
+        compile=True,
+        compile_dynamic=False,
+        model=ModelSettings(fp8_matmul=True),
+    )
+    check_settings(settings)
+    train_cfg = training_config(MODELS, settings, BUCKETS, Path("dataset.toml"), Path("checkpoints"))
+    assert train_cfg["activation_checkpointing"] == "selective"
+    assert train_cfg["activation_checkpoint_interval"] == 2
+    assert train_cfg["compile"] is True
+    assert train_cfg["compile_dynamic"] is False
+    model_cfg = dict(train_cfg["model"])  # type: ignore[arg-type]
+    assert model_cfg["fp8_matmul"] is True
+
+    with pytest.raises(SettingsError, match="activation_checkpoint_interval 不能小于 1"):
+        check_settings(TrainSettings(activation_checkpoint_interval=0))
+    with pytest.raises(SettingsError, match="不支持的 activation_checkpointing"):
+        check_settings(TrainSettings(activation_checkpointing="invalid"))  # type: ignore[arg-type]

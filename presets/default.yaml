@@ -35,11 +35,13 @@ train:
   save_every_n_steps: 400
   warmup_steps: 100
 
-  # False when > 80G VRAM
-  activation_checkpointing: true
+  # false (>80G VRAM) | true (full recompute) | selective (save matmuls & SDPA, recompute elementwise/MLP GELU)
+  activation_checkpointing: selective
+  activation_checkpoint_interval: 1
 
   uncond_fraction: 0.1
   compile: true
+  compile_dynamic: true
 
   # constant | cosine | linear
   lr_scheduler: cosine
@@ -80,6 +82,8 @@ train:
     shift: 2
     flux_shift: false
     cache_text_embeddings: false
+    # Scaled FP8 Tensor Core GEMM for frozen DiT base weights (RTX 4090/5090/Hopper)
+    fp8_matmul: false
 
   # fa4 (B200/B300, fastest) | flash (RTX) | cudnn (RTX, Hopper)
   attention_backend: cudnn

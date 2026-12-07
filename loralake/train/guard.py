@@ -64,6 +64,7 @@ PROBE_HEADS = 16
 PROBE_HEAD_DIM = 128
 PROBE_TOKENS = 256
 ALREADY_RECORDING_INPUTS_MARK = "_loralake_guarded"
+PRECOMPUTED_GRAD_NORM_ATTR = "_loralake_total_grad_norm"
 HOLD_POLL_SECONDS = 0.2
 MAX_LISTED = 20
 MAX_REMEMBERED_BATCHES = 8
@@ -286,14 +287,17 @@ class NanGuard:
             self.trainable = [(name, p) for name, p in engine.module.named_parameters() if p.requires_grad]
         with_grad = [(name, p, grad) for name, p in self.trainable if (grad := p.grad) is not None]
         if not with_grad:
+            setattr(engine, PRECOMPUTED_GRAD_NORM_ATTR, None)
             return True
         grad_norms = torch.stack(torch._foreach_norm([grad for _, _, grad in with_grad])).float()
+        total_grad_norm = grad_norms.square().sum().sqrt()
+        setattr(engine, PRECOMPUTED_GRAD_NORM_ATTR, total_grad_norm.detach())
         weight_max = torch.stack(
             torch._foreach_norm([p.detach() for _, p, _ in with_grad], ord=float("inf"))).float().max()
         finite = torch.isfinite(grad_norms)
         loss = self.loss.float() if self.loss is not None else torch.tensor(float("nan"))
         loss_value, grad_norm, weight_max_value, all_finite = torch.stack(
-            [loss.to(grad_norms.device), grad_norms.norm(), weight_max, finite.all().float()]).tolist()
+            [loss.to(grad_norms.device), total_grad_norm, weight_max, finite.all().float()]).tolist()
 
         step = engine.global_steps + 1
         info = self.recorder.current_info()
@@ -474,10 +478,13 @@ def install(recorder: BatchRecorder, nan_guard: NanGuard, checkpoint_every_n_ste
 
     def checked_model_step(engine: DeepSpeedEngine, *args: object, **kwargs: object) -> object:
         setattr(engine.optimizer, "_step_skipped", False)
-        if nan_guard.has_finite_gradients(engine):
-            return take_model_step(engine, *args, **kwargs)
-        with without_optimizer_update(engine.optimizer):
-            return take_model_step(engine, *args, **kwargs)
+        try:
+            if nan_guard.has_finite_gradients(engine):
+                return take_model_step(engine, *args, **kwargs)
+            with without_optimizer_update(engine.optimizer):
+                return take_model_step(engine, *args, **kwargs)
+        finally:
+            setattr(engine, PRECOMPUTED_GRAD_NORM_ATTR, None)
 
     def process_step_and_checkpoint(saver: Saver, step: int, examples: int) -> tuple[bool, bool]:
         checkpointed, saved = process_step(saver, step, examples)

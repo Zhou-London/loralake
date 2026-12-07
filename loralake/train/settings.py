@@ -18,8 +18,11 @@ type TomlValue = TomlScalar | list[TomlScalar]
 type TomlTable = Mapping[str, TomlValue | TomlTable]
 type Prompts = tuple[str, ...]
 type CountOrAuto = int | Literal["auto"]
+type ActivationCheckpointing = bool | Literal["selective"]
 
 AUTO: Literal["auto"] = "auto"
+SELECTIVE_CHECKPOINTING: Literal["selective"] = "selective"
+ACTIVATION_CHECKPOINTING_MODES: tuple[ActivationCheckpointing, ...] = (False, True, SELECTIVE_CHECKPOINTING)
 
 
 class SettingsError(LoralakeError):
@@ -80,6 +83,7 @@ class ModelSettings:
     shift: float = DEFAULT_SHIFT
     flux_shift: bool = False
     cache_text_embeddings: bool = True
+    fp8_matmul: bool = False
 
 
 @dataclass(frozen=True)
@@ -116,9 +120,11 @@ class TrainSettings:
     ema_decay: float = 0.0
     huber_delta: float = 0.0
     save_every_n_steps: int = 200
-    activation_checkpointing: bool = True
+    activation_checkpointing: ActivationCheckpointing = True
+    activation_checkpoint_interval: int = 1
     uncond_fraction: float = 0.0
     compile: bool = False
+    compile_dynamic: bool = True
     dataset: DatasetSettings = field(default_factory=DatasetSettings)
     model: ModelSettings = field(default_factory=ModelSettings)
     adapter: AdapterSettings = field(default_factory=AdapterSettings)
@@ -170,7 +176,8 @@ MAXIMUM_RESOLUTIONS = 3
 MAXIMUM_AR_BUCKETS = 16
 MINIMUM_OF_INTEGER_SETTING = {
     "adapter.rank": 1, "max_steps": 1, "micro_batch_size_per_gpu": 1, "gradient_accumulation_steps": 1,
-    "save_every_n_steps": 1, "warmup_steps": 0, "sample_count": 0, "sample_steps": 1, "dataset.min_bucket_size": 0,
+    "save_every_n_steps": 1, "activation_checkpoint_interval": 1, "warmup_steps": 0, "sample_count": 0,
+    "sample_steps": 1, "dataset.min_bucket_size": 0,
 }
 # diffusion-pipe 的 train.py 按名字（不分大小写）认前三个优化器。它们带 Kahan 补偿、收得下 AdamW 的参数
 # （lr、betas、weight_decay、eps）：LoRA 权重是 bf16，diffusion-pipe 的文档说 bf16 训练要有 Kahan 补偿才算正确。
@@ -278,6 +285,9 @@ def check_settings(settings: TrainSettings) -> None:
     if settings.attention_backend not in guard.ATTENTION_BACKENDS:
         raise SettingsError(f"不支持的 attention_backend {settings.attention_backend}"
                             f"（可用: {', '.join(guard.ATTENTION_BACKENDS)}）")
+    if settings.activation_checkpointing not in ACTIVATION_CHECKPOINTING_MODES:
+        raise SettingsError(f"不支持的 activation_checkpointing {settings.activation_checkpointing!r}"
+                            f"（可用: false, true, {SELECTIVE_CHECKPOINTING}）")
 
 
 def _toml_value(value: TomlValue) -> str:
@@ -338,6 +348,8 @@ def _model_table(models: AnimaModels, settings: ModelSettings) -> dict[str, Toml
         table["shift"] = settings.shift
     if not settings.cache_text_embeddings:
         table["cache_text_embeddings"] = False
+    if settings.fp8_matmul:
+        table["fp8_matmul"] = True
     return table
 
 
@@ -397,6 +409,10 @@ def training_config(models: AnimaModels, settings: TrainSettings, buckets: Bucke
     }
     if settings.lr_scheduler != DEFAULT_LR_SCHEDULER:
         table["lr_scheduler"] = settings.lr_scheduler
+    if settings.activation_checkpoint_interval > 1:
+        table["activation_checkpoint_interval"] = settings.activation_checkpoint_interval
+    if not settings.compile_dynamic:
+        table["compile_dynamic"] = False
     if settings.ema_decay > 0:
         table["ema_decay"] = settings.ema_decay
     if settings.huber_delta > 0:

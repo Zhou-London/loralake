@@ -387,3 +387,159 @@ def test_empty_qwen_prompts_and_portrait_crop_and_ema_work_in_diffusion_pipe(
     restored = saver_util.ParameterEMA([param], decay=0.99)
     restored.load_state_dict(ema.state_dict())
     assert torch.equal(restored.shadow["blocks.0.lora_B.weight"], ema.shadow["blocks.0.lora_B.weight"])
+
+
+def test_dit_performance_optimizations_preserve_exact_outputs_and_lora_gradients(
+        monkeypatch: pytest.MonkeyPatch) -> None:
+    import copy
+    import sys
+
+    monkeypatch.syspath_prepend(str(DIFFUSION_PIPE_DIR))
+    monkeypatch.delitem(sys.modules, "utils", raising=False)
+    import utils.sac as sac_util
+    import utils.fused_lora as fused_lora_util
+    import models.base as base_model
+    import models.cosmos_predict2 as cosmos_model
+    import models.cosmos_predict2_modeling as cosmos_modeling
+
+    transformers = pytest.importorskip("transformers")
+    qwen_dir = DIFFUSION_PIPE_DIR / "configs" / "qwen3_06b"
+    tokenizer = transformers.AutoTokenizer.from_pretrained(str(qwen_dir), local_files_only=True)
+
+    # 1. Dynamic 32-aligned padding + all-empty prompt batch safety (P1-1)
+    dyn_short = cosmos_model._tokenize(tokenizer, ["", "1girl, solo"], pad_to_multiple_of=32)
+    assert dyn_short.input_ids.shape == (2, 32)
+    assert dyn_short.attention_mask[0, :4].tolist() == [1, 0, 0, 0]
+    dyn_empty = cosmos_model._tokenize(tokenizer, ["", ""], pad_to_multiple_of=32)
+    assert dyn_empty.input_ids.shape == (2, 32)
+    assert dyn_empty.attention_mask[:, 0].tolist() == [1, 1]
+
+    # 2. Precomputed RoPE (cos, sin) exact equivalence vs raw 4D freqs (P0-2)
+    torch.manual_seed(7)
+    q_sample = torch.randn(2, 16, 4, 16)
+    freqs_4d = torch.randn(16, 1, 1, 16)
+    rope_5d = cosmos_modeling.precompute_rope_cos_sin(freqs_4d, q_sample.dtype)
+    out_4d = cosmos_modeling.apply_rotary_pos_emb(q_sample, freqs_4d, tensor_format="bshd")
+    out_5d = cosmos_modeling.apply_rotary_pos_emb(q_sample, rope_5d, tensor_format="bshd")
+    assert torch.allclose(out_4d, out_5d, atol=1e-6, rtol=1e-6)
+
+    # 3. Fused QKV / KV / 3xAdaLN + Grouped LoRA + Trimmed Cross-Attn KV + Selective Checkpointing + FP8 (P0-1, P1-1, P1-3, P2)
+    dit_ref = cosmos_modeling.MiniTrainDIT(
+        max_img_h=64, max_img_w=64, max_frames=4, in_channels=16, out_channels=16,
+        patch_spatial=2, patch_temporal=1, concat_padding_mask=True,
+        model_channels=64, num_blocks=2, num_heads=4, mlp_ratio=4.0,
+        crossattn_emb_channels=64, pos_emb_cls="rope3d", use_adaln_lora=True, adaln_lora_dim=32,
+        rope_enable_fps_modulation=False, use_llm_adapter=True,
+    )
+    for blk in dit_ref.blocks:
+        blk.cross_attn.cross_attn_pad_to = 64
+
+    class _BlockOnlyPipeline(base_model.CommonPipeline):  # type: ignore[misc]
+        adapter_target_modules = ["Block"]
+
+        def __init__(self) -> None:
+            pass
+
+    dit_fused = copy.deepcopy(dit_ref)
+    dit_sac = copy.deepcopy(dit_ref)
+    dit_fp8 = copy.deepcopy(dit_ref)
+    lora_cfg = {
+        "type": "lora", "rank": 8, "alpha": 8, "dropout": 0.0,
+        "dtype": torch.float32, "exclude_modules": ["llm_adapter"],
+    }
+    for candidate in (dit_ref, dit_fused, dit_sac, dit_fp8):
+        _BlockOnlyPipeline().configure_adapter(candidate, lora_cfg)
+
+    with torch.no_grad():
+        for name, param in dit_ref.named_parameters():
+            if "lora_B" in name:
+                param.normal_(0.0, 0.05)
+        for candidate in (dit_fused, dit_sac, dit_fp8):
+            candidate.load_state_dict(dit_ref.state_dict())
+
+    fused_lora_util.fuse_cosmos_blocks(dit_fused, fp8_matmul=False)
+    fused_lora_util.fuse_cosmos_blocks(dit_sac, fp8_matmul=False)
+    fused_lora_util.fuse_cosmos_blocks(dit_fp8, fp8_matmul=True)
+
+    # Zero duplicate base-weight storage in BF16/FP32 fusion, and zero BF16 retention in FP8 mode
+    b0_fused = dit_fused.blocks[0]
+    assert (
+        b0_fused.self_attn.q_proj.base_layer.weight.untyped_storage().data_ptr()
+        == b0_fused.self_attn._fused_qkv.fused_weight.untyped_storage().data_ptr()
+    )
+    assert dit_fp8.blocks[0].self_attn.q_proj.base_layer.weight.numel() == 0
+    assert dit_fp8.blocks[0].mlp.layer1.base_layer.weight.numel() == 0
+
+    # Ghost autograd pruning in InitialLayer + frozen LLMAdapterLayer (P0-2)
+    dit_sac.llm_adapter.requires_grad_(False)
+    init_layer = cosmos_model.InitialLayer(dit_sac, text_encoder=None, is_generic_llm=True, pipeline_stages=1)
+    llm_layer = cosmos_model.LLMAdapterLayer(dit_sac.llm_adapter)
+    tx_layers = [
+        cosmos_model.TransformerLayer(blk, idx, SimpleNamespace(
+            wait_for_block=lambda _i: None,
+            submit_move_blocks_forward=lambda _i: None,
+        ))
+        for idx, blk in enumerate(dit_sac.blocks)
+    ]
+    final_layer = cosmos_model.FinalLayer(dit_sac)
+    pipeline_layers = [init_layer, llm_layer, *tx_layers, final_layer]
+    sac_util.wrap_layers_with_checkpointing(
+        pipeline_layers, ["TransformerLayer"], sac_util.make_selective_checkpoint(), interval=1
+    )
+
+    x = torch.randn(2, 16, 1, 8, 8)
+    t = torch.tensor([0.3, 0.7])
+    ctx_full = torch.zeros(2, 64, 64)
+    ctx_full[:, :16] = torch.randn(2, 16, 64)
+    ctx_trim = ctx_full[:, :16].clone()
+    pad_mask = torch.zeros(2, 1, 8, 8)
+
+    out_ref = dit_ref(x, t, ctx_full, padding_mask=pad_mask)
+    out_ref.square().mean().backward()
+
+    out_fused = dit_fused(x, t, ctx_trim, padding_mask=pad_mask)
+    out_fused.square().mean().backward()
+    assert torch.allclose(out_ref, out_fused, atol=1e-5, rtol=1e-5)
+    for (n1, p1), (n2, p2) in zip(dit_ref.named_parameters(), dit_fused.named_parameters()):
+        if p1.requires_grad:
+            assert n1 == n2 and p1.grad is not None and p2.grad is not None
+            assert torch.allclose(p1.grad, p2.grad, atol=1e-5, rtol=1e-5), n1
+
+    # Verify InitialLayer + LLMAdapterLayer ghost-autograd pruning & SAC selective checkpointing gradients
+    src_hidden = torch.randn(2, 16, 1024)
+    src_mask = torch.ones(2, 16, dtype=torch.long)
+    t5_ids = torch.ones(2, 16, dtype=torch.long)
+    t5_mask = torch.ones(2, 16, dtype=torch.long)
+    init_out = init_layer((x, t, src_hidden, src_mask, t5_ids, t5_mask))
+    assert init_out[0].requires_grad is True
+    assert all(not tensor.requires_grad for tensor in init_out[1:] if torch.is_floating_point(tensor))
+    llm_out = llm_layer(init_out)
+    assert llm_out[2].requires_grad is False
+
+    # Run SAC-wrapped TransformerLayers on the same `ctx_trim` to verify bit-exact SAC gradients
+    dit_sac.zero_grad(set_to_none=True)
+    x_emb, rope_raw, _ = dit_sac.prepare_embedded_sequence(x, fps=None, padding_mask=pad_mask)
+    assert rope_raw is not None
+    rope_5d_sac = cosmos_modeling.precompute_rope_cos_sin(rope_raw, x_emb.dtype)
+    t_emb, adaln_lora = dit_sac.t_embedder(t.unsqueeze(1))
+    t_emb = dit_sac.t_embedding_norm(t_emb)
+    state = (x_emb.requires_grad_(True), t_emb, ctx_trim, rope_5d_sac, adaln_lora, t.unsqueeze(1))
+    for layer in tx_layers:
+        state = layer(state)
+    out_sac = final_layer(state)
+    out_sac.square().mean().backward()
+    assert torch.allclose(out_ref, out_sac, atol=1e-5, rtol=1e-5)
+    for (n1, p1), (n2, p2) in zip(dit_ref.named_parameters(), dit_sac.named_parameters()):
+        if p1.requires_grad:
+            assert n1 == n2 and p1.grad is not None and p2.grad is not None
+            assert torch.allclose(p1.grad, p2.grad, atol=1e-5, rtol=1e-5), n1
+
+    # Verify Rowwise + Channelwise Scaled FP8 matmul forward & backward fidelity
+    out_fp8 = dit_fp8(x, t, ctx_trim, padding_mask=pad_mask)
+    out_fp8.square().mean().backward()
+    assert float(torch.nn.functional.cosine_similarity(
+        out_ref.detach().flatten(), out_fp8.detach().flatten(), dim=0
+    )) > 0.999
+    ref_grads = torch.cat([p.grad.flatten() for p in dit_ref.parameters() if p.requires_grad and p.grad is not None])
+    fp8_grads = torch.cat([p.grad.flatten() for p in dit_fp8.parameters() if p.requires_grad and p.grad is not None])
+    assert float(torch.nn.functional.cosine_similarity(ref_grads, fp8_grads, dim=0)) > 0.998

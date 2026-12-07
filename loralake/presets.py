@@ -12,8 +12,8 @@ from .preprocess.anima import AnimaCaptionOptions
 from .preprocess.curation import SelectOptions
 from .preprocess.tags import TagSet, canonical_tags
 from .train.legacy import epoch_settings_in, renamed_settings_in, without_removed_settings
-from .train.settings import (AUTO, AdapterSettings, CountOrAuto, DatasetSettings, ModelSettings, OptimizerSettings,
-                             Prompts, TrainSettings)
+from .train.settings import (AUTO, SELECTIVE_CHECKPOINTING, ActivationCheckpointing, AdapterSettings, CountOrAuto,
+                             DatasetSettings, ModelSettings, OptimizerSettings, Prompts, TrainSettings)
 from .visual.settings import VisualSettings
 
 if TYPE_CHECKING:
@@ -75,7 +75,7 @@ class PresetOverrides:
     max_buckets: int | None = None
     min_bucket_size: int | None = None
     save_every_n_steps: int | None = None
-    activation_checkpointing: bool | None = None
+    activation_checkpointing: ActivationCheckpointing | None = None
     attention_backend: str | None = None
     auto_upload: bool | None = None
 
@@ -139,6 +139,14 @@ def _count_or_auto(value: object, where: str) -> CountOrAuto:
     if _is_int(value):
         return value
     raise PresetError(f"{where} 的值 {value!r} 无效，应为整数或 {AUTO}")
+
+
+def _activation_checkpointing(value: object, where: str) -> ActivationCheckpointing:
+    if isinstance(value, bool):
+        return value
+    if value == SELECTIVE_CHECKPOINTING:
+        return SELECTIVE_CHECKPOINTING
+    raise PresetError(f"{where} 的值 {value!r} 类型错误，应为 bool 或 {SELECTIVE_CHECKPOINTING!r}")
 
 
 def _float(value: object, where: str) -> float:
@@ -234,6 +242,7 @@ COERCION_OF_FIELD_TYPE: dict[object, Coercion] = {
     bool: _bool, int: _int, float: _float, str: _str, tuple[int, ...]: _integers, tuple[float, ...]: _floats,
     tuple[str, ...]: _strings, TagSet: _tags, Prompts: _prompts_that_may_contain_commas,
     QualityTiers: _quality_tiers, CountOrAuto: _count_or_auto,
+    ActivationCheckpointing: _activation_checkpointing,
     DatasetSettings: _table(DatasetSettings()), ModelSettings: _table(ModelSettings()),
     AdapterSettings: _table(AdapterSettings()), OptimizerSettings: _table(OptimizerSettings()),
 }

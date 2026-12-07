@@ -84,9 +84,18 @@ class TrainingJob:
                               f"{settings.optimizer.type}，训练时权重 {settings.adapter.dtype}")
         shift_text = "自适应 shift" if settings.model.flux_shift else f"shift {settings.model.shift:g}"
         huber_text = f"，Huber δ={settings.huber_delta:g}" if settings.huber_delta > 0 else ""
+        if settings.activation_checkpointing == "selective":
+            ckpt_label = "，选择性激活检查点"
+        elif settings.activation_checkpointing:
+            ckpt_label = "，激活检查点"
+        else:
+            ckpt_label = ""
+        if ckpt_label and settings.activation_checkpoint_interval > 1:
+            ckpt_label += f"（间隔 {settings.activation_checkpoint_interval}）"
+        compile_label = ("，编译" if settings.compile_dynamic else "，静态编译") if settings.compile else ""
+        fp8_label = "，FP8 矩阵乘" if settings.model.fp8_matmul else ""
         table.add_row("分辨率", "、".join(map(str, resolutions)) + f"，{shift_text}{huber_text}"
-                                + ("，激活检查点" if settings.activation_checkpointing else "")
-                                + ("，编译" if settings.compile else ""))
+                                + ckpt_label + compile_label + fp8_label)
         table.add_row("注意力后端", settings.attention_backend)
         table.add_row("保存", f"每 {settings.save_every_n_steps:,} 步保存 LoRA 和训练状态（用于续训）")
         table.add_row("底模", self.models.dit.name)

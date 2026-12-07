@@ -55,6 +55,23 @@ train:
     assert preset.train.sample_seeds == (1, 2)
 
 
+def test_selective_checkpointing_and_fp8_settings_can_be_loaded_from_preset(tmp_path: Path) -> None:
+    preset = _preset(tmp_path, """
+train:
+  activation_checkpointing: selective
+  activation_checkpoint_interval: 2
+  compile: true
+  compile_dynamic: false
+  model:
+    fp8_matmul: true
+""")
+    assert preset.train.activation_checkpointing == "selective"
+    assert preset.train.activation_checkpoint_interval == 2
+    assert preset.train.compile is True
+    assert preset.train.compile_dynamic is False
+    assert preset.train.model.fp8_matmul is True
+
+
 def test_quality_tiers_accept_tag_lists_multiple_words_and_custom_thresholds(tmp_path: Path) -> None:
     preset = _preset(tmp_path, """
 preprocess:
