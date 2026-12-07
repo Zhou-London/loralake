@@ -543,3 +543,28 @@ def test_dit_performance_optimizations_preserve_exact_outputs_and_lora_gradients
     ref_grads = torch.cat([p.grad.flatten() for p in dit_ref.parameters() if p.requires_grad and p.grad is not None])
     fp8_grads = torch.cat([p.grad.flatten() for p in dit_fp8.parameters() if p.requires_grad and p.grad is not None])
     assert float(torch.nn.functional.cosine_similarity(ref_grads, fp8_grads, dim=0)) > 0.998
+
+    # Regression: non-16-aligned M (e.g. 6x10 -> 3x5 = 15 tokens -> M=30) under torch.compile(dynamic=True) + SAC
+    dit_fp8.zero_grad(set_to_none=True)
+    x_odd = torch.randn(2, 16, 1, 6, 10)
+    pad_odd = torch.zeros(2, 1, 6, 10)
+    fp8_tx_layers = [
+        cosmos_model.TransformerLayer(blk, idx, SimpleNamespace(
+            wait_for_block=lambda _i: None,
+            submit_move_blocks_forward=lambda _i: None,
+        ))
+        for idx, blk in enumerate(dit_fp8.blocks)
+    ]
+    sac_util.wrap_layers_with_checkpointing(
+        fp8_tx_layers, ["TransformerLayer"], sac_util.make_selective_checkpoint(), interval=1
+    )
+    compiled_fp8_block = torch.compile(fp8_tx_layers[0], backend="aot_eager", dynamic=True)
+    x_odd_emb, rope_odd_raw, _ = dit_fp8.prepare_embedded_sequence(x_odd, fps=None, padding_mask=pad_odd)
+    assert rope_odd_raw is not None and (x_odd_emb.shape[0] * int(np.prod(x_odd_emb.shape[1:4]))) % 16 != 0
+    rope_odd_5d = cosmos_modeling.precompute_rope_cos_sin(rope_odd_raw, x_odd_emb.dtype)
+    t_emb_odd, adaln_odd = dit_fp8.t_embedder(t.unsqueeze(1))
+    t_emb_odd = dit_fp8.t_embedding_norm(t_emb_odd)
+    odd_state = (x_odd_emb.requires_grad_(True), t_emb_odd, ctx_trim, rope_odd_5d, adaln_odd, t.unsqueeze(1))
+    odd_out_state = compiled_fp8_block(odd_state)
+    odd_out_state[0].square().mean().backward()
+    assert any(p.grad is not None and torch.isfinite(p.grad).all() for p in dit_fp8.blocks[0].parameters() if p.requires_grad)
