@@ -40,7 +40,7 @@ llk -p hatsune_miku              # 预览 caption
 llk -t hatsune_miku              # 训练，结果在 output/
 ```
 
-`llk --help` 列出全部选项。本文档的顺序：[安装](#安装) → [配置](#配置) → 按上面流程的各个命令 → [预设](#预设) → [在机器之间搬数据](#在机器之间搬数据) → [代码结构](#代码结构)。
+`llk --help` 列出全部选项。本文档的顺序：[安装](#安装) → [配置](#配置) → 按上面流程的各个命令 → [预设](#预设) → [在机器之间搬数据](#在机器之间搬数据) → [代码结构](#代码结构) → [更新日志](#更新日志)。
 
 ## 安装
 
@@ -501,6 +501,7 @@ preprocess:
   # 前两项在 --review 的页面上可以改，这里写的只是第一次 --review 时的初始值；tag 可以带 * 通配
   include_images: []     # 只有同时带这些 tag 的图片参与训练，如 [solo]
   exclude_images: []     # 带其中任何一个 tag 的图片不参与训练，如 [ai-generated, lowres, sketch]
+  min_size: 0            # 等效正方形边长下限（width × height >= min_size²），0 是不限制
   dedup: true             # 去重（自动去除像素相同的图片）
   add_missing_tags: true  # caption 里加上 --review 时模型补的 tag
   remove_tags: []         # 从 caption 中去掉的 tag
@@ -513,8 +514,12 @@ preprocess:
   include_artist: true    # 加入 "@画师名"
 
 train:
-  max_steps: 2000         # 训练的总步数，一步是一个 batch 的一次权重更新
-  micro_batch_size_per_gpu: 4   # batch 大小
+  max_steps: 2000         # 训练的总步数，一步是一个有效 batch 的一次权重更新
+  micro_batch_size_per_gpu: 4   # 单卡微批大小（有效 batch = micro_batch_size_per_gpu × gradient_accumulation_steps）
+  gradient_accumulation_steps: 1 # 梯度累积步数
+  lr_scheduler: constant  # 学习率调度：constant、cosine 或 linear
+  ema_decay: 0            # LoRA 权重的 CPU fp32 指数滑动平均衰减率（如 0.99），0 是关闭
+  huber_delta: 0          # 大于 0 时改用 Huber loss 抑制离群梯度尖峰，0 是标准 MSE
   save_every_n_steps: 200 # 每隔多少步保存 LoRA，llk 同时保存训练状态（用于 --resume）；结束时总会保存
   activation_checkpointing: true   # 激活检查点，省显存
   uncond_fraction: 0      # 以空 caption 训练的比例
@@ -522,11 +527,14 @@ train:
   dataset:
     resolutions: [1024]   # 训练分辨率，可以写 1～3 个（如 [768, 1024]），每个 epoch 按每个分辨率把所有图各过一遍
     num_repeats: auto     # 每个 epoch 每张图用几次；auto 取让每个桶都凑满 batch 的值（见「分桶和重复」）
-    cache_shuffle_num: 0  # 每张图生成几种打乱 tag 顺序的 caption，0 是不打乱，auto 等于 batch 大小
+    cache_shuffle_num: 0  # 缓存文本编码时每张图生成几种保前缀打乱的 caption，0 是不打乱，auto 等于 batch 大小
+    shuffle_tags: false   # 在线文本编码（cache_text_embeddings: false）时每一步保前缀随机打乱普通 tag
+    tag_dropout: 0        # 在线文本编码时每一步随机丢弃普通 tag 的概率（如 0.1），固定前缀不丢
   adapter:
     rank: 32
     dtype: bfloat16       # 训练时 LoRA 权重的精度：bfloat16 或 float32。优化器的状态跟着它；float32 多占一点显存。
                           # 保存出来的 LoRA 总是 bf16，前向计算也总是 bf16
+    exclude_modules: []   # 按子串或正则排除不挂 LoRA 的线性层，如 [adaln_modulation]
   optimizer:
     type: adamw_optimi    # 也可用 StableAdamW、AdamW8bitKahan，或者自己估计学习率的 Prodigy（要配 adapter.dtype: float32，见「自动估计学习率」）
     weight_decay: 0.01    # 权重衰减
@@ -536,7 +544,9 @@ train:
   warmup_steps: 0         # 开头这么多步里学习率从接近 0 线性升上去（diffusion-pipe 的示例配置是 100）；用 Prodigy 时可以是 0
   model:
     llm_adapter_lr: 0     # LLM adapter 的学习率，0 是不训练它（作者的建议；数据很多、全新概念很多时才值得试）；用 Prodigy 时必须是 0
-    shift: 1              # 时间步偏移，大于 1 时多训练噪声大的时间步，1 是不偏移
+    shift: 3              # 时间步偏移（3 对齐 Anima 推理调度），大于 1 时多训练噪声大的时间步，1 是不偏移
+    flux_shift: false     # 按当前 batch 的潜空间分辨率自动计算时间步偏移，开启时忽略上面的 shift
+    cache_text_embeddings: true # 预先缓存文本编码；设为 false 改为每步在线编码（配合 shuffle_tags / tag_dropout）
   attention_backend: flash   # 注意力后端：flash、cudnn 或 fa4（见「注意力后端」）
   sample_count: 0         # 每次保存 LoRA 后用它出几张预览图，0 是不出图（见「训练中出预览图」）
   sample_prompts: []      # 预览图的正向提示词（列表），轮流使用；不写就从训练集的 caption 里固定挑几条
@@ -559,11 +569,11 @@ visual:                   # 训练统计画成什么图（见「训练统计和�
 
 仓库自带的 [presets/default.yaml](presets/default.yaml) 是作者自己在用的一份，和上面的内置默认差得不少：
 
-- 优化器是 Prodigy，`adapter.dtype: float32`，`warmup_steps: 100`。
-- 10000 步，每 200 步保存一次，`compile: true`，`uncond_fraction: 0.1`，`attention_backend: cudnn`。
-- `num_repeats: 1` 加 `cache_shuffle_num: auto`。
-- 每次保存出 4 张预览图，提示词写的是具体的角色，要换成自己的。
-- 排除 AI 图和低质量图，caption 不含评级 / 年份 / 画师。
+- 优化器是 Prodigy（`d_coef: 2`），`adapter.dtype: float32`，排除 `adaln_modulation`，`warmup_steps: 100`，配合 `lr_scheduler: cosine` 与 `ema_decay: 0.99`。
+- 10000 步，`micro_batch_size_per_gpu: 8`，每 500 步保存一次，`compile: true`，`uncond_fraction: 0.1`，`model.shift: 3`，`attention_backend: cudnn`。
+- 在线编码文本（`cache_text_embeddings: false`），开启每步保前缀 `shuffle_tags: true` 与 `tag_dropout: 0.1`。
+- 每次保存出 5 张预览图，提示词写的是具体的角色，要换成自己的。
+- 排除 AI 图、低质量图和小于 `min_size: 512` 的小图，caption 不含评级 / 年份 / 画师。
 
 不加 `-c` 时用的是它，而不是内置默认，可以按自己的需要修改。
 
@@ -646,7 +656,7 @@ tests/             单元测试，几秒钟跑完，不需要显卡和网络
 
 依赖只有一个方向：`core` ← `visual` ← `download` / `preprocess` / `train` / `transfer` ← `presets` ← `manifest` ← `commands` ← `cli`，中间四个包互不依赖（`tests/test_layering.py` 会检查）。这四个包只做事和抛出错误（都继承 `core.errors.LoralakeError`），不决定退出码；提示、确认和退出码都在 `commands/` 和 `cli.py`。
 
-diffusion-pipe 作为子模块放在 `third_party/`，用的是 [Zhou-London/diffusion-pipe](https://github.com/Zhou-London/diffusion-pipe) 的 `reduce-step-overhead` 分支：在[上游](https://github.com/tdrussell/diffusion-pipe)之上只多了几个减少每一步开销的提交。llk 自己不改它的文件：`train/guard.py` 在训练进程启动时挂上检查，`train/logparse.py` 里的正则是 llk 依赖的全部 diffusion-pipe 输出格式，升级子模块后训练进度显示不对时先看这里。
+diffusion-pipe 作为子模块放在 `third_party/`，用的是 [Zhou-London/diffusion-pipe](https://github.com/Zhou-London/diffusion-pipe) 的定制分支：在[上游](https://github.com/tdrussell/diffusion-pipe)之上加入了降低单步开销、跨轮批次重排、在线保前缀洗牌与 Tag Dropout、空提示词掩码对齐、偏上 LANCZOS 裁切和 LoRA EMA 等改动。`train/guard.py` 在训练进程启动时负责选定注意力后端并挂上梯度监控与预览暂停，`train/logparse.py` 里的正则是 llk 依赖的全部 diffusion-pipe 输出格式，升级子模块后训练进度显示不对时先看这里。
 
 改代码之后的检查（`pip install -e ".[dev]"` 装上 mypy 和 pytest）：
 
@@ -657,6 +667,25 @@ mypy
 ```bash
 pytest
 ```
+
+## 更新日志
+
+### 2026-12-07
+
+- **批次重排与分桶修正**：每个 epoch 和每轮 `num_repeats` 重新打乱样本与桶顺序并避免单批内重样（支持持久化种子续训）；`plan_buckets` 按 `16px` 取整后的实际像素尺寸合并候选桶并计算真实裁切率。
+- **文本条件与空提示词对齐**：修复 `uncond_fraction` 空提示词产生全零掩码的问题，与 ComfyUI 推理对齐；新增在线文本编码（`model.cache_text_embeddings: false`），支持固定触发词与结构化前缀在前的每步随机洗牌（`shuffle_tags`）和普通标签随机丢弃（`tag_dropout`）。
+- **DiT 训练优化**：`model.shift` 默认对齐至 `3.0` 并支持分辨率自适应偏移（`model.flux_shift`）；支持按子串/正则排除模块（`adapter.exclude_modules`，如排除 `adaln_modulation`）；开放 `gradient_accumulation_steps`、`lr_scheduler`（`cosine` / `linear` 按 `max_steps` 比例退火）、`huber_delta` 与零显存 CPU 端 `ema_decay`。
+- **图像预处理与并发安全**：全链路补齐 EXIF 方向转正，训练侧改用 `LANCZOS` 插值与竖图偏上取景（`centering=(0.5, 0.25)`），新增最小物理尺寸过滤 `preprocess.min_size`（`--min-size`）；修复共享训练视图并发加锁顺序与跨盘复制修改时间校验。
+
+### 2026-12-05
+
+- 支持多分辨率训练、逐歩统计落盘（`stats.csv`）与指标曲线绘制。
+- 支持 Prodigy 自适应学习率优化器、`float32` LoRA 权重训练、梯度范数监控及每步时间步与样本名日志。
+
+### 2026-12-04
+
+- `--review` 页面支持选图条件筛选、模型补标审核、分桶与重复次数预览。
+- `guard.py` 支持检测 NaN/inf 梯度并无损跳过当步权重更新，支持 `flash` / `cudnn` / `fa4` 注意力后端预检与切换。
 
 <div align="center">
 <img src="https://capsule-render.vercel.app/api?type=waving&color=0:1e3a8a,50:0e7490,100:0891b2&height=90&section=footer" width="100%" alt="" />

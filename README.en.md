@@ -42,7 +42,7 @@ llk -p hatsune_miku              # preview the captions
 llk -t hatsune_miku              # train, results in output/
 ```
 
-`llk --help` lists every option. This document goes in this order: [Install](#install) → [Configuration](#configuration) → the commands of the run above → [Presets](#presets) → [Moving data between machines](#moving-data-between-machines) → [Code layout](#code-layout).
+`llk --help` lists every option. This document goes in this order: [Install](#install) → [Configuration](#configuration) → the commands of the run above → [Presets](#presets) → [Moving data between machines](#moving-data-between-machines) → [Code layout](#code-layout) → [Changelog](#changelog).
 
 ## Install
 
@@ -505,6 +505,7 @@ preprocess:
   # first --review. Tags may contain * wildcards.
   include_images: []     # only images with all of these tags are trained on, such as [solo]
   exclude_images: []     # images with any of these tags are not trained on, such as [ai-generated, lowres, sketch]
+  min_size: 0            # minimum equivalent square side length (width * height >= min_size^2), 0 disables it
   dedup: true             # remove duplicates (automatic removal of pixel-identical images)
   add_missing_tags: true  # put the tags the model added at --review into the caption
   remove_tags: []         # tags to leave out of the caption
@@ -517,8 +518,12 @@ preprocess:
   include_artist: true    # put "@artist name" in
 
 train:
-  max_steps: 2000         # total number of training steps; a step is one weight update from one batch
-  micro_batch_size_per_gpu: 4   # batch size
+  max_steps: 2000         # total number of training steps; a step is one weight update from one effective batch
+  micro_batch_size_per_gpu: 4   # per-GPU micro-batch size (effective batch = micro_batch_size_per_gpu * gradient_accumulation_steps)
+  gradient_accumulation_steps: 1 # gradient accumulation steps
+  lr_scheduler: constant  # learning rate schedule: constant, cosine or linear
+  ema_decay: 0            # CPU fp32 EMA decay for LoRA weights (e.g. 0.99), 0 disables EMA
+  huber_delta: 0          # > 0 switches MSE to Huber loss to dampen outlier spikes, 0 uses MSE
   save_every_n_steps: 200 # save the LoRA every this many steps; llk saves the training state too (for --resume); always saved at the end
   activation_checkpointing: true   # activation checkpointing, saves GPU memory
   uncond_fraction: 0      # share of samples trained with an empty caption
@@ -526,11 +531,14 @@ train:
   dataset:
     resolutions: [1024]   # training resolutions, 1 to 3 of them (such as [768, 1024]); every epoch goes through all images once per resolution
     num_repeats: auto     # how many times each image is used per epoch; auto takes the value that fills every bucket's batches (see "Buckets and repeats")
-    cache_shuffle_num: 0  # how many captions with shuffled tag order to create per image; 0 is no shuffling, auto equals the batch size
+    cache_shuffle_num: 0  # cached caption permutations per image keeping the structured prefix fixed; 0 is none, auto equals the batch size
+    shuffle_tags: false   # shuffle general tags on every step keeping the structured prefix fixed (requires cache_text_embeddings: false)
+    tag_dropout: 0        # probability of dropping each general tag per step (requires cache_text_embeddings: false)
   adapter:
     rank: 32
     dtype: bfloat16       # precision of the LoRA weights while training: bfloat16 or float32. The optimizer's state follows it; float32 takes a little more GPU memory.
                           # The saved LoRA is always bf16, and so is the forward pass
+    exclude_modules: []   # substrings or regexes of Linear modules to exclude from LoRA, such as [adaln_modulation]
   optimizer:
     type: adamw_optimi    # also StableAdamW, AdamW8bitKahan, or Prodigy, which estimates the learning rate itself (needs adapter.dtype: float32, see "Estimating the learning rate")
     weight_decay: 0.01    # weight decay
@@ -540,7 +548,9 @@ train:
   warmup_steps: 0         # the learning rate rises linearly from near 0 over this many steps at the start (diffusion-pipe's example configuration has 100); can be 0 with Prodigy
   model:
     llm_adapter_lr: 0     # learning rate of the LLM adapter, 0 does not train it (the author's advice; only worth trying with a lot of data and many new concepts); must be 0 with Prodigy
-    shift: 1              # timestep shift; above 1 trains noisier timesteps more, 1 is no shift
+    shift: 3              # timestep shift (3 matches Anima's inference schedule); above 1 trains noisier timesteps more, 1 is no shift
+    flux_shift: false     # resolution-adaptive timestep shift computed from each batch's latent spatial size; overrides shift when true
+    cache_text_embeddings: true # pre-cache text embeddings; set false for online encoding with shuffle_tags / tag_dropout
   attention_backend: flash   # attention backend: flash, cudnn or fa4 (see "Attention backend")
   sample_count: 0         # how many preview images to render after every save of the LoRA, 0 is none (see "Preview images during training")
   sample_prompts: []      # positive prompts of the preview images (a list), used in turn; without them a fixed few captions are picked from the training set
@@ -563,11 +573,11 @@ visual:                   # which charts to draw from the training statistics (s
 
 The [presets/default.yaml](presets/default.yaml) shipped with the repository is the one the author uses, and differs quite a bit from the built-in defaults above:
 
-- The optimizer is Prodigy, with `adapter.dtype: float32` and `warmup_steps: 100`.
-- 10000 steps, a save every 200 steps, `compile: true`, `uncond_fraction: 0.1`, `attention_backend: cudnn`.
-- `num_repeats: 1` with `cache_shuffle_num: auto`.
-- 4 preview images at every save; the prompts name specific characters and need to be replaced with your own.
-- AI images and low quality images are excluded, and captions have no rating / year / artist.
+- The optimizer is Prodigy (`d_coef: 2`), with `adapter.dtype: float32`, `exclude_modules: [adaln_modulation]`, `warmup_steps: 100`, `lr_scheduler: cosine` and `ema_decay: 0.99`.
+- 10000 steps, `micro_batch_size_per_gpu: 8`, a save every 500 steps, `compile: true`, `uncond_fraction: 0.1`, `model.shift: 3`, `attention_backend: cudnn`.
+- Online text encoding (`cache_text_embeddings: false`) with prefix-preserving `shuffle_tags: true` and `tag_dropout: 0.1`.
+- 5 preview images at every save; the prompts name specific characters and need to be replaced with your own.
+- AI images, low quality images and images smaller than `min_size: 512` are excluded, and captions have no rating / year / artist.
 
 Without `-c` this file is used, not the built-in defaults; change it to suit your needs.
 
@@ -650,7 +660,7 @@ tests/             unit tests, done in a few seconds, no GPU or network needed
 
 Dependencies go one way only: `core` ← `visual` ← `download` / `preprocess` / `train` / `transfer` ← `presets` ← `manifest` ← `commands` ← `cli`, and the four packages in the middle do not depend on each other (`tests/test_layering.py` checks this). These four packages only do the work and raise errors (all derived from `core.errors.LoralakeError`) and do not decide exit codes; notices, confirmations and exit codes are all in `commands/` and `cli.py`.
 
-diffusion-pipe is a submodule under `third_party/`, at the `reduce-step-overhead` branch of [Zhou-London/diffusion-pipe](https://github.com/Zhou-London/diffusion-pipe): only a few commits that reduce the overhead of every step on top of [upstream](https://github.com/tdrussell/diffusion-pipe). llk itself does not change its files: `train/guard.py` hooks its checks in when the training process starts, and the regular expressions in `train/logparse.py` are all of diffusion-pipe's output format that llk depends on; when the training progress is displayed wrongly after updating the submodule, look there first.
+diffusion-pipe is a submodule under `third_party/`, tracking [Zhou-London/diffusion-pipe](https://github.com/Zhou-London/diffusion-pipe): on top of [upstream](https://github.com/tdrussell/diffusion-pipe) it adds per-step overhead reductions, cross-epoch batch shuffling, online prefix-preserving tag shuffling and dropout, empty-prompt mask alignment, top-biased LANCZOS cropping and LoRA EMA. `train/guard.py` selects the attention backend and hooks gradient monitoring and preview pauses when the training process starts, and the regular expressions in `train/logparse.py` are all of diffusion-pipe's output format that llk depends on; when the training progress is displayed wrongly after updating the submodule, look there first.
 
 Checks after changing the code (`pip install -e ".[dev]"` installs mypy and pytest):
 
@@ -661,6 +671,25 @@ mypy
 ```bash
 pytest
 ```
+
+## Changelog
+
+### 2026-12-07
+
+- **Batch shuffling & bucketing**: Reshuffle samples and inter-bucket batches every epoch and every `num_repeats` pass without intra-batch duplicates (with persistent seed across `--resume`); deduplicate `plan_buckets` candidates by `16px`-quantized pixel dimensions and compute true pixel-box `mean_crop`.
+- **Conditioning & empty-prompt alignment**: Fix all-zero `attention_mask` on empty prompts (`uncond_fraction`) to match ComfyUI inference; support online text encoding (`model.cache_text_embeddings: false`) with per-step prefix-preserving `shuffle_tags` and general `tag_dropout`.
+- **DiT training optimizations**: Default `model.shift` to `3.0` and add resolution-adaptive `model.flux_shift`; support substring/regex `adapter.exclude_modules` (e.g. `adaln_modulation`); expose `gradient_accumulation_steps`, `lr_scheduler` (`cosine` / `linear` scaled over `max_steps`), `huber_delta`, and zero-VRAM CPU fp32 `ema_decay`.
+- **Preprocessing & concurrency safety**: Transpose EXIF orientation end-to-end, switch training crops to `LANCZOS` with top-biased portrait framing (`centering=(0.5, 0.25)`), add `preprocess.min_size` (`--min-size`), and acquire exclusive view locks before materializing shared views.
+
+### 2026-12-05
+
+- Multi-resolution training, per-step `stats.csv` logging, and metric charts.
+- Prodigy adaptive step-size optimizer, `float32` LoRA training weights, gradient norm charts, and per-step timestep / image logging.
+
+### 2026-12-04
+
+- Interactive `--review` curation conditions, model-predicted tag review, and bucket/repeat planning.
+- Non-destructive NaN/inf gradient step skipping and `flash` / `cudnn` / `fa4` attention backend selection.
 
 <div align="center">
 <img src="https://capsule-render.vercel.app/api?type=waving&color=0:1e3a8a,50:0e7490,100:0891b2&height=90&section=footer" width="100%" alt="" />
