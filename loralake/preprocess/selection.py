@@ -1,10 +1,11 @@
 from collections import Counter
 from collections.abc import Iterable
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 from pathlib import Path
 
 from ..core.dataset import Record
 from ..core.images import try_image_size
+from .aesthetic import QualityTags
 from .curation import Curation, SelectOptions
 from .dedup import DedupResult, deduplicate
 from .missing_tags import MissingTags
@@ -21,15 +22,18 @@ class Selection:
     edited_count: int = 0
     dedup: DedupResult | None = None
     images_without_predicted_tags: int = 0
+    images_without_quality_score: int = 0
 
 
 # --review 的页面和 -p / -t 都用下面几个函数决定一张图用不用、带哪些 tag，两边的结果因此相同
 
 
-def with_curated_tags(as_downloaded: Record, options: SelectOptions, missing_tags: MissingTags) -> Record:
-    if options.add_missing_tags:
-        return missing_tags.added_to(as_downloaded)
-    return missing_tags.curation.with_edited_tags(as_downloaded)
+def with_curated_tags(as_downloaded: Record, options: SelectOptions, missing_tags: MissingTags,
+                      quality_tags: QualityTags | None = None) -> Record:
+    curated = (missing_tags.added_to(as_downloaded)
+               if options.add_missing_tags
+               else missing_tags.curation.with_edited_tags(as_downloaded))
+    return quality_tags.added_to(curated) if quality_tags is not None else curated
 
 
 def tags_that_exclude(curated: Record, options: SelectOptions) -> set[str]:
@@ -72,10 +76,13 @@ def find_duplicates(dataset_dir: Path, curated: list[Record], excluded_keys: set
     return deduplicate(dataset_dir, curated, curation.confirmed_pairs, curation.dropped_keys | excluded_keys)
 
 
-def select_and_dedup(dataset_dir: Path, records: Iterable[Record], options: SelectOptions) -> Selection:
+def select_and_dedup(dataset_dir: Path, records: Iterable[Record], options: SelectOptions,
+                     quality_tags: QualityTags | None = None) -> Selection:
     curation = Curation.load(dataset_dir)
+    if quality_tags is not None and quality_tags.curation is None:
+        quality_tags = replace(quality_tags, curation=curation)
     missing_tags = MissingTags.of(dataset_dir, curation)
-    curated = [with_curated_tags(record, options, missing_tags) for record in records]
+    curated = [with_curated_tags(record, options, missing_tags, quality_tags) for record in records]
     excluded_keys = {record.key for record in curated if is_excluded(record, options, dataset_dir)}
 
     dedup = find_duplicates(dataset_dir, curated, excluded_keys, curation, options)
@@ -90,8 +97,11 @@ def select_and_dedup(dataset_dir: Path, records: Iterable[Record], options: Sele
         images_without_required_tag=Counter(
             tag for record in excluded for tag in required_tags_missing(record, options)),
         dropped_count=len(candidates) - len(kept),
-        edited_count=sum(record.key in curation.edited_tags for record in kept),
+        edited_count=sum(
+            record.key in curation.edited_tags or record.key in curation.edited_quality for record in kept),
         dedup=dedup,
         images_without_predicted_tags=sum(
             options.add_missing_tags and not missing_tags.has_prediction_for(record) for record in kept),
+        images_without_quality_score=sum(
+            quality_tags is not None and quality_tags.raw_for(record) is None for record in kept),
     )

@@ -1,4 +1,4 @@
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from datetime import datetime
 from pathlib import Path
 
@@ -11,6 +11,7 @@ from ..core.dataset import METADATA_FILE, dataset_name, find_dataset, require_da
 from ..core.errors import CommandError, ExitCode
 from ..core.files import human_size
 from ..manifest import read_manifest, write_manifest
+from ..preprocess.aesthetic import QualityTags
 from ..preprocess.anima import anima_caption, materialize_anima_view
 from ..preprocess.selection import Selection
 from ..presets import Preset, PresetOverrides
@@ -147,7 +148,11 @@ def _locate_models(config: Config) -> AnimaModels:
 
 
 def _select_and_bucket(dataset_dir: Path, preset: Preset) -> tuple[Selection, BucketPlan]:
-    selection = select_images(dataset_dir, preset.select)
+    quality_tags = QualityTags.of(
+        dataset_dir, preset.caption.quality_tags, preset.caption.include_quality,
+        thresholds=preset.caption.quality_thresholds,
+    )
+    selection = select_images(dataset_dir, preset.select, quality_tags)
     buckets = plan_dataset_buckets((image_aspect_ratio(dataset_dir / record.file) for record in selection.records),
                                    preset.train)
     if buckets.steps_per_epoch == 0:
@@ -155,11 +160,13 @@ def _select_and_bucket(dataset_dir: Path, preset: Preset) -> tuple[Selection, Bu
     return selection, buckets
 
 
-def _previewer(layout: RunLayout, preset: Preset, selection: Selection, buckets: BucketPlan, models: AnimaModels,
-               uploader: AutoUploader | None) -> Previewer:
+def _previewer(layout: RunLayout, preset: Preset, selection: Selection, buckets: BucketPlan,
+               models: AnimaModels, uploader: AutoUploader | None) -> Previewer:
     preview.ensure_installed()
     settings = preset.train
-    captions = [anima_caption(record, preset.caption) for record in selection.records]
+    # sample_positive 会统一加在每条预览提示词前面，兜底抽训练集 caption 时不再叠一层单图质量词
+    without_image_quality = replace(preset.caption, include_quality=False)
+    captions = [anima_caption(record, without_image_quality) for record in selection.records]
     return Previewer(layout, models, settings, preview.preview_size(buckets),
                      preview.pick_prompts(settings, captions), on_rendered=uploader.request if uploader else None)
 

@@ -58,6 +58,19 @@ def test_runs_started_before_missing_tags_were_added_stay_without_them(tmp_path:
     assert not read_manifest(layout).preset.select.add_missing_tags
 
 
+def test_runs_started_before_quality_tags_were_added_stay_without_them(tmp_path: Path) -> None:
+    preset = Preset()
+    preset = replace(preset, caption=replace(preset.caption, include_quality=True,
+                                             quality_tags=("q1", "q2", "q3", "q4")))
+    layout = _written(tmp_path, preset)
+    assert read_manifest(layout).preset.caption.include_quality
+    assert read_manifest(layout).preset.caption.quality_tags == ("q1", "q2", "q3", "q4")
+    manifest = json.loads(layout.manifest.read_text(encoding="utf-8"))
+    del manifest["caption"]["include_quality"], manifest["caption"]["quality_tags"]
+    layout.manifest.write_text(json.dumps(manifest), encoding="utf-8")
+    assert not read_manifest(layout).preset.caption.include_quality
+
+
 def test_runs_started_before_training_by_steps_keep_their_length(tmp_path: Path) -> None:
     layout = _written(tmp_path, Preset())
     settings = json.loads(layout.manifest.read_text(encoding="utf-8"))["settings"]

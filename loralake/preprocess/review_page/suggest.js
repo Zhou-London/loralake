@@ -20,11 +20,14 @@ export function attachSuggest(input, {pick, raw, token = value => value, keepTex
       if (at >= 0) found.push({tag, n: entry.n, startsWithIt: at === 0});
     }
     found.sort((a, b) => b.startsWithIt - a.startsWithIt || b.n - a.n);
-    items = found.slice(0, MAX_SUGGESTIONS).map(({tag, n}) =>
-      ({tag, n, category: typed.category || categoryOfTypedTag(tag)}));
+    items = found.slice(0, MAX_SUGGESTIONS).map(({tag, n}) => ({
+      tag, n,
+      category: typed.category || categoryOfTypedTag(tag),
+      color: typed.category || tagIndex.get(tag)?.category || "general",
+    }));
     active = -1;
     list.replaceChildren(...items.map(item => el("li", {
-      class: `c-${item.category}`, onmousedown: event => { event.preventDefault(); choose(item); },
+      class: `c-${item.color}`, onmousedown: event => { event.preventDefault(); choose(item); },
     }, el("span", {}, human(item.tag)), el("small", {}, item.n))));
   });
 

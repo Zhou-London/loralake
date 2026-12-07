@@ -1,9 +1,9 @@
-import {addTag, editTags, removeTag, revertTags, setRejected, toggleDrop} from "./actions.js";
+import {addTag, editTags, removeTag, revertTags, setQuality, setRejected, toggleDrop} from "./actions.js";
 import {$, el, ICON} from "./dom.js";
-import {S, emit, images, isExcluded, on, selectedInOrder} from "./state.js";
+import {DATA, S, emit, images, isExcluded, on, selectedInOrder} from "./state.js";
 import {attachSuggest} from "./suggest.js";
-import {TYPED_CATEGORIES, canonical, categoryOfTypedTag, human, isPattern, isRejected, percent, splitTypedCategory,
-        suggestedTags} from "./tags.js";
+import {TYPED_CATEGORIES, canonical, categoryOfTypedTag, human, isPattern, isRejected, percent,
+        qualityTags, splitTypedCategory, suggestedTags} from "./tags.js";
 import {full, thumb} from "./tiles.js";
 
 const panel = $("panel");
@@ -54,6 +54,75 @@ function missingTagRow(shown) {
   return el("div", {class: "cat missing"}, onNoneOfThem.map(([tag, keys]) =>
     el("button", {class: "chip ghost", disabled: isPattern(tag),
                   onclick: () => editTags(keys, addTag(categoryOfTypedTag(tag), tag))}, "+ " + human(tag))));
+}
+
+function qualityRow(shown, keys) {
+  const choices = DATA.qualityChoices ?? [];
+  const hasPresent = shown.some(image => qualityTags(image).length > 0);
+  if (!choices.length && !hasPresent) return null;
+
+  const single = shown.length === 1 ? shown[0] : null;
+  const editedCount = shown.filter(image => image.qualityEdited).length;
+  const hasAnyRaw = shown.some(image => Boolean(image.qualityRaw));
+  const allCleared = shown.every(image => image.qualityTier === 0);
+  const excluding = new Set(shown.flatMap(image => image.excluded));
+  const required = new Set(shown.flatMap(image => image.missing));
+
+  const titleText = single && single.qualityScore != null
+    ? `美学评分 ${single.qualityScore.toFixed(3)}`
+    : "美学质量词";
+  const editedBadge = editedCount
+    ? el("span", {
+        class: "q-edited",
+        title: single ? (single.qualityDefault ? `模型原判：${single.qualityDefault}` : "模型未打分") : "",
+      }, single ? "已改" : `已改 ${editedCount}`)
+    : null;
+  const revertBtn = editedCount
+    ? el("button", {
+        class: "q-act",
+        title: single ? `还原为模型打分（${single.qualityDefault || "不加"}） [0]` : "还原为模型打分 [0]",
+        onclick: () => setQuality(keys, null),
+      }, "↩ 还原")
+    : null;
+  const clearBtn = choices.length && (hasAnyRaw || allCleared)
+    ? el("button", {
+        class: "q-act" + (allCleared ? " on" : ""),
+        title: "这张图不加质量词",
+        onclick: () => setQuality(keys, 0),
+      }, allCleared ? "不加" : "× 不加")
+    : null;
+
+  const buttons = choices.map(choice => {
+    const label = choice.tags.map(human).join(", ") || choice.raw || "不加词";
+    const n = shown.filter(image => image.qualityTier === choice.tier).length;
+    const allOn = n === shown.length;
+    const someOn = n > 0 && n < shown.length;
+    const wasDefault = Boolean(single?.qualityEdited && single.qualityDefaultTier === choice.tier);
+    const isExcl = choice.tags.some(tag => excluding.has(tag));
+    const isReq = choice.tags.some(tag => required.has(tag));
+    const shortcut = choice.tier <= 9 ? String(choice.tier) : "";
+    return el("button", {
+      class: "q-choice"
+        + (allOn ? " on" : someOn ? " partial" : "")
+        + (wasDefault ? " was" : "")
+        + (isExcl && (allOn || someOn) ? " excluding" : isReq ? " required" : ""),
+      title: [
+        choice.range ? `分数 ${choice.range}` : "",
+        wasDefault ? "模型原判" : "",
+        shortcut ? `快捷键 ${shortcut}` : "",
+      ].filter(Boolean).join(" · "),
+      onclick: () => setQuality(keys, choice.tier),
+    },
+      shortcut ? el("kbd", {}, shortcut) : null,
+      el("span", {class: "t"}, label),
+      shown.length > 1 && n > 0 ? el("span", {class: "n"}, `${n}/${shown.length}`) : null);
+  });
+
+  return el("div", {class: "cat c-quality quality-box"},
+    el("div", {class: "quality-head"},
+      el("span", {class: "q-title"}, titleText, editedBadge),
+      el("span", {class: "q-actions"}, revertBtn, clearBtn)),
+    el("div", {class: "quality-choices"}, buttons));
 }
 
 function postTagRows(shown, keys) {
@@ -143,8 +212,8 @@ function render() {
   const shown = keys.map(key => images.get(key));
   const typing = panel.contains(document.activeElement) && document.activeElement.closest(".add");
   panel.replaceChildren(...header(shown), actions(shown, keys),
-                        el("div", {class: "tags"}, missingTagRow(shown), postTagRows(shown, keys),
-                           suggestionRow(shown, keys)),
+                        el("div", {class: "tags"}, missingTagRow(shown), qualityRow(shown, keys),
+                           postTagRows(shown, keys), suggestionRow(shown, keys)),
                         tagInput(keys));
   if (typing) panel.querySelector(".add input").focus();
 }

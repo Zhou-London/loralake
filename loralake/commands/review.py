@@ -10,6 +10,8 @@ from ..core.dataset import Record, available_records, record_parents, require_da
 from ..core.errors import CommandError, ExitCode
 from ..core.net import RemoteFile, RequestError, download_verified, make_client
 from ..download.booru import BooruError, Danbooru
+from ..preprocess.aesthetic import AestheticError, QualityTags, images_without_aesthetic_score, score_new_images
+from ..preprocess.aesthetic import model_files_to_download as aesthetic_files_to_download
 from ..preprocess.curation import REVIEW_FILE, BucketOptions, Curation, SelectOptions
 from ..preprocess.lookalike import MODEL, LookalikeError, embed_new_images, images_without_embedding, model_path
 from ..preprocess.missing_tags import MissingTags, predicted_names_not_checked_yet, record_current_names
@@ -92,6 +94,22 @@ def _predict_tags_of_new_images(dataset_dir: Path, config: Config) -> None:
         console.print("[yellow]没补完的图片这次只用原来的 tag")
 
 
+def _score_aesthetics_of_new_images(dataset_dir: Path, config: Config) -> None:
+    paths = _image_paths(dataset_dir)
+    if not images_without_aesthetic_score(dataset_dir, paths):
+        return
+    try:
+        if to_download := aesthetic_files_to_download(config.cache_dir):
+            asyncio.run(_download("美学打分模型", to_download, config))
+        with _image_progress() as progress:
+            scoring = progress.add_task("美学打分", total=None)
+            score_new_images(dataset_dir, paths, config.cache_dir,
+                             lambda scored, total: progress.update(scoring, completed=scored, total=total))
+    except (AestheticError, RequestError) as e:
+        print_error(e)
+        console.print("[yellow]没打完分的图片这次不加质量词")
+
+
 async def _current_names(tags: list[str], config: Config) -> dict[str, str | None]:
     async with make_client(config) as client:
         return await Danbooru(client, config).current_tag_names(tags)
@@ -129,12 +147,12 @@ def _with_conditions_of_the_last_review(dataset_dir: Path, preset: Preset,
     return replace(preset, select=replace(in_preset, include_images=include, exclude_images=exclude))
 
 
-def _print_options(options: SelectOptions) -> None:
+def _print_options(options: SelectOptions, include_quality: bool = False) -> None:
     including = ", ".join(sorted(options.include_images)) or "不限"
     excluding = ", ".join(sorted(options.exclude_images)) or "无"
     size_limit = f"最小尺寸 {options.min_size}px；" if options.min_size > 0 else ""
     console.print(f"筛选条件: 只包含 {including}；排除 {excluding}；{size_limit}去重 {_on_or_off(options.dedup)}，"
-                  f"补标 {_on_or_off(options.add_missing_tags)}")
+                  f"补标 {_on_or_off(options.add_missing_tags)}，美学打分 {_on_or_off(include_quality)}")
 
 
 def _print_buckets(session: ReviewSession) -> None:
@@ -150,8 +168,12 @@ def _start_session(dataset_dir: Path, preset: Preset, config: Config) -> ReviewS
     records = available_records(dataset_dir)
     curation = Curation.load(dataset_dir)
     missing_tags = MissingTags.of(dataset_dir, curation)
+    quality_tags = QualityTags.of(
+        dataset_dir, preset.caption.quality_tags, preset.caption.include_quality, curation,
+        preset.caption.quality_thresholds,
+    )
     with console.status("正在查重和分桶 ..."):
-        curated = [with_curated_tags(record, options, missing_tags) for record in records]
+        curated = [with_curated_tags(record, options, missing_tags, quality_tags) for record in records]
         excluded_keys = {record.key for record in curated if is_excluded(record, options, dataset_dir)}
         dedup = find_duplicates(dataset_dir, curated, excluded_keys, curation, options)
         default_buckets = BucketOptions(
@@ -162,8 +184,9 @@ def _start_session(dataset_dir: Path, preset: Preset, config: Config) -> ReviewS
         session = ReviewSession(dataset_dir, records, dedup, missing_tags,
                                 config.derived_dir / dataset_dir.name / THUMBNAIL_DIR, options,
                                 settings.batch_size, settings.repeats.uses_of_each_image,
-                                settings.dataset.resolutions, default_buckets=default_buckets)
-    _print_options(options)
+                                settings.dataset.resolutions, default_buckets=default_buckets,
+                                quality_tags=quality_tags)
+    _print_options(options, preset.caption.include_quality)
     console.print(f"数据集: {dataset_dir}（{len(session.records):,} 张，排除 {session.excluded_count:,} 张）")
     if dedup is not None:
         console.print(f"像素相同的 {len(dedup.auto_dropped):,} 张已自动去除，"
@@ -185,6 +208,8 @@ def review(dataset: str, preset: Preset, given_on_command_line: frozenset[str], 
     if options.add_missing_tags:
         _predict_tags_of_new_images(dataset_dir, config)
         _check_predicted_tag_names(dataset_dir, config)
+    if preset.caption.include_quality:
+        _score_aesthetics_of_new_images(dataset_dir, config)
     session = _start_session(dataset_dir, preset, config)
     try:
         server = bind_to_first_free_port(port, session)
@@ -202,9 +227,10 @@ def review(dataset: str, preset: Preset, given_on_command_line: frozenset[str], 
     finally:
         server.server_close()
     kept, curation = session.kept_count, session.curation
+    edited_keys = (curation.edited_tags.keys() | curation.edited_quality.keys()) & session.records.keys()
     console.print(f"\n保留 {kept:,} 张，排除 {session.excluded_count:,} 张，"
                   f"丢弃 {len(curation.dropped_keys & session.records.keys()):,} 张，"
-                  f"改过 tag 的 {len(curation.edited_tags):,} 张，"
+                  f"改过 tag 的 {len(edited_keys):,} 张，"
                   f"补标里不要的 {sum(map(len, curation.rejected_tags.values())):,} 个，"
                   f"疑似重复还有 {len(session.unsettled_groups):,} 组待确认")
     _print_buckets(session)

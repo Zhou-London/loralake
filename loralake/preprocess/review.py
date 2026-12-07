@@ -17,6 +17,7 @@ from ..core.buckets import BucketPlan, buckets_for_ratios, image_aspect_ratio, p
 from ..core.dataset import Record, TagsByCategory
 from ..core.files import replaced_atomically
 from ..core.images import WEBP_METHOD, ImageSize, needs_exif_transpose, to_rgb_or_rgba, with_exif_transposed
+from .aesthetic import QualityTags, canonical_quality_tags, normalize_quality_tier, tier_score_ranges
 from .curation import BucketOptions, SelectOptions, normalize_tags
 from .dedup import DedupResult, Relation, ReviewGroup
 from .missing_tags import MissingTags
@@ -71,7 +72,24 @@ class TagsJson(TypedDict):
     missing: list[str]
 
 
-class ImageJson(CopyJson, TagsJson):
+class QualityJson(TypedDict):
+    quality: list[str]
+    qualityTier: int | None
+    qualityDefaultTier: int | None
+    qualityRaw: str | None
+    qualityDefault: str | None
+    qualityEdited: bool
+    qualityScore: float | None
+
+
+class QualityChoiceJson(TypedDict):
+    tier: int
+    range: str
+    raw: str
+    tags: list[str]
+
+
+class ImageJson(CopyJson, TagsJson, QualityJson):
     rating: str
     dropped: bool
     duplicate: bool
@@ -114,6 +132,7 @@ class BucketsJson(TypedDict):
 class PageJson(TypedDict):
     dataset: str
     options: OptionsJson
+    qualityChoices: list[QualityChoiceJson]
     images: list[ImageJson]
     groups: list[GroupJson]
     autoDropped: list[AutoDroppedJson]
@@ -158,7 +177,8 @@ class ReviewSession:
     def __init__(self, dataset_dir: Path, records: list[Record], dedup: DedupResult | None,
                  missing_tags: MissingTags, thumbnail_dir: Path, options: SelectOptions, batch_size: int,
                  uses_of_each_image: int, resolutions: tuple[int, ...],
-                 default_buckets: BucketOptions = BucketOptions()) -> None:
+                 default_buckets: BucketOptions = BucketOptions(),
+                 quality_tags: QualityTags | None = None) -> None:
         auto_dropped = dedup.auto_dropped if dedup else frozenset()
         self.dataset_dir = dataset_dir
         self.thumbnail_dir = thumbnail_dir
@@ -168,6 +188,7 @@ class ReviewSession:
         self.groups = dedup.groups if dedup else []
         self.missing_tags = missing_tags
         self.curation = missing_tags.curation
+        self.quality_tags = replace(quality_tags, curation=self.curation) if quality_tags is not None else None
         if not self.curation.knows_why_dropped:
             in_a_group = {key for group in self.groups for key in group.keys}
             self.curation.dropped_as_duplicates = self.curation.dropped_keys & in_a_group
@@ -185,7 +206,7 @@ class ReviewSession:
         self._replies_with_buckets = 0
 
     def _curated(self, record: Record) -> Record:
-        return with_curated_tags(record, self.options, self.missing_tags)
+        return with_curated_tags(record, self.options, self.missing_tags, self.quality_tags)
 
     def _is_excluded(self, record: Record) -> bool:
         has_conditions = self.options.include_images or self.options.exclude_images or self.options.min_size > 0
@@ -259,8 +280,38 @@ class ReviewSession:
                 "w": record.width, "h": record.height,
                 "kb": round((self.dataset_dir / record.file).stat().st_size / 1024)}
 
+    def _quality(self, record: Record) -> QualityJson:
+        if self.quality_tags is None:
+            return {
+                "quality": [], "qualityTier": None, "qualityDefaultTier": None,
+                "qualityRaw": None, "qualityDefault": None, "qualityEdited": False, "qualityScore": None,
+            }
+        return {
+            "quality": self.quality_tags.tags_for(record),
+            "qualityTier": self.quality_tags.tier_for(record),
+            "qualityDefaultTier": self.quality_tags.default_tier_for(record),
+            "qualityRaw": self.quality_tags.raw_for(record),
+            "qualityDefault": self.quality_tags.default_raw_for(record),
+            "qualityEdited": self.quality_tags.is_edited(record),
+            "qualityScore": self.quality_tags.score_for(record),
+        }
+
+    def _quality_choices(self) -> list[QualityChoiceJson]:
+        if self.quality_tags is None:
+            return []
+        ranges = tier_score_ranges(self.quality_tags.thresholds)
+        return [
+            {
+                "tier": tier,
+                "range": score_range,
+                "raw": (raw := self.quality_tags.raw_of_tier(tier)),
+                "tags": canonical_quality_tags(raw),
+            }
+            for tier, score_range in enumerate(ranges, start=1)
+        ]
+
     def _image(self, record: Record) -> ImageJson:
-        return {**self._copy(record), **self._tags(record), "rating": record.rating,
+        return {**self._copy(record), **self._tags(record), **self._quality(record), "rating": record.rating,
                 "dropped": record.key in self.curation.dropped_keys,
                 "duplicate": record.key in self.curation.dropped_as_duplicates}
 
@@ -277,6 +328,7 @@ class ReviewSession:
             return {
                 "dataset": self.dataset_dir.name,
                 "options": self._options(),
+                "qualityChoices": self._quality_choices(),
                 "images": [self._image(record) for record in newest_first],
                 "groups": [{"keys": group.keys, "confirmed": self.curation.has_confirmed(group.pairs),
                             "why": [reason for relation, reason in WHY_GROUPED.items()
@@ -348,6 +400,50 @@ class ReviewSession:
             self.curation.save(self.dataset_dir)
             return {"images": {key: self._tags(self.records[key]) for key in keys}, "buckets": self._buckets()}
 
+    def _resolve_quality_tier(self, body: RequestBody) -> int | None:
+        assert self.quality_tags is not None
+        if "tier" in body:
+            tier = body.get("tier")
+            if tier is None:
+                return None
+            if not isinstance(tier, int) or isinstance(tier, bool) or not 0 <= tier <= self.quality_tags.tier_count:
+                raise BadRequest("quality")
+            return tier
+        if "quality" not in body:
+            raise BadRequest("quality")
+        quality = body.get("quality")
+        if quality is None:
+            return None
+        if not isinstance(quality, str):
+            raise BadRequest("quality")
+        cleaned = normalize_quality_tier(quality)
+        if not cleaned:
+            return 0
+        for tier in range(1, self.quality_tags.tier_count + 1):
+            if self.quality_tags.raw_of_tier(tier) == cleaned:
+                return tier
+        raise BadRequest("quality")
+
+    def set_quality(self, body: RequestBody) -> JsonObject:
+        if self.quality_tags is None:
+            raise BadRequest("quality")
+        keys = self._known_keys(body.get("keys"))
+        target_tier = self._resolve_quality_tier(body)
+        with self.lock:
+            for key in keys:
+                record = self.records[key]
+                self.curation.edit_quality(
+                    key, target_tier,
+                    default_quality=self.quality_tags.default_raw_for(record),
+                    default_tier=self.quality_tags.default_tier_for(record),
+                )
+            self.curation.save(self.dataset_dir)
+            return {
+                "images": {key: {**self._tags(self.records[key]), **self._quality(self.records[key])}
+                           for key in keys},
+                "buckets": self._buckets(),
+            }
+
     def set_conditions(self, body: RequestBody) -> JsonObject:
         include, exclude = body.get("include"), body.get("exclude")
         if not _is_list_of_strings(include) or not _is_list_of_strings(exclude):
@@ -399,7 +495,7 @@ class ReviewServer(ThreadingHTTPServer):
         self.actions: dict[str, Callable[[RequestBody], JsonObject]] = {
             "/api/drop": session.drop, "/api/tags": session.set_tags, "/api/confirm": session.confirm,
             "/api/suggestions": session.reject_suggestions, "/api/conditions": session.set_conditions,
-            "/api/buckets": session.set_buckets,
+            "/api/buckets": session.set_buckets, "/api/quality": session.set_quality,
         }
         self.static_files = {file.relative_to(PAGE_DIR).as_posix(): file
                              for file in PAGE_DIR.rglob("*") if file.is_file() and file != PAGE_FILE}

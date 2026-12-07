@@ -7,6 +7,7 @@ import yaml
 
 from .core.config import DATA_ROOT, REPO_ROOT
 from .core.errors import LoralakeError
+from .preprocess.aesthetic import QualityTiers, normalize_quality_tier
 from .preprocess.anima import AnimaCaptionOptions
 from .preprocess.curation import SelectOptions
 from .preprocess.tags import TagSet, canonical_tags
@@ -202,6 +203,22 @@ def _prompts_that_may_contain_commas(value: object, where: str) -> Prompts:
     raise PresetError(f"{where} 应为字符串列表")
 
 
+def _quality_tier_entry(item: object, where: str) -> str:
+    if item is None:
+        return ""
+    if isinstance(item, str):
+        return normalize_quality_tier(item)
+    if _is_list_of_strings(item):
+        return normalize_quality_tier(", ".join(item))
+    raise PresetError(f"{where} 的每一档应为字符串或字符串列表")
+
+
+def _quality_tiers(value: object, where: str) -> QualityTiers:
+    if not isinstance(value, list):
+        raise PresetError(f"{where} 应为质量词档位列表")
+    return tuple(_quality_tier_entry(item, where) for item in value)
+
+
 def _mapping(value: object, where: str) -> dict[str, object]:
     mapping = value or {}
     if not isinstance(mapping, dict):
@@ -215,7 +232,8 @@ def _table[Options: "DataclassInstance"](defaults: Options) -> Coercion:
 
 COERCION_OF_FIELD_TYPE: dict[object, Coercion] = {
     bool: _bool, int: _int, float: _float, str: _str, tuple[int, ...]: _integers, tuple[float, ...]: _floats,
-    tuple[str, ...]: _strings, TagSet: _tags, Prompts: _prompts_that_may_contain_commas, CountOrAuto: _count_or_auto,
+    tuple[str, ...]: _strings, TagSet: _tags, Prompts: _prompts_that_may_contain_commas,
+    QualityTiers: _quality_tiers, CountOrAuto: _count_or_auto,
     DatasetSettings: _table(DatasetSettings()), ModelSettings: _table(ModelSettings()),
     AdapterSettings: _table(AdapterSettings()), OptimizerSettings: _table(OptimizerSettings()),
 }
@@ -245,7 +263,17 @@ def _parse_preprocess(values: Values) -> tuple[SelectOptions, AnimaCaptionOption
     select = apply_options(select_defaults, _owned_by(select_defaults, values), PREPROCESS_SECTION)
     if select.min_size < 0:
         raise PresetError(f"{PREPROCESS_SECTION}.min_size 不能小于 0（现在是 {select.min_size}）")
-    return select, apply_options(caption_defaults, _owned_by(caption_defaults, values), PREPROCESS_SECTION)
+    caption = apply_options(caption_defaults, _owned_by(caption_defaults, values), PREPROCESS_SECTION)
+    thresholds = caption.quality_thresholds
+    if any(not (0.0 <= t <= 1.0) for t in thresholds):
+        raise PresetError(f"{PREPROCESS_SECTION}.quality_thresholds 应在 0 到 1 之间")
+    if list(thresholds) != sorted(set(thresholds), reverse=True):
+        raise PresetError(f"{PREPROCESS_SECTION}.quality_thresholds 应按从高到低严格递减排列")
+    expected_tiers = len(thresholds) + 1
+    if len(caption.quality_tags) != expected_tiers:
+        raise PresetError(f"{PREPROCESS_SECTION}.quality_tags 应写 {expected_tiers} 档质量词"
+                          f"（现在有 {len(caption.quality_tags)} 项）")
+    return select, caption
 
 
 def _parse_train(values: Values) -> TrainSettings:

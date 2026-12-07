@@ -1,16 +1,27 @@
 import {DATA} from "./state.js";
 
 export const TAGGER = "tagger";
+export const QUALITY = "quality";
 export const TYPED_CATEGORIES = ["artist", "copyright", "character", "general", "meta"];
 const TYPED_PREFIX = new RegExp(`^(${TYPED_CATEGORIES.join("|")}):(.*)$`);
 
 export const human = tag => tag.replaceAll("_", " ");
 export const percent = confidence => Math.round(confidence * 100) + "%";
+export const formatScore = score => score == null ? "" : score.toFixed(2);
+export const qualityTags = image => image.quality ?? [];
+export const qualityNote = image => {
+  const tags = qualityTags(image);
+  return tags.length ? [...tags.map(human), formatScore(image.qualityScore)].filter(Boolean).join(" · ") : "";
+};
 export const suggestedTags = image => Object.keys(image.suggested ?? {});
 export const isRejected = (image, tag) => image.rejected.includes(tag);
 export const addedTags = image => suggestedTags(image).filter(tag => !isRejected(image, tag));
 export const rejectedTags = image => suggestedTags(image).filter(tag => isRejected(image, tag));
-export const tagsByCategory = image => ({...image.tags, [TAGGER]: addedTags(image)});
+export const tagsByCategory = image => {
+  const added = addedTags(image);
+  const existing = new Set([...Object.values(image.tags).flat(), ...added]);
+  return {...image.tags, [TAGGER]: added, [QUALITY]: qualityTags(image).filter(tag => !existing.has(tag))};
+};
 export const tagSet = image => new Set(Object.values(tagsByCategory(image)).flat());
 
 export let tagIndex = new Map();
@@ -32,7 +43,7 @@ export function splitTypedCategory(text) {
 
 export const categoryOfTypedTag = tag => {
   const known = tagIndex.get(tag)?.category;
-  return !known || known === TAGGER ? "general" : known;
+  return !known || known === TAGGER || known === QUALITY ? "general" : known;
 };
 
 const wildcard = text => new RegExp("^" + text.replace(/[.+?^${}()|[\]\\]/g, "\\$&").replaceAll("*", ".*") + "$");

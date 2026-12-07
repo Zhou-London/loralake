@@ -1,5 +1,5 @@
 import {el, ICON} from "./dom.js";
-import {S, images, isDuplicate, isOutOfConditions, on} from "./state.js";
+import {S, images, isDuplicate, isEdited, isOutOfConditions, on} from "./state.js";
 import {human} from "./tags.js";
 
 export const thumb = key => "/thumb/" + encodeURIComponent(key);
@@ -37,7 +37,7 @@ export function paintTile(key) {
   node.classList.toggle("dropped", image.dropped);
   node.classList.toggle("excluded", isOutOfConditions(image));
   node.classList.toggle("lacking", isOutOfConditions(image) && !image.excluded.length);
-  node.classList.toggle("edited", image.edited);
+  node.classList.toggle("edited", isEdited(image));
   node.classList.toggle("off", off);
   node.classList.toggle("sel", S.selected.has(key));
   node.classList.toggle("focus", S.focus === key);

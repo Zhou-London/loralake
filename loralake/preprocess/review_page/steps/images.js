@@ -1,16 +1,16 @@
 import {invert, restoreAll} from "../actions.js";
 import {toggleCondition} from "../conditions.js";
 import {el, emptyView} from "../dom.js";
-import {DATA, S, emit, isExcluded, isKept} from "../state.js";
+import {DATA, S, emit, isEdited, isExcluded, isKept} from "../state.js";
 import {makeTagList} from "../taglist.js";
-import {matches, parseQuery, tagIndex, tagSet} from "../tags.js";
-import {tile} from "../tiles.js";
+import {QUALITY, formatScore, matches, parseQuery, tagIndex, tagSet} from "../tags.js";
+import {tile, whyExcluded} from "../tiles.js";
 
 const isCandidate = image => !isExcluded(image);
 // 可选的图片和已排除的图片分开看，前四个筛选只在可选的图片里筛
 const SHOWN_BY_FILTER = {
   all: isCandidate, kept: isKept, dropped: image => isCandidate(image) && image.dropped,
-  edited: image => isCandidate(image) && image.edited, excluded: isExcluded,
+  edited: image => isCandidate(image) && isEdited(image), excluded: isExcluded,
 };
 const FILTERS_OF_CANDIDATES = ["all", "kept", "dropped"];
 const count = filter => DATA.images.filter(SHOWN_BY_FILTER[filter]).length;
@@ -33,7 +33,8 @@ const list = makeTagList({
     emit("viewChanged");
   },
   details: (tag, {n}) => [el("span", {class: "n"}, n), ...conditionButtons(tag)],
-  mark: tag => conditionWith(tag)?.kind ?? "",
+  mark: tag => [conditionWith(tag)?.kind, tagIndex.get(tag)?.category === QUALITY ? "quality" : ""]
+    .filter(Boolean).join(" "),
 });
 
 const step = {
@@ -45,6 +46,13 @@ const step = {
 
   count() {
     return {images: count("kept")};
+  },
+
+  decorate(image) {
+    if (tagIndex.get(this.tag)?.category !== QUALITY) return {};
+    const score = formatScore(image.qualityScore);
+    const label = image.qualityEdited ? [score, "已改"].filter(Boolean).join(" · ") : score;
+    return {badge: whyExcluded(image) || label};
   },
 
   filters() {

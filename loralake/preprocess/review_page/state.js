@@ -5,6 +5,7 @@ export const isDuplicate = image => image.dropped && image.duplicate;
 // 已排除的图片不在「图片」步骤可选的范围里：不符合条件的，和去重时丢掉的
 export const isExcluded = image => isOutOfConditions(image) || isDuplicate(image);
 export const isKept = image => !image.dropped && !isOutOfConditions(image);
+export const isEdited = image => Boolean(image.edited || image.qualityEdited);
 
 export const S = {
   step: null, query: "", selected: new Set(), anchor: null, focus: null, visible: [], expandTags: false,

@@ -27,6 +27,8 @@ preprocess:
   include_images: [solo, "*_(Azur Lane)"]
   exclude_images: Bad Hands, lowres
   prefix_tags: [masterpiece, best quality]
+  include_quality: true
+  quality_tags: [q_best, q_good, q_bad, q_worst]
 train:
   optimizer:
     lr: "2e-4"
@@ -43,12 +45,32 @@ train:
     assert preset.select.include_images == {"solo", "*_(azur_lane)"}
     assert preset.select.exclude_images == {"bad_hands", "lowres"}
     assert preset.caption.prefix_tags == ("masterpiece", "best quality")
+    assert preset.caption.include_quality is True
+    assert preset.caption.quality_tags == ("q_best", "q_good", "q_bad", "q_worst")
     assert preset.train.optimizer == OptimizerSettings(lr=2e-4)
     assert preset.train.adapter.rank == 16
     assert preset.train.dataset == DatasetSettings(resolutions=(768,), num_repeats=2, cache_shuffle_num="auto")
     assert preset.train.attention_backend == "cudnn"
     assert preset.train.sample_prompts == ("1girl, solo",)
     assert preset.train.sample_seeds == (1, 2)
+
+
+def test_quality_tiers_accept_tag_lists_multiple_words_and_custom_thresholds(tmp_path: Path) -> None:
+    preset = _preset(tmp_path, """
+preprocess:
+  include_quality: true
+  quality_thresholds: [0.8, 0.4]
+  quality_tags:
+    - [aesthetic, best quality, masterpiece]
+    - []
+    - "displeasing，worst quality"
+""")
+    assert preset.caption.quality_thresholds == (0.8, 0.4)
+    assert preset.caption.quality_tags == (
+        "aesthetic, best quality, masterpiece",
+        "",
+        "displeasing, worst quality",
+    )
 
 
 def test_several_resolutions_can_be_written_in_a_preset_or_given_on_the_command_line(tmp_path: Path) -> None:
@@ -80,6 +102,9 @@ def test_unwritten_keys_keep_their_defaults(tmp_path: Path) -> None:
     ("train:\n  activation_checkpointing: 1\n", "应为 bool"),
     ("train:\n  sample_seeds: [1, x]\n", "应为整数列表"),
     ("preprocess:\n  remove_tags: 5\n", "应为字符串列表"),
+    ("preprocess:\n  quality_tags: [good, bad]\n", "quality_tags 应写 4 档质量词"),
+    ("preprocess:\n  quality_thresholds: [0.4, 0.7]\n", "quality_thresholds 应按从高到低严格递减"),
+    ("preprocess:\n  quality_thresholds: [1.2, 0.5, 0.2]\n", "quality_thresholds 应在 0 到 1 之间"),
     ("train:\n  epochs: 10\n", "epochs 改成 max_steps"),
     ("train:\n  rank: 4\n  optimizer: adamw_optimi\n", "rank 改成 adapter.rank、optimizer 改成 optimizer.type"),
     ("model:\n  rank: 4\n", "未知的节 model"),

@@ -1,4 +1,4 @@
-import {toggleDrop} from "./actions.js";
+import {setQuality, toggleDrop} from "./actions.js";
 import {pinQuery, renderConditions} from "./conditions.js";
 import {$, el} from "./dom.js";
 import "./panel.js";
@@ -161,6 +161,13 @@ document.addEventListener("keydown", event => {
     moveVertically(vertical, event.shiftKey);
   } else if (S.step.onKey?.(event)) {
     event.preventDefault();
+  } else if (DATA.qualityChoices?.length && S.selected.size && /^[1-9]$/.test(key)
+             && Number(key) <= DATA.qualityChoices.length) {
+    event.preventDefault();
+    setQuality(selectedInOrder(), DATA.qualityChoices[Number(key) - 1].tier);
+  } else if (DATA.qualityChoices?.length && S.selected.size && key === "0") {
+    event.preventDefault();
+    setQuality(selectedInOrder(), null);
   } else if (["d", "D", "Delete", "Backspace"].includes(key) && S.selected.size) {
     event.preventDefault();
     toggleDrop(selectedInOrder(), true);

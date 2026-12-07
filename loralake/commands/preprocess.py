@@ -9,6 +9,7 @@ from ..core.config import Config
 from ..core.console import console
 from ..core.dataset import available_records, require_dataset
 from ..core.errors import CommandError, ExitCode
+from ..preprocess.aesthetic import QualityTags
 from ..preprocess.anima import anima_caption, materialize_anima_view
 from ..preprocess.curation import Curation, SelectOptions
 from ..preprocess.selection import Selection, select_and_dedup
@@ -33,6 +34,9 @@ def _print_selection(dataset_dir: Path, available: int, selection: Selection) ->
         console.print(f"人工整理: 丢弃 {selection.dropped_count:,} 张，改过 tag 的 {selection.edited_count:,} 张")
     if selection.images_without_predicted_tags:
         console.print(f"[yellow]{selection.images_without_predicted_tags:,} 张还没有补标，caption 里只有原来的 tag: "
+                      f"llk --review {dataset_dir.name}")
+    if selection.images_without_quality_score:
+        console.print(f"[yellow]{selection.images_without_quality_score:,} 张还没有美学评分，caption 里不加质量词: "
                       f"llk --review {dataset_dir.name}")
     if (dedup := selection.dedup) is None:
         return
@@ -71,10 +75,11 @@ def with_options_of_the_last_review(dataset_dir: Path, preset: Preset) -> Preset
     return preset
 
 
-def select_images(dataset_dir: Path, options: SelectOptions) -> Selection:
+def select_images(dataset_dir: Path, options: SelectOptions,
+                  quality_tags: QualityTags | None = None) -> Selection:
     available = available_records(dataset_dir)
     with console.status("正在查重 ..."):
-        selection = select_and_dedup(dataset_dir, available, options)
+        selection = select_and_dedup(dataset_dir, available, options, quality_tags)
     _print_selection(dataset_dir, len(available), selection)
     if not selection.records:
         raise CommandError("没有可用的图片")
@@ -84,12 +89,17 @@ def select_images(dataset_dir: Path, options: SelectOptions) -> Selection:
 def preprocess(dataset: str, preset: Preset, preview_count: int, output: Path | None, config: Config) -> ExitCode:
     dataset_dir = require_dataset(dataset, config.dataset_dir)
     preset = with_options_of_the_last_review(dataset_dir, preset)
-    selection = select_images(dataset_dir, preset.select)
+    quality_tags = QualityTags.of(
+        dataset_dir, preset.caption.quality_tags, preset.caption.include_quality,
+        thresholds=preset.caption.quality_thresholds,
+    )
+    selection = select_images(dataset_dir, preset.select, quality_tags)
 
     console.print()
     for record in random.sample(selection.records, min(preview_count, len(selection.records))):
+        raw_quality = None if quality_tags is None else quality_tags.raw_for(record)
         console.print(Text(record.file, style="bold"))
-        console.print(Text(anima_caption(record, preset.caption)))
+        console.print(Text(anima_caption(record, preset.caption, quality_tag=raw_quality)))
         console.print()
     if missing_year := sum(record.year is None for record in selection.records):
         console.print(f"[yellow]{missing_year:,} 张缺少发布时间（旧版下载器的数据），不会生成年份 tag")
@@ -101,7 +111,8 @@ def preprocess(dataset: str, preset: Preset, preview_count: int, output: Path | 
     with console.status("正在生成视图 ..."), diffpipe.exclusive_view_access(output) as acquired:
         if not acquired:
             raise CommandError(f"另一个训练正在使用 {output}，训练结束前不能更新该视图")
-        summary = materialize_anima_view(dataset_dir, selection.records, output, preset.caption)
+        summary = materialize_anima_view(dataset_dir, selection.records, output, preset.caption,
+                                         quality_tags=quality_tags)
     console.print(f"[green]视图已生成: {summary.path}")
     console.print(f"  {summary.images:,} 张图片（新建硬链接 {summary.linked:,}，复制 {summary.copied:,}），"
                   f"更新 caption {summary.captions_written:,} 个，清理过期文件 {summary.removed:,} 个")

@@ -8,6 +8,7 @@ KAOMOJI = frozenset({
     ">_o", "@_@", "^_^", "o_o", "u_u", "x_x", "|_|", "||_||",
 })
 TAGGER_CATEGORY = "tagger"
+QUALITY_CATEGORY = "quality"
 WILDCARD = "*"
 COUNT_TAG = re.compile(r"^(?:\d+\+?(?:girls?|boys?|others?)|multiple_(?:girls|boys|others)|no_humans)$")
 

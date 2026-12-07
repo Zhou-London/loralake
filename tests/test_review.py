@@ -15,6 +15,7 @@ from loralake.commands.preprocess import with_options_of_the_last_review
 from loralake.commands.review import _with_conditions_of_the_last_review
 from loralake.core.console import console
 from loralake.core.dataset import METADATA_FILE, available_records
+from loralake.preprocess.aesthetic import AestheticScores, QualityTags
 from loralake.preprocess.curation import REVIEW_FILE, Curation, SelectOptions
 from loralake.preprocess.fingerprint import file_signature
 from loralake.preprocess.missing_tags import MissingTags
@@ -59,19 +60,21 @@ def dataset_dir(tmp_path: Path) -> Path:
 
 
 def _session(dataset_dir: Path, options: SelectOptions = OPTIONS, batch_size: int = BATCH_SIZE,
-             uses_of_each_image: int = 1, resolutions: tuple[int, ...] = (1024,)) -> ReviewSession:
+             uses_of_each_image: int = 1, resolutions: tuple[int, ...] = (1024,),
+             quality_tags: QualityTags | None = None) -> ReviewSession:
     records = available_records(dataset_dir)
     curation = Curation.load(dataset_dir)
     missing_tags = MissingTags.of(dataset_dir, curation)
-    curated = [with_curated_tags(record, options, missing_tags) for record in records]
+    curated = [with_curated_tags(record, options, missing_tags, quality_tags) for record in records]
     excluded_keys = {record.key for record in curated if is_excluded(record, options)}
     dedup = find_duplicates(dataset_dir, curated, excluded_keys, curation, options)
     return ReviewSession(dataset_dir, records, dedup, missing_tags, dataset_dir.parent / "thumbnails", options,
-                         batch_size, uses_of_each_image, resolutions)
+                         batch_size, uses_of_each_image, resolutions, quality_tags=quality_tags)
 
 
 def _used_for_training(session: ReviewSession) -> list[str]:
-    selection = select_and_dedup(session.dataset_dir, available_records(session.dataset_dir), session.options)
+    selection = select_and_dedup(session.dataset_dir, available_records(session.dataset_dir), session.options,
+                                 session.quality_tags)
     return [record.key for record in selection.records]
 
 
@@ -376,6 +379,70 @@ def test_buckets_can_be_merged_and_configured_on_the_review_page_and_reused_by_t
 
     with pytest.raises(HTTPError, match="400"):
         _post(server, "/api/buckets", {"ratios": []})
+
+
+def test_quality_tags_and_scores_are_shown_on_the_review_page_and_can_filter_images(dataset_dir: Path) -> None:
+    _add_post(dataset_dir, 4, seed=4)
+    AestheticScores({
+        "danbooru_1": {"sig": file_signature(dataset_dir / "danbooru_1.webp"), "score": 0.8421},
+        "danbooru_2": {"sig": file_signature(dataset_dir / "danbooru_2.webp"), "score": 0.21},
+    }).save(dataset_dir)
+
+    disabled = _session(dataset_dir, quality_tags=QualityTags.of(dataset_dir, enabled=False))
+    assert disabled.page_data()["qualityChoices"] == []
+    for image in disabled.page_data()["images"]:
+        assert (image["quality"], image["qualityScore"]) == ([], None)
+    with pytest.raises(ValueError, match="quality"):
+        disabled.set_quality({"keys": ["danbooru_1"], "quality": "aesthetic"})
+
+    enabled = _session(dataset_dir, quality_tags=QualityTags.of(dataset_dir, enabled=True))
+    page = enabled.page_data()
+    assert [choice["raw"] for choice in page["qualityChoices"]] == [
+        "very aesthetic", "aesthetic", "displeasing", "very displeasing",
+    ]
+    by_key = {image["key"]: image for image in page["images"]}
+    assert (by_key["danbooru_1"]["quality"], by_key["danbooru_1"]["qualityScore"]) == (["very_aesthetic"], 0.8421)
+    assert (by_key["danbooru_2"]["quality"], by_key["danbooru_2"]["qualityScore"]) == (["very_displeasing"], 0.21)
+    assert (by_key["danbooru_4"]["quality"], by_key["danbooru_4"]["qualityScore"]) == ([], None)
+
+    reply = enabled.set_conditions({"include": [], "exclude": ["very displeasing"]})
+    assert reply["images"]["danbooru_2"]["excluded"] == ["very_displeasing"]  # type: ignore[index]
+    assert _used_for_training(enabled) == enabled.kept_keys == ["danbooru_1", "danbooru_4"]
+
+    # 手动把 danbooru_2 的质量词改成第 2 档（aesthetic）后，立即脱离排除条件并按档位记入 review.json
+    edited = enabled.set_quality({"keys": ["danbooru_2"], "tier": 2})["images"]["danbooru_2"]  # type: ignore[index]
+    assert (edited["quality"], edited["qualityTier"], edited["qualityDefaultTier"], edited["qualityEdited"]) == (
+        ["aesthetic"], 2, 4, True,
+    )
+    assert (edited["qualityRaw"], edited["qualityDefault"]) == ("aesthetic", "very displeasing")
+    assert edited["excluded"] == []
+    assert Curation.load(dataset_dir).edited_quality == {"danbooru_2": 2}
+    assert _used_for_training(enabled) == enabled.kept_keys == ["danbooru_1", "danbooru_2", "danbooru_4"]
+
+    # 之后在预设里把各档改成多词组合时，之前按档位改过的图片会自动应用新档位词
+    multi_word_tiers = ("aesthetic, best quality, masterpiece", "good quality, aesthetic",
+                        "displeasing", "very displeasing, worst quality")
+    reloaded = _session(dataset_dir, quality_tags=QualityTags.of(dataset_dir, multi_word_tiers, enabled=True))
+    reloaded_by_key = {image["key"]: image for image in reloaded.page_data()["images"]}
+    assert reloaded_by_key["danbooru_1"]["quality"] == ["aesthetic", "best_quality", "masterpiece"]
+    assert reloaded_by_key["danbooru_2"]["quality"] == ["good_quality", "aesthetic"]
+
+    # 清空单张图的质量词（tier=0，不加质量词），以及还原为模型默认打分
+    cleared = enabled.set_quality({"keys": ["danbooru_1"], "tier": 0})["images"]["danbooru_1"]  # type: ignore[index]
+    assert (cleared["quality"], cleared["qualityTier"], cleared["qualityRaw"], cleared["qualityEdited"]) == (
+        [], 0, "", True,
+    )
+    reverted = enabled.set_quality({"keys": ["danbooru_1", "danbooru_2"], "tier": None})["images"]  # type: ignore[index]
+    assert (reverted["danbooru_1"]["quality"], reverted["danbooru_1"]["qualityEdited"]) == (["very_aesthetic"], False)
+    assert (reverted["danbooru_2"]["quality"], reverted["danbooru_2"]["excluded"]) == (
+        ["very_displeasing"], ["very_displeasing"],
+    )
+    assert Curation.load(dataset_dir).edited_quality == {}
+
+    with pytest.raises(ValueError, match="quality"):
+        enabled.set_quality({"keys": ["danbooru_1"], "tier": 9})
+    with pytest.raises(ValueError, match="quality"):
+        enabled.set_quality({"keys": ["danbooru_1"], "quality": "not a valid tier"})
 
 
 @pytest.mark.parametrize(("path", "body", "status"), [

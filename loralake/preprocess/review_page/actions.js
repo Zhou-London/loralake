@@ -96,6 +96,31 @@ export async function setRejected(keys, tags, rejected) {
   if (keys.length) applyTags(await api("/api/suggestions", {keys, tags, rejected}));
 }
 
+export async function setQuality(keys, tier) {
+  keys = tier === null
+    ? keys.filter(key => images.get(key).qualityEdited)
+    : keys.filter(key => images.get(key).qualityTier !== tier);
+  if (!keys.length) return;
+  const before = new Map();
+  for (const key of keys) {
+    const image = images.get(key);
+    const prev = image.qualityEdited ? image.qualityTier : null;
+    before.set(prev, [...(before.get(prev) ?? []), key]);
+  }
+  applyTags(await api("/api/quality", {keys, tier}));
+  if (keys.length > 1) {
+    const label = tier === null ? `还原 ${keys.length} 张的质量词`
+                                : `已改 ${keys.length} 张的质量词`;
+    offerUndo(label, () => Promise.all(
+      [...before.entries()].map(([prev, groupKeys]) =>
+        api(
+          "/api/quality",
+          typeof prev === "number" || prev === null ? {keys: groupKeys, tier: prev} : {keys: groupKeys, quality: prev},
+        ).then(applyTags)),
+    ));
+  }
+}
+
 export async function configureBuckets(body, undoLabel, undoBody) {
   const reply = await api("/api/buckets", body);
   applyBuckets(reply.buckets);

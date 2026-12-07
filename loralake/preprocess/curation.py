@@ -14,6 +14,7 @@ REVIEW_FILE = "review.json"
 LEGACY_REVIEW_FILE = "duplicates.json"
 
 type KeyPair = tuple[str, str]
+type QualityOverride = int | str
 
 
 class SelectionJson(TypedDict):
@@ -35,6 +36,7 @@ class ReviewJson(TypedDict, total=False):
     dropped_as_duplicates: list[str]
     reviewed: list[list[str]]
     tags: dict[str, TagsByCategory]
+    quality: dict[str, QualityOverride]
     rejected_tags: dict[str, list[str]]
     selection: SelectionJson
     buckets: BucketOptionsJson
@@ -42,6 +44,18 @@ class ReviewJson(TypedDict, total=False):
 
 def ordered_pair(a: str, b: str) -> KeyPair:
     return (a, b) if a < b else (b, a)
+
+
+def _clean_quality_text(text: str) -> str:
+    return ", ".join(part.strip() for part in text.replace("，", ",").split(",") if part.strip())
+
+
+def _parse_quality_override(value: object) -> QualityOverride:
+    if isinstance(value, int) and not isinstance(value, bool):
+        return value
+    if isinstance(value, str):
+        return _clean_quality_text(value)
+    raise ValueError(f"quality 的值 {value!r} 无效")
 
 
 def _danbooru_category_rank(category: str) -> tuple[int, str]:
@@ -123,6 +137,7 @@ class Curation:
     knows_why_dropped: bool = field(default=True, compare=False)
     confirmed_pairs: set[KeyPair] = field(default_factory=set)
     edited_tags: dict[str, TagsByCategory] = field(default_factory=dict)
+    edited_quality: dict[str, QualityOverride] = field(default_factory=dict)
     rejected_tags: dict[str, set[str]] = field(default_factory=dict)
     # --review 时生效的筛选条件（页面上改过就是改过之后的），-p / -t 沿用它而不是预设里的；没 --review 过是 None
     reviewed_with: SelectOptions | None = None
@@ -143,6 +158,10 @@ class Curation:
                    knows_why_dropped="dropped_as_duplicates" in data,
                    confirmed_pairs={ordered_pair(a, b) for a, b in data.get("reviewed", [])},
                    edited_tags={key: normalize_tags(tags) for key, tags in data.get("tags", {}).items()},
+                   edited_quality={
+                       key: _parse_quality_override(value)
+                       for key, value in data.get("quality", {}).items()
+                   },
                    rejected_tags={key: set(tags) for key, tags in data.get("rejected_tags", {}).items()},
                    reviewed_with=None if reviewed_with is None else SelectOptions.from_json(reviewed_with),
                    bucket_options=None if buckets is None else BucketOptions.from_json(buckets))
@@ -153,6 +172,8 @@ class Curation:
                             "reviewed": sorted([a, b] for a, b in self.confirmed_pairs),
                             "tags": dict(sorted(self.edited_tags.items())),
                             "rejected_tags": {key: sorted(tags) for key, tags in sorted(self.rejected_tags.items())}}
+        if self.edited_quality:
+            data["quality"] = dict(sorted(self.edited_quality.items()))
         if self.reviewed_with is not None:
             data["selection"] = self.reviewed_with.to_json()
         if self.bucket_options is not None:
@@ -179,6 +200,24 @@ class Curation:
             self.edited_tags.pop(original.key, None)
         else:
             self.edited_tags[original.key] = normalized
+
+    def edit_quality(self, key: str, value: QualityOverride | None,
+                     default_quality: str | None = None,
+                     default_tier: int | None = None) -> None:
+        if value is None:
+            self.edited_quality.pop(key, None)
+            return
+        if isinstance(value, str):
+            cleaned = _clean_quality_text(value)
+            if cleaned == (default_quality or ""):
+                self.edited_quality.pop(key, None)
+            else:
+                self.edited_quality[key] = cleaned
+            return
+        if value == default_tier or (value == 0 and not default_quality):
+            self.edited_quality.pop(key, None)
+        else:
+            self.edited_quality[key] = value
 
     def reject_tags(self, key: str, tags: Iterable[str], rejected: bool) -> None:
         remaining = self.rejected_tags.get(key, set()) | set(tags) if rejected else (
