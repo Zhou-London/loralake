@@ -32,7 +32,7 @@ train:
   max_steps: 4000
   micro_batch_size_per_gpu: 4
   gradient_accumulation_steps: 1
-  save_every_n_steps: 400
+  save_every_n_steps: 200
   warmup_steps: 100
 
   # false (>80G VRAM) | true (full recompute) | selective (save matmuls & SDPA, recompute elementwise/MLP GELU)
@@ -46,6 +46,7 @@ train:
   # constant | cosine | linear
   lr_scheduler: cosine
   ema_decay: 0.99
+
   # > 0 switches MSE to Huber loss (e.g. 0.5) to dampen outlier spikes
   huber_delta: 0
 
@@ -56,13 +57,16 @@ train:
     shuffle_tags: true
     tag_dropout: 0.05
     max_buckets: 9
+
     # 0 uses smart regularization; > 0 forces every bucket to have at least N images
     min_bucket_size: 0
 
   adapter:
     rank: 32
+
     # Prodigy only accepts float32
     dtype: bfloat16
+
     # adaln_modulation
     exclude_modules: []
 
@@ -75,15 +79,18 @@ train:
     d_coef: 1
 
     # Ignored by Prodigy
-    lr: 5e-5
+    lr: 4e-5
+
   model:
     llm_adapter_lr: 0
+
     # 3 matches Anima's inference schedule; or set flux_shift: true for resolution-adaptive shift
-    shift: 2
-    flux_shift: false
+    shift: 3
+    flux_shift: true
     cache_text_embeddings: false
-    # Scaled FP8 Tensor Core GEMM for frozen DiT base weights (RTX 4090/5090/Hopper)
-    fp8_matmul: false
+    
+    # RTX 4090/5090/Hopper
+    fp8_matmul: true
 
   # fa4 (B200/B300, fastest) | flash (RTX) | cudnn (RTX, Hopper)
   attention_backend: cudnn
@@ -101,8 +108,8 @@ train:
 
       "1girl, elaina (majo no tabitabi), majo no tabitabi, ahoge, beach, bikini, black choker, blue eyes, choker, cloud, cowboy shot, frilled bikini, frilled thigh strap, frills, grey hair, halterneck, long hair, long sleeves, looking at viewer, looking back, off shoulder, outdoors, palm tree, purple eyes, sidelocks, solo, standing, sunset, swimsuit, swimsuit cover-up, thigh strap, tree, wading, water, wet, wet clothes, wet hair, white hair, witch, bare shoulders, parted lips, see-through clothes, breasts, from side, sky, white bikini, small breasts",
     ]
-  sample_positive: "very aesthetic"
-  sample_negative: "very displeasing, displeasing, worst quality, low quality, score_1, score_2, score_3, artist name, blurry, jpeg artifacts, chromatic aberration"
+  sample_positive: "very aesthetic, aesthetic, masterpiece, best quality,"
+  sample_negative: "displeasing, worst quality, low quality, score_1, score_2, score_3, artist name, blurry, jpeg artifacts, chromatic aberration"
   sample_seeds: [1, 1, 1, 1, 1]
   sample_steps: 30
   sample_cfg: 5
