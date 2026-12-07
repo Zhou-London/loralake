@@ -8,7 +8,7 @@ from rich.progress import (BarColumn, Progress, ProgressColumn, SpinnerColumn, T
                            TimeElapsedColumn)
 from rich.text import Text
 
-from ..core.buckets import BucketPlan
+from ..core.buckets import ASPECT_RATIO_DIGITS, BucketPlan
 from ..visual.settings import VisualSettings
 from ..visual.stats import StepStats
 from .logparse import (CacheLengthReported, DatasetLoading, Encoded, EncodingBucket, EncodingStarted,
@@ -19,7 +19,6 @@ from .metrics import LOSS
 STATUS_WIDTH = 50
 SCAN_LABEL_WIDTH = STATUS_WIDTH - 12
 BAR_WIDTH = 28
-ASPECT_RATIO_DIGITS = 3
 ASPECT_RATIO_TOLERANCE = 1e-3
 UNLABELLED_SCAN_BAR = "列出文件"
 

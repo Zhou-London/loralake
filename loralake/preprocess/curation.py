@@ -18,6 +18,7 @@ type KeyPair = tuple[str, str]
 class SelectionJson(TypedDict):
     include_images: NotRequired[list[str]]
     exclude_images: list[str]
+    min_size: NotRequired[int]
     dedup: bool
     add_missing_tags: bool
 
@@ -59,18 +60,29 @@ class SelectOptions:
     # 两个条件里的 tag 都可以带通配符 *；一张图要带齐 include_images 的每一项，且不带 exclude_images 的任何一项
     include_images: TagSet = frozenset()
     exclude_images: TagSet = frozenset()
+    # 等效正方形边长下限（width × height >= min_size²），0 表示不限制
+    min_size: int = 0
     dedup: bool = True
     add_missing_tags: bool = True
 
     @classmethod
     def from_json(cls, data: SelectionJson) -> Self:
         return cls(include_images=frozenset(data.get("include_images", [])),
-                   exclude_images=frozenset(data["exclude_images"]), dedup=bool(data["dedup"]),
+                   exclude_images=frozenset(data["exclude_images"]),
+                   min_size=int(data.get("min_size", 0)),
+                   dedup=bool(data["dedup"]),
                    add_missing_tags=bool(data["add_missing_tags"]))
 
     def to_json(self) -> SelectionJson:
-        return {"include_images": sorted(self.include_images), "exclude_images": sorted(self.exclude_images),
-                "dedup": self.dedup, "add_missing_tags": self.add_missing_tags}
+        result: SelectionJson = {
+            "include_images": sorted(self.include_images),
+            "exclude_images": sorted(self.exclude_images),
+            "dedup": self.dedup,
+            "add_missing_tags": self.add_missing_tags,
+        }
+        if self.min_size > 0:
+            result["min_size"] = self.min_size
+        return result
 
 
 @dataclass

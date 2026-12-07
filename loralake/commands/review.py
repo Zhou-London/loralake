@@ -132,7 +132,8 @@ def _with_conditions_of_the_last_review(dataset_dir: Path, preset: Preset,
 def _print_options(options: SelectOptions) -> None:
     including = ", ".join(sorted(options.include_images)) or "不限"
     excluding = ", ".join(sorted(options.exclude_images)) or "无"
-    console.print(f"筛选条件: 只包含 {including}；排除 {excluding}；去重 {_on_or_off(options.dedup)}，"
+    size_limit = f"最小尺寸 {options.min_size}px；" if options.min_size > 0 else ""
+    console.print(f"筛选条件: 只包含 {including}；排除 {excluding}；{size_limit}去重 {_on_or_off(options.dedup)}，"
                   f"补标 {_on_or_off(options.add_missing_tags)}")
 
 
@@ -151,11 +152,11 @@ def _start_session(dataset_dir: Path, preset: Preset, config: Config) -> ReviewS
     missing_tags = MissingTags.of(dataset_dir, curation)
     with console.status("正在查重和分桶 ..."):
         curated = [with_curated_tags(record, options, missing_tags) for record in records]
-        excluded_keys = {record.key for record in curated if is_excluded(record, options)}
+        excluded_keys = {record.key for record in curated if is_excluded(record, options, dataset_dir)}
         dedup = find_duplicates(dataset_dir, curated, excluded_keys, curation, options)
         session = ReviewSession(dataset_dir, records, dedup, missing_tags,
                                 config.derived_dir / dataset_dir.name / THUMBNAIL_DIR, options,
-                                settings.micro_batch_size_per_gpu, settings.repeats.uses_of_each_image,
+                                settings.batch_size, settings.repeats.uses_of_each_image,
                                 settings.dataset.resolutions)
     _print_options(options)
     console.print(f"数据集: {dataset_dir}（{len(session.records):,} 张，排除 {session.excluded_count:,} 张）")

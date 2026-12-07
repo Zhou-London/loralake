@@ -1,11 +1,31 @@
+import importlib.util
 import json
+import random
+from collections import Counter
 from pathlib import Path
-from types import SimpleNamespace
+from types import ModuleType, SimpleNamespace
 
+import numpy as np
 import pytest
 import torch
+from PIL import Image
 
+from loralake.core.dataset import Record
+from loralake.preprocess.anima import AnimaCaptionOptions, anima_caption, materialize_anima_view
 from loralake.train import guard
+
+DIFFUSION_PIPE_DIR = Path(__file__).resolve().parents[1] / "third_party" / "diffusion-pipe"
+
+
+def _load_submodule_file(name: str, relative_path: str) -> ModuleType:
+    spec = importlib.util.spec_from_file_location(name, DIFFUSION_PIPE_DIR / relative_path)
+    assert spec is not None and spec.loader is not None
+    module = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(module)
+    return module
+
+
+shuffling = _load_submodule_file("diffpipe_shuffling", "utils/shuffling.py")
 
 
 def _engine(gradients: list[float]) -> SimpleNamespace:
@@ -166,3 +186,204 @@ def test_an_optimizer_without_a_wrapped_step_gets_its_own_step_back() -> None:
     with guard.without_optimizer_update(optimizer):
         assert "step" in vars(optimizer)
     assert "step" not in vars(optimizer)
+
+
+def test_reused_tensor_addresses_stay_recent_and_are_not_evicted_first() -> None:
+    recorder = guard.BatchRecorder({})
+    tensors = [torch.zeros(1, 2) for _ in range(guard.MAX_REMEMBERED_BATCHES + 1)]
+    for i, tensor in enumerate(tensors[:guard.MAX_REMEMBERED_BATCHES]):
+        recorder.remember((tensor, torch.tensor([i / 10])), {"caption": [f"tag_{i}"]})
+    # 模拟分配器复用了最早那块内存：更新后应移到最近使用，再进来新 batch 时不应被挤掉
+    recorder.remember((tensors[0], torch.tensor([0.99])), {"caption": ["reused"]})
+    recorder.remember((tensors[-1], torch.tensor([0.5])), {"caption": ["newest"]})
+    recorder.current = ((tensors[0], torch.tensor([0.99])), ())
+    assert recorder.current_info().get("t") == pytest.approx([0.99])
+    assert recorder.image_names(recorder.current_info()) == ["reused"]
+
+
+def test_gradient_accumulation_microbatch_slices_still_resolve_to_the_full_step_batch() -> None:
+    recorder = guard.BatchRecorder({})
+    full_latents = torch.zeros(4, 2)
+    timesteps = torch.tensor([0.1, 0.2, 0.3, 0.4])
+    recorder.remember((full_latents, timesteps),
+                      {"caption": ["a", "b", "c", "d"],
+                       "image_spec": [(None, f"/v/danbooru_{i}.webp") for i in range(4)]})
+    # split_batch 切出的最后一个微批在内存里有偏移（data_ptr != full_latents.data_ptr），但共享底层 storage
+    _, second_microbatch = torch.split(full_latents, 2)
+    assert second_microbatch.data_ptr() != full_latents.data_ptr()
+    recorder.current = ((second_microbatch, timesteps[2:]), ())
+    assert recorder.current_info().get("t") == pytest.approx([0.1, 0.2, 0.3, 0.4])
+    assert recorder.image_names(recorder.current_info()) == [f"danbooru_{i}" for i in range(4)]
+
+
+def test_caption_shuffling_and_tag_dropout_keep_trigger_and_structured_prefix_in_front(tmp_path: Path) -> None:
+    dataset_dir = tmp_path / "dataset"
+    dataset_dir.mkdir()
+    (dataset_dir / "danbooru_1.webp").write_bytes(b"img")
+    record = Record("danbooru", 1, "danbooru_1.webp", rating="general", created_at="2025-01-01",
+                    tags={"meta": ["highres"], "character": ["elaina"], "copyright": ["majo_no_tabitabi"],
+                          "artist": ["azure"], "general": ["1girl", "witch_hat", "long_hair", "blue_eyes", "smile"]})
+    options = AnimaCaptionOptions(trigger="my_trigger")
+    view_dir = tmp_path / "view"
+    materialize_anima_view(dataset_dir, [record], view_dir, options)
+    prefix_counts = shuffling.load_caption_prefixes(view_dir)
+    caption = anima_caption(record, options)
+
+    shuffled = shuffling.shuffle_captions([caption], count=6, prefix_counts=prefix_counts)
+    expected_prefix = "my_trigger, highres, year 2025, safe, 1girl, elaina, majo no tabitabi, @azure"
+    assert len(shuffled) == 6
+    assert all(text.startswith(expected_prefix + ", ") for text in shuffled)
+    tails = [text.removeprefix(expected_prefix + ", ").split(", ") for text in shuffled]
+    assert all(sorted(tail) == ["blue eyes", "long hair", "smile", "witch hat"] for tail in tails)
+    assert len({tuple(tail) for tail in tails}) > 1
+    assert shuffled == shuffling.shuffle_captions([caption], count=6, prefix_counts=prefix_counts)
+
+    # 在线 tag_dropout 只丢普通 tag，触发词与结构化前缀一个都不能丢
+    rng = random.Random(0)
+    dropped_variants = [
+        shuffling.transform_caption(caption, prefix_counts[caption], shuffle=True, tag_dropout=0.5, rng=rng)
+        for _ in range(20)
+    ]
+    assert all(text == expected_prefix or text.startswith(expected_prefix + ", ") for text in dropped_variants)
+    assert any(len(text.split(", ")) < len(caption.split(", ")) for text in dropped_variants)
+
+
+class _DummySizeBucketDataset:
+    def __init__(self, images: int, captions_per_image: int, num_repeats: int) -> None:
+        self.num_repeats = num_repeats
+        self.iteration_order = {
+            "latents_idx": [img for caption in range(captions_per_image) for img in range(images)]
+        }
+        self.entries = [(img, caption) for caption in range(captions_per_image) for img in range(images)]
+
+    def __getitem__(self, index: int) -> tuple[int, int]:
+        return self.entries[index]
+
+
+class _DummyBucket:
+    def __init__(self, ds: _DummySizeBucketDataset, global_batch_size: int) -> None:
+        self.datasets = [ds]
+        self.global_batch_size = global_batch_size
+        total = len(ds.entries) * ds.num_repeats
+        usable = (total // global_batch_size) * global_batch_size
+        self.iteration_order = np.zeros((usable, 2), dtype=np.int64)
+
+    def __len__(self) -> int:
+        return len(self.iteration_order) // self.global_batch_size
+
+    def __getitem__(self, batch_index: int) -> list[tuple[int, int]]:
+        start = batch_index * self.global_batch_size
+        end = start + self.global_batch_size
+        return [self.datasets[int(ds_i)][int(entry_i)] for ds_i, entry_i in self.iteration_order[start:end]]
+
+
+class _DummyDataset:
+    def __init__(self, buckets: list[_DummyBucket], seed: int) -> None:
+        self.buckets = buckets
+        self.seed = seed
+        self.iteration_order = [(b_i, j) for b_i, b in enumerate(buckets) for j in range(len(b))]
+
+    def __len__(self) -> int:
+        return len(self.iteration_order)
+
+    def __getitem__(self, index: int | tuple[int, int]) -> tuple[int, list[tuple[int, int]]]:
+        epoch, batch_index = index if isinstance(index, tuple) else (1, index)
+        if getattr(self, "_shuffled_epoch", None) != epoch:
+            shuffling.shuffle_dataset_for_epoch(self, self.seed, epoch)
+        bucket_index, in_bucket = self.iteration_order[batch_index]
+        return bucket_index, self.buckets[bucket_index][in_bucket]
+
+
+def test_epoch_shuffling_forms_duplicate_free_batches_and_changes_every_epoch_with_persistent_workers() -> None:
+    bucket_a = _DummyBucket(_DummySizeBucketDataset(images=10, captions_per_image=2, num_repeats=4),
+                            global_batch_size=8)
+    bucket_b = _DummyBucket(_DummySizeBucketDataset(images=12, captions_per_image=1, num_repeats=4),
+                            global_batch_size=8)
+    dataset = _DummyDataset([bucket_a, bucket_b], seed=42)
+    holder = SimpleNamespace(dataset=dataset, epoch=1)
+    loader: torch.utils.data.DataLoader[tuple[int, list[tuple[int, int]]]] = torch.utils.data.DataLoader(
+        dataset,  # type: ignore[arg-type]
+        batch_size=None,
+        sampler=shuffling.EpochBatchSampler(holder, 0),
+        num_workers=1,
+        persistent_workers=True,
+    )
+
+    epoch_1 = list(loader)
+    holder.epoch = 2
+    epoch_2 = list(loader)
+    assert len(epoch_1) == len(epoch_2) == 16
+    assert epoch_1 != epoch_2
+
+    # 10 张图 × 8 次 = 10 个 batch，每个 batch 的 8 张图都不重样，且每张图的 2 条 caption 各用 4 次
+    batches_of_a = [[(int(img), int(cap)) for img, cap in items] for bucket_id, items in epoch_1 if int(bucket_id) == 0]
+    assert len(batches_of_a) == 10
+    assert all(len({img for img, _ in batch}) == 8 for batch in batches_of_a)
+    assert len({frozenset(img for img, _ in batch) for batch in batches_of_a}) > 1
+    pair_counts = Counter(pair for batch in batches_of_a for pair in batch)
+    assert set(pair_counts.values()) == {4}
+
+    # 续训跳过前 5 个 batch 时，剩下的与完整跑完第 2 个 epoch 的后半段逐批一致
+    resumed: torch.utils.data.DataLoader[tuple[int, list[tuple[int, int]]]] = torch.utils.data.DataLoader(
+        dataset,  # type: ignore[arg-type]
+        batch_size=None,
+        sampler=shuffling.EpochBatchSampler(holder, 5),
+        num_workers=0,
+    )
+    assert list(resumed) == epoch_2[5:]
+
+
+def test_seed_is_saved_once_and_reused_when_resuming(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.delenv(guard.SEED_ENV, raising=False)
+    first = guard._choose_seed(tmp_path)
+    assert guard._choose_seed(tmp_path) == first
+    monkeypatch.setenv(guard.SEED_ENV, "12345")
+    assert guard._choose_seed(tmp_path) == 12345
+
+
+def test_empty_qwen_prompts_and_portrait_crop_and_ema_work_in_diffusion_pipe(
+        monkeypatch: pytest.MonkeyPatch) -> None:
+    import sys
+
+    monkeypatch.syspath_prepend(str(DIFFUSION_PIPE_DIR))
+    monkeypatch.delitem(sys.modules, "utils", raising=False)
+    import utils.saver as saver_util
+    import models.base as base_model
+    import models.cosmos_predict2 as cosmos_model
+
+    transformers = pytest.importorskip("transformers")
+    qwen_dir = DIFFUSION_PIPE_DIR / "configs" / "qwen3_06b"
+    tokenizer = transformers.AutoTokenizer.from_pretrained(str(qwen_dir), local_files_only=True)
+    encoded = cosmos_model._tokenize(tokenizer, ["", "1girl, solo"])
+    assert encoded.attention_mask[0, :4].tolist() == [1, 0, 0, 0]
+    assert int(encoded.input_ids[0, 0]) == tokenizer.pad_token_id
+    assert int(encoded.attention_mask[1].sum()) > 1
+
+    # 竖图裁成方图时偏上取景（保留顶部红色区域，而不是正中裁掉头顶）
+    portrait = Image.new("RGB", (64, 128), (0, 0, 255))
+    portrait.paste((255, 0, 0), (0, 0, 64, 24))
+    cropped = base_model.convert_crop_and_resize(portrait, (64, 64))
+    assert cropped.size == (64, 64)
+    assert cropped.getpixel((32, 2))[0] > 200
+
+    # exclude_modules 支持按子串排除 adaln_modulation 下的 nn.Sequential 线性层
+    block = torch.nn.Module()
+    block.__class__ = type("Block", (torch.nn.Module,), {})
+    block.self_attn = torch.nn.Linear(4, 4)
+    block.adaln_modulation_self_attn = torch.nn.Sequential(torch.nn.SiLU(), torch.nn.Linear(4, 4))
+    root = torch.nn.Module()
+    root.blocks = torch.nn.ModuleList([block])
+    dummy_pipeline = SimpleNamespace(adapter_target_modules=["Block"])
+    targets = base_model.CommonPipeline.get_target_modules(dummy_pipeline, root, ["adaln_modulation"])
+    assert targets == ["blocks.0.self_attn"]
+
+    # ParameterEMA 在 CPU 维护 fp32 影子权重并支持保存/恢复
+    param = torch.nn.Parameter(torch.zeros(3, dtype=torch.bfloat16))
+    param.original_name = "blocks.0.lora_B.weight"  # type: ignore[attr-defined]
+    ema = saver_util.ParameterEMA([param], decay=0.99)
+    param.data.fill_(2.0)
+    ema.update([param])
+    assert float(ema.shadow["blocks.0.lora_B.weight"][0]) == pytest.approx(2.0 * (1.0 - 2.0 / 11.0), rel=1e-3)
+    restored = saver_util.ParameterEMA([param], decay=0.99)
+    restored.load_state_dict(ema.state_dict())
+    assert torch.equal(restored.shadow["blocks.0.lora_B.weight"], ema.shadow["blocks.0.lora_B.weight"])

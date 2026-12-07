@@ -40,6 +40,10 @@ class RunLayout:
         return self.root / "checkpoints"
 
     @property
+    def isolated_view(self) -> Path:
+        return self.root / "view"
+
+    @property
     def nan_events(self) -> Path:
         return self.checkpoints / guard.EVENTS_DIR
 

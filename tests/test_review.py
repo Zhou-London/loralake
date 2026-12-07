@@ -341,6 +341,17 @@ def test_training_keeps_using_the_options_of_the_last_review(dataset_dir: Path) 
     assert printed.get() == ""
 
 
+def test_images_below_min_size_are_excluded_in_both_review_and_selection(dataset_dir: Path) -> None:
+    _add_post(dataset_dir, 4, seed=4, width=600, height=800)
+    options = SelectOptions(min_size=512, dedup=False)
+    session = _session(dataset_dir, options)
+    assert session.kept_keys == ["danbooru_4"]
+    assert _used_for_training(session) == ["danbooru_4"]
+    by_key = {image["key"]: image for image in session.page_data()["images"]}
+    assert by_key["danbooru_1"]["excluded"] == ["<512px"]
+    assert by_key["danbooru_4"]["excluded"] == []
+
+
 @pytest.mark.parametrize(("path", "body", "status"), [
     ("/api/drop", {"keys": ["danbooru_999"]}, "400"),
     ("/api/tags", {"tags": {"danbooru_1": {"general": "1girl"}}}, "400"),

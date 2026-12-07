@@ -171,3 +171,44 @@ def test_optimizer_settings_that_would_not_do_what_they_say_are_rejected(setting
 
 def test_the_llm_adapter_can_have_its_own_learning_rate_with_other_optimizers() -> None:
     check_settings(replace(TrainSettings(), model=ModelSettings(llm_adapter_lr=1e-6)))
+
+
+def test_new_dit_training_optimizations_are_validated_and_serialized() -> None:
+    assert ModelSettings().shift == 3.0
+    settings = TrainSettings(
+        micro_batch_size_per_gpu=2,
+        gradient_accumulation_steps=4,
+        lr_scheduler="cosine",
+        ema_decay=0.99,
+        huber_delta=0.5,
+        dataset=DatasetSettings(num_repeats="auto", cache_shuffle_num=0, shuffle_tags=True, tag_dropout=0.15),
+        model=ModelSettings(flux_shift=True, cache_text_embeddings=False),
+        adapter=AdapterSettings(rank=32, dtype="bfloat16", exclude_modules=("adaln_modulation",)),
+    )
+    check_settings(settings)
+    assert settings.batch_size == 8
+    assert settings.repeats == Repeats(num_repeats=8, cache_shuffle_num=0)
+
+    ds_toml = dataset_config(Path("/derived/miku/anima"), settings, BUCKETS)
+    assert "shuffle_tags = true\ntag_dropout = 0.15\n" in ds_toml
+
+    train_cfg = training_config(MODELS, settings, BUCKETS, Path("dataset.toml"), Path("checkpoints"))
+    assert train_cfg["gradient_accumulation_steps"] == 4
+    assert train_cfg["lr_scheduler"] == "cosine"
+    assert train_cfg["ema_decay"] == 0.99
+    assert train_cfg["huber_delta"] == 0.5
+    assert train_cfg["adapter"] == {"type": "lora", "rank": 32, "dtype": "bfloat16",
+                                    "exclude_modules": ["adaln_modulation"]}
+    model_cfg = dict(train_cfg["model"])  # type: ignore[arg-type]
+    assert model_cfg["flux_shift"] is True and "shift" not in model_cfg
+    assert model_cfg["cache_text_embeddings"] is False
+
+    with pytest.raises(SettingsError, match="cache_text_embeddings 设成 false"):
+        check_settings(TrainSettings(dataset=DatasetSettings(tag_dropout=0.1)))
+    with pytest.raises(SettingsError, match="cache_shuffle_num 设成 0"):
+        check_settings(TrainSettings(dataset=DatasetSettings(cache_shuffle_num=4),
+                                     model=ModelSettings(cache_text_embeddings=False)))
+    with pytest.raises(SettingsError, match="不支持的 lr_scheduler"):
+        check_settings(TrainSettings(lr_scheduler="polynomial"))
+    with pytest.raises(SettingsError, match="ema_decay"):
+        check_settings(TrainSettings(ema_decay=1.0))

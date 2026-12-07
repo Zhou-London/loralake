@@ -18,7 +18,7 @@ from rich.progress import (BarColumn, MofNCompleteColumn, Progress, SpinnerColum
 
 from ..core.dataset import METADATA_FILE, DownloadSource, available_records
 from ..core.files import human_size
-from ..core.images import has_transparency
+from ..core.images import WEBP_METHOD, ImageSize, needs_exif_transpose, oriented_size, to_rgb_or_rgba, try_image_size
 from ..core.net import RETRY_STATUS, TOO_MANY_REQUESTS, gate_for, paused_sites
 from .booru import Booru, Post, Prefetched, Query
 from .mirror import Mirror
@@ -33,22 +33,12 @@ MIRROR_ATTEMPTS = 3
 MIRROR_QUEUE_SIZE_PER_WORKER = 4
 ASPECT_TOLERANCE = 0.02
 WEBP_QUALITY = 95
-WEBP_METHOD = 4
 WEBP_MAX_SIDE = 16383
 SPEED_WINDOW = 10.0
 REFRESH_INTERVAL = 0.5
 CHUNK_SIZE = 1 << 16
 
-type ImageSize = tuple[int, int]
 type Exhausted = bool
-
-
-def image_size(path: Path) -> ImageSize | None:
-    try:
-        with Image.open(path) as image:
-            return image.size
-    except Exception:
-        return None
 
 
 def same_aspect(size: ImageSize, post: Post) -> bool:
@@ -61,10 +51,10 @@ def convert_to_webp(src: Path, dst: Path) -> ImageSize:
     encoded = dst.with_name(dst.name + ".encoding")
     with Image.open(src) as image:
         image.load()
-        size = image.size
-        reencode = image.format != "WEBP"
+        size = oriented_size(image)
+        reencode = image.format != "WEBP" or needs_exif_transpose(image)
         if reencode:
-            converted = image.convert("RGBA" if has_transparency(image) else "RGB")
+            converted = to_rgb_or_rgba(image)
             converted.thumbnail((WEBP_MAX_SIDE, WEBP_MAX_SIDE))
             converted.save(encoded, "WEBP", quality=WEBP_QUALITY, method=WEBP_METHOD)
             size = converted.size
@@ -315,7 +305,7 @@ class Downloader:
             except httpx.TransportError:
                 await asyncio.sleep(2**attempt)
                 continue
-            size = image_size(part) if part.stat().st_size == entry.size else None
+            size = try_image_size(part) if part.stat().st_size == entry.size else None
             if size and same_aspect(size, post):
                 os.replace(part, target)
                 self.result.total_bytes += entry.size

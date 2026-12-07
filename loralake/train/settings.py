@@ -1,5 +1,6 @@
 import json
 import math
+import re
 from collections.abc import Mapping
 from dataclasses import dataclass, field
 from operator import attrgetter
@@ -46,6 +47,9 @@ class DatasetSettings:
     # 两者的乘积是 batch 的倍数时不丢图。auto 就取刚好做到这一点的值
     num_repeats: CountOrAuto = AUTO
     cache_shuffle_num: CountOrAuto = 0
+    # 在线编码文本（model.cache_text_embeddings = false）时每一步动态随机打乱普通 tag、随机丢弃普通 tag
+    shuffle_tags: bool = False
+    tag_dropout: float = 0.0
 
     def repeats_with(self, batch_size: int) -> Repeats:
         cache_shuffle_num = batch_size if self.cache_shuffle_num == AUTO else self.cache_shuffle_num
@@ -58,10 +62,19 @@ class DatasetSettings:
         return Repeats(num_repeats, cache_shuffle_num)
 
 
+NO_SHIFT = 1.0
+# ComfyUI 中 Anima 底模的推理时间步偏移是 3.0，训练采样与它对齐可把更多步数留给决定构图和造型的高噪区间
+DEFAULT_SHIFT = 3.0
+DEFAULT_LR_SCHEDULER = "constant"
+LR_SCHEDULERS = ("constant", "cosine", "linear")
+
+
 @dataclass(frozen=True)
 class ModelSettings:
     llm_adapter_lr: float = 0.0
-    shift: float = 1.0
+    shift: float = DEFAULT_SHIFT
+    flux_shift: bool = False
+    cache_text_embeddings: bool = True
 
 
 @dataclass(frozen=True)
@@ -69,6 +82,8 @@ class AdapterSettings:
     rank: int = 32
     # 训练时 LoRA 权重的精度，优化器的状态跟着它。保存出来的 LoRA 总是 bf16，前向计算也总是 bf16
     dtype: str = "bfloat16"
+    # 按模块名子串或正则排除不挂 LoRA 的线性层，例如排除纯时间步调制的 adaln_modulation 防止底模全局色调漂移
+    exclude_modules: tuple[str, ...] = ()
 
 
 @dataclass(frozen=True)
@@ -90,7 +105,11 @@ class OptimizerSettings:
 class TrainSettings:
     max_steps: int = 2000
     micro_batch_size_per_gpu: int = 4
+    gradient_accumulation_steps: int = 1
     warmup_steps: int = 0
+    lr_scheduler: str = DEFAULT_LR_SCHEDULER
+    ema_decay: float = 0.0
+    huber_delta: float = 0.0
     save_every_n_steps: int = 200
     activation_checkpointing: bool = True
     uncond_fraction: float = 0.0
@@ -113,8 +132,12 @@ class TrainSettings:
     auto_upload: bool = False
 
     @property
+    def batch_size(self) -> int:
+        return self.micro_batch_size_per_gpu * self.gradient_accumulation_steps
+
+    @property
     def repeats(self) -> Repeats:
-        return self.dataset.repeats_with(self.micro_batch_size_per_gpu)
+        return self.dataset.repeats_with(self.batch_size)
 
     @property
     def renders_previews(self) -> bool:
@@ -132,12 +155,13 @@ class TrainSettings:
 MAX_SEED = 2**32
 PAUSE_BASE_SECONDS = 120
 PAUSE_SECONDS_PER_SAMPLE = 60
-NO_SHIFT = 1.0
 MINIMUM_RESOLUTION = 256
 # 分辨率再多 diffusion-pipe 就拒绝启动，除非加 --i_know_what_i_am_doing
 MAXIMUM_RESOLUTIONS = 3
-MINIMUM_OF_INTEGER_SETTING = {"adapter.rank": 1, "max_steps": 1, "micro_batch_size_per_gpu": 1,
-                              "save_every_n_steps": 1, "warmup_steps": 0, "sample_count": 0, "sample_steps": 1}
+MINIMUM_OF_INTEGER_SETTING = {
+    "adapter.rank": 1, "max_steps": 1, "micro_batch_size_per_gpu": 1, "gradient_accumulation_steps": 1,
+    "save_every_n_steps": 1, "warmup_steps": 0, "sample_count": 0, "sample_steps": 1,
+}
 # diffusion-pipe 的 train.py 按名字（不分大小写）认前三个优化器。它们带 Kahan 补偿、收得下 AdamW 的参数
 # （lr、betas、weight_decay、eps）：LoRA 权重是 bf16，diffusion-pipe 的文档说 bf16 训练要有 Kahan 补偿才算正确。
 # Prodigy 是 train.py 按名字原样从 pytorch_optimizer 包里取的，大小写要一字不差；它没有 Kahan 补偿，
@@ -177,17 +201,40 @@ def _check_resolutions(resolutions: tuple[int, ...]) -> None:
             raise SettingsError(f"dataset.resolutions 里的分辨率至少要相差 {SIZE_MULTIPLE}（现在有 {lower} 和 {higher}）")
 
 
+def _check_exclude_modules(patterns: tuple[str, ...]) -> None:
+    for pattern in patterns:
+        if not pattern.strip():
+            raise SettingsError("adapter.exclude_modules 里不能有空字符串")
+        try:
+            re.compile(pattern)
+        except re.error as e:
+            raise SettingsError(f"adapter.exclude_modules 里的 {pattern!r} 不是合法的正则表达式: {e}") from e
+
+
 def check_settings(settings: TrainSettings) -> None:
     for name, minimum in MINIMUM_OF_INTEGER_SETTING.items():
         if (value := attrgetter(name)(settings)) < minimum:
             raise SettingsError(f"{name} 不能小于 {minimum}（现在是 {value}）")
-    settings.dataset.repeats_with(settings.micro_batch_size_per_gpu)  # 取值不合法时报错
+    settings.repeats  # 取值不合法时报错
     _check_resolutions(settings.dataset.resolutions)
+    _check_exclude_modules(settings.adapter.exclude_modules)
+    if not (math.isfinite(settings.dataset.tag_dropout) and 0 <= settings.dataset.tag_dropout < 1):
+        raise SettingsError(f"dataset.tag_dropout 应在 [0, 1) 之间（现在是 {settings.dataset.tag_dropout:g}）")
+    if settings.model.cache_text_embeddings and (settings.dataset.shuffle_tags or settings.dataset.tag_dropout > 0):
+        raise SettingsError("dataset.shuffle_tags 和 dataset.tag_dropout 需要在线编码文本才能每步生效；"
+                            "请把 model.cache_text_embeddings 设成 false")
+    if not settings.model.cache_text_embeddings and settings.dataset.cache_shuffle_num != 0:
+        raise SettingsError("model.cache_text_embeddings 为 false 时不缓存文本编码，"
+                            "请把 dataset.cache_shuffle_num 设成 0，改用 dataset.shuffle_tags: true")
     if not _is_finite_and(settings.optimizer.lr, 0, exclusive=True):
         raise SettingsError(f"optimizer.lr 应大于 0（现在是 {settings.optimizer.lr:g}）")
     if settings.warmup_steps >= settings.max_steps:
         raise SettingsError(f"warmup_steps（{settings.warmup_steps}）应小于 max_steps（{settings.max_steps}）")
-    for name in ("optimizer.weight_decay", "model.llm_adapter_lr"):
+    if settings.lr_scheduler not in LR_SCHEDULERS:
+        raise SettingsError(f"不支持的 lr_scheduler {settings.lr_scheduler}（可用: {', '.join(LR_SCHEDULERS)}）")
+    if not (math.isfinite(settings.ema_decay) and 0 <= settings.ema_decay < 1):
+        raise SettingsError(f"ema_decay 应在 [0, 1) 之间（现在是 {settings.ema_decay:g}）")
+    for name in ("optimizer.weight_decay", "model.llm_adapter_lr", "huber_delta"):
         if not _is_finite_and(value := attrgetter(name)(settings), 0):
             raise SettingsError(f"{name} 不能小于 0（现在是 {value:g}）")
     if settings.adapter.dtype not in ADAPTER_DTYPES:
@@ -211,7 +258,7 @@ def check_settings(settings: TrainSettings) -> None:
         raise SettingsError(f"sample_seeds 里的种子应在 0～{MAX_SEED - 1} 之间（现在有 {out_of_range[0]}）")
     if not _is_finite_and(settings.sample_cfg, 1):
         raise SettingsError(f"sample_cfg 不能小于 1（现在是 {settings.sample_cfg:g}）")
-    if not 0 <= settings.uncond_fraction <= 1:
+    if not (math.isfinite(settings.uncond_fraction) and 0 <= settings.uncond_fraction <= 1):
         raise SettingsError(f"uncond_fraction 应在 0～1 之间（现在是 {settings.uncond_fraction:g}）")
     if not any(_is_same_optimizer(settings.optimizer.type, name) for name in OPTIMIZERS):
         raise SettingsError(f"不支持的 optimizer.type {settings.optimizer.type}（可用: {', '.join(OPTIMIZERS)}）")
@@ -246,6 +293,10 @@ def dataset_config(view_dir: Path, settings: TrainSettings, buckets: BucketPlan)
         "num_repeats": repeats.num_repeats,
         "cache_shuffle_num": repeats.cache_shuffle_num,
     }
+    if settings.dataset.shuffle_tags:
+        general["shuffle_tags"] = True
+    if settings.dataset.tag_dropout > 0:
+        general["tag_dropout"] = settings.dataset.tag_dropout
     directory: dict[str, TomlValue] = {"path": view_dir.as_posix()}
     return to_toml(general) + "\n[[directory]]\n" + to_toml(directory)
 
@@ -259,8 +310,19 @@ def _model_table(models: AnimaModels, settings: ModelSettings) -> dict[str, Toml
         "dtype": WEIGHT_DTYPE,
         "llm_adapter_lr": settings.llm_adapter_lr,
     }
-    if settings.shift != NO_SHIFT:
+    if settings.flux_shift:
+        table["flux_shift"] = True
+    elif settings.shift != NO_SHIFT:
         table["shift"] = settings.shift
+    if not settings.cache_text_embeddings:
+        table["cache_text_embeddings"] = False
+    return table
+
+
+def _adapter_table(settings: AdapterSettings) -> dict[str, TomlValue]:
+    table: dict[str, TomlValue] = {"type": "lora", "rank": settings.rank, "dtype": settings.dtype}
+    if settings.exclude_modules:
+        table["exclude_modules"] = list(settings.exclude_modules)
     return table
 
 
@@ -292,7 +354,7 @@ def _guard_table(settings: TrainSettings) -> dict[str, TomlValue]:
 
 def training_config(models: AnimaModels, settings: TrainSettings, buckets: BucketPlan, dataset_config_file: Path,
                     checkpoint_dir: Path) -> TomlTable:
-    return {
+    table: dict[str, TomlValue | TomlTable] = {
         "output_dir": checkpoint_dir.as_posix(),
         "dataset": dataset_config_file.as_posix(),
         # 训练到 max_steps 结束。diffusion-pipe 还要求填 epochs，练满也会停，所以填一个 max_steps 之前到不了的数
@@ -300,7 +362,7 @@ def training_config(models: AnimaModels, settings: TrainSettings, buckets: Bucke
         "max_steps": settings.max_steps,
         "micro_batch_size_per_gpu": settings.micro_batch_size_per_gpu,
         "pipeline_stages": 1,
-        "gradient_accumulation_steps": 1,
+        "gradient_accumulation_steps": settings.gradient_accumulation_steps,
         "gradient_clipping": GRADIENT_CLIPPING,
         "warmup_steps": settings.warmup_steps,
         "save_every_n_steps": settings.save_every_n_steps,
@@ -310,10 +372,16 @@ def training_config(models: AnimaModels, settings: TrainSettings, buckets: Bucke
         "save_dtype": WEIGHT_DTYPE,
         "caching_batch_size": settings.micro_batch_size_per_gpu,
         "steps_per_print": 1,
-        "model": _model_table(models, settings.model),
-        # 保存出来的 LoRA 不跟着 adapter.dtype 变：diffusion-pipe 保存时按上面的 save_dtype 转
-        "adapter": {"type": "lora", "rank": settings.adapter.rank, "dtype": settings.adapter.dtype},
-        "optimizer": _optimizer_table(settings.optimizer),
-        # diffusion-pipe 自己只能按 epoch 或分钟保存训练状态，按步数保存、出预览图时的暂停和选注意力后端由 guard.py 做
-        guard.CONFIG_TABLE: _guard_table(settings),
     }
+    if settings.lr_scheduler != DEFAULT_LR_SCHEDULER:
+        table["lr_scheduler"] = settings.lr_scheduler
+    if settings.ema_decay > 0:
+        table["ema_decay"] = settings.ema_decay
+    if settings.huber_delta > 0:
+        table["huber_delta"] = settings.huber_delta
+    table["model"] = _model_table(models, settings.model)
+    # 保存出来的 LoRA 不跟着 adapter.dtype 变：diffusion-pipe 保存时按上面的 save_dtype 转
+    table["adapter"] = _adapter_table(settings.adapter)
+    table["optimizer"] = _optimizer_table(settings.optimizer)
+    table[guard.CONFIG_TABLE] = _guard_table(settings)
+    return table

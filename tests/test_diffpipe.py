@@ -2,7 +2,8 @@ from dataclasses import replace
 from pathlib import Path
 
 from loralake.core.buckets import BucketPlan
-from loralake.train.diffpipe import RemovedCaches, caches_in_use, remove_stale_caches
+from loralake.train.diffpipe import (RemovedCaches, caches_in_use, exclusive_view_access, prepare_and_hold_view,
+                                     remove_stale_caches)
 
 CACHED_FILE_SIZE = 100
 OF_BUCKETS_USED_NOW = ("ar_frames_0.703_1", "cache_0.703x864x1216x1", "metadata/grouped_metadata_0.703_1",
@@ -72,3 +73,18 @@ def test_caches_are_left_alone_while_another_training_uses_them(tmp_path: Path) 
 
 def test_a_view_that_was_never_trained_on_has_nothing_to_remove(tmp_path: Path) -> None:
     assert remove_stale_caches(tmp_path, BUCKETS) == RemovedCaches(directories=0, size=0)
+
+
+def test_preparing_a_view_locks_out_concurrent_mutations_until_training_releases_it(tmp_path: Path) -> None:
+    view_dir = _view_with_caches(tmp_path)
+    prepared: list[str] = []
+    with prepare_and_hold_view(view_dir, lambda: prepared.append("first"), BUCKETS) as removed:
+        assert removed is not None
+        assert prepared == ["first"]
+        with exclusive_view_access(view_dir) as can_modify:
+            assert not can_modify
+        with prepare_and_hold_view(view_dir, lambda: prepared.append("second"), BUCKETS) as busy:
+            assert busy is None
+        assert prepared == ["first"]
+    with exclusive_view_access(view_dir) as can_modify_after:
+        assert can_modify_after

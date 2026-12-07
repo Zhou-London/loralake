@@ -1,9 +1,15 @@
 from collections import Counter
+from pathlib import Path
 
 import numpy as np
 import pytest
+from PIL import Image
 
-from loralake.core.buckets import BucketPlan, bucket_size, plan_buckets
+from loralake.core.buckets import BucketPlan, bucket_size, image_aspect_ratio, plan_buckets
+from loralake.core.dataset import Record
+from loralake.download.downloader import convert_to_webp
+from loralake.preprocess.fingerprint import open_on_white
+from loralake.preprocess.views import materialize_view
 
 BATCH_SIZE = 4
 
@@ -66,3 +72,68 @@ def test_every_resolution_cuts_its_own_buckets_to_whole_batches() -> None:
 def test_bucket_sizes_are_the_ones_diffusion_pipe_names_its_latent_caches_after(
         aspect_ratio: float, resolution: int, size: tuple[int, int]) -> None:
     assert bucket_size(aspect_ratio, resolution) == size
+
+
+def test_ratios_that_round_to_the_same_pixel_dimensions_are_merged_into_one_bucket() -> None:
+    ratios = [0.7017] * 10 + [0.7031] * 42 + [0.7083] * 24 + [1.0] * 8 + [1.4066] * 12
+    assert {bucket_size(r, 768) for r in (0.7017, 0.7031, 0.7083)} == {(640, 912)}
+    plan = plan_buckets(ratios, batch_size=8, uses_of_each_image=8, resolutions=(768,))
+    sizes = [tuple(plan.sizes_of(ratio)) for ratio in plan.aspect_ratios]
+    assert len(set(sizes)) == len(sizes)
+    assert ((640, 912),) in sizes
+    assert plan.images[sizes.index(((640, 912),))] == 76
+
+
+def test_mean_crop_reflects_the_quantized_pixel_box_rather_than_the_raw_ratio() -> None:
+    plan = plan_buckets([0.71] * 8, batch_size=4, resolutions=(1024,))
+    width, height = plan.sizes_of(plan.aspect_ratios[0])[0]
+    expected_crop = 1 - min(0.71 / (width / height), (width / height) / 0.71)
+    assert plan.mean_crop == pytest.approx(expected_crop)
+
+
+def test_exif_rotated_images_use_their_upright_dimensions_and_pixels(tmp_path: Path) -> None:
+    # 存储为 128×64 横图，EXIF Orientation=6（顺时针旋转 90° 后应为 64×128 竖图）
+    stored = Image.new("RGB", (128, 64), (20, 40, 200))
+    exif = Image.Exif()
+    exif[0x0112] = 6
+    dataset_dir = tmp_path / "dataset"
+    dataset_dir.mkdir()
+    src = dataset_dir / "danbooru_1.jpg"
+    stored.save(src, exif=exif)
+
+    assert image_aspect_ratio(src) == pytest.approx(64 / 128)
+    assert open_on_white(src).size == (64, 128)
+
+    view_dir = tmp_path / "view"
+    record = Record("danbooru", 1, "danbooru_1.jpg")
+    materialize_view(dataset_dir, [record], view_dir, lambda _: "1girl")
+    with Image.open(view_dir / "danbooru_1.jpg") as in_view:
+        assert in_view.size == (64, 128)
+        assert in_view.getexif().get(0x0112, 1) == 1
+
+    webp_src = tmp_path / "raw.jpg"
+    stored.save(webp_src, exif=exif)
+    webp_dst = tmp_path / "upright.webp"
+    assert convert_to_webp(webp_src, webp_dst) == (64, 128)
+    with Image.open(webp_dst) as converted:
+        assert converted.size == (64, 128)
+
+
+def test_copied_view_image_is_refreshed_when_mtime_changes_even_with_same_file_size(
+        tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    import os
+    from loralake.preprocess import views
+
+    monkeypatch.setattr(views, "_try_hard_link", lambda _src, _dst: False)
+    dataset_dir, view_dir = tmp_path / "dataset", tmp_path / "view"
+    dataset_dir.mkdir()
+    src = dataset_dir / "danbooru_1.bin"
+    src.write_bytes(b"aaaa")
+    record = Record("danbooru", 1, "danbooru_1.bin")
+    assert materialize_view(dataset_dir, [record], view_dir, lambda _: "tag").copied == 1
+    assert (view_dir / "danbooru_1.bin").read_bytes() == b"aaaa"
+
+    src.write_bytes(b"bbbb")
+    os.utime(src, ns=(src.stat().st_atime_ns, src.stat().st_mtime_ns + 1_000_000))
+    assert materialize_view(dataset_dir, [record], view_dir, lambda _: "tag").copied == 1
+    assert (view_dir / "danbooru_1.bin").read_bytes() == b"bbbb"

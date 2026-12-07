@@ -12,14 +12,14 @@ from urllib.parse import unquote
 
 from PIL import Image
 
-from ..core.buckets import BucketPlan, ImageSize, image_aspect_ratio, plan_buckets
+from ..core.buckets import BucketPlan, image_aspect_ratio, plan_buckets
 from ..core.dataset import Record, TagsByCategory
 from ..core.files import replaced_atomically
-from ..core.images import has_transparency
+from ..core.images import WEBP_METHOD, ImageSize, needs_exif_transpose, to_rgb_or_rgba, with_exif_transposed
 from .curation import SelectOptions, normalize_tags
 from .dedup import DedupResult, Relation, ReviewGroup
 from .missing_tags import MissingTags
-from .selection import is_excluded, required_tags_missing, tags_that_exclude, with_curated_tags
+from .selection import exclusion_reasons, is_excluded, required_tags_missing, with_curated_tags
 from .tagger import Confidences
 from .tags import canonical_tags
 
@@ -35,7 +35,6 @@ THUMBNAIL_ROUTE = "/thumb/"
 THUMBNAIL_SIZE = 512
 THUMBNAIL_DECODE_SIZE = THUMBNAIL_SIZE * 2
 THUMBNAIL_QUALITY = 82
-WEBP_METHOD = 4
 CACHE_SECONDS = 3600
 TAGS_THAT_HELP_CHOOSING_BETWEEN_DUPLICATES = (
     "textless_version", "english_text", "japanese_text", "chinese_text", "korean_text", "speech_bubble", "logo",
@@ -122,11 +121,14 @@ class BadRequest(ValueError):
 
 def _make_thumbnail(source: Path, target: Path) -> None:
     target.parent.mkdir(parents=True, exist_ok=True)
-    with Image.open(source) as image, replaced_atomically(target) as partial:
-        image.draft("RGB", (THUMBNAIL_DECODE_SIZE, THUMBNAIL_DECODE_SIZE))
+    with Image.open(source) as raw, replaced_atomically(target) as partial:
+        if needs_exif_transpose(raw):
+            image = with_exif_transposed(raw)
+        else:
+            raw.draft("RGB", (THUMBNAIL_DECODE_SIZE, THUMBNAIL_DECODE_SIZE))
+            image = raw
         image.thumbnail((THUMBNAIL_SIZE, THUMBNAIL_SIZE), Image.Resampling.LANCZOS)
-        thumbnail = image.convert("RGBA" if has_transparency(image) else "RGB")
-        thumbnail.save(partial, "WEBP", quality=THUMBNAIL_QUALITY, method=WEBP_METHOD)
+        to_rgb_or_rgba(image).save(partial, "WEBP", quality=THUMBNAIL_QUALITY, method=WEBP_METHOD)
 
 
 def _is_list_of_strings(value: object) -> TypeGuard[list[str]]:
@@ -170,8 +172,8 @@ class ReviewSession:
         return with_curated_tags(record, self.options, self.missing_tags)
 
     def _is_excluded(self, record: Record) -> bool:
-        has_conditions = self.options.include_images or self.options.exclude_images
-        return bool(has_conditions) and is_excluded(self._curated(record), self.options)
+        has_conditions = self.options.include_images or self.options.exclude_images or self.options.min_size > 0
+        return bool(has_conditions) and is_excluded(self._curated(record), self.options, self.dataset_dir)
 
     def _is_kept(self, key: str) -> bool:
         return key not in self.curation.dropped_keys and not self._is_excluded(self.records[key])
@@ -217,7 +219,7 @@ class ReviewSession:
                 "edited": record.key in self.curation.edited_tags,
                 "suggested": self.missing_tags.suggested_for(record) if self.options.add_missing_tags else None,
                 "rejected": sorted(self.curation.rejected_tags.get(record.key, ())),
-                "excluded": sorted(tags_that_exclude(curated, self.options)),
+                "excluded": sorted(exclusion_reasons(curated, self.options, self.dataset_dir)),
                 "missing": sorted(required_tags_missing(curated, self.options))}
 
     def _options(self) -> OptionsJson:

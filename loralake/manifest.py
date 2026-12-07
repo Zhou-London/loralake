@@ -43,6 +43,7 @@ class ManifestJson(TypedDict, total=False):
     images: int
     include_images: list[str]
     exclude_images: Required[list[str]]
+    min_size: int
     dedup: int | bool | None
     add_missing_tags: bool
     caption: Required[dict[str, object]]
@@ -74,6 +75,7 @@ def write_manifest(layout: RunLayout, dataset_dir: Path, images: int, preset: Pr
         "images": images,
         "include_images": sorted(preset.select.include_images),
         "exclude_images": sorted(preset.select.exclude_images),
+        "min_size": preset.select.min_size,
         "dedup": preset.select.dedup,
         "add_missing_tags": preset.select.add_missing_tags,
         "caption": _as_json(preset.caption, dict[str, object]),
@@ -109,7 +111,9 @@ def _recorded_select(manifest: ManifestJson) -> SelectOptions:
     # 以前开启去重时记的是 pHash 距离上限（可以是 0），关闭时记 null
     was_on = dedup is not None and dedup is not False
     return SelectOptions(include_images=frozenset(manifest.get("include_images", [])),
-                         exclude_images=frozenset(manifest["exclude_images"]), dedup=was_on,
+                         exclude_images=frozenset(manifest["exclude_images"]),
+                         min_size=int(manifest.get("min_size", 0)),
+                         dedup=was_on,
                          add_missing_tags=manifest.get("add_missing_tags", False))
 
 

@@ -9,11 +9,11 @@ from ..core.config import Config
 from ..core.console import console
 from ..core.dataset import available_records, require_dataset
 from ..core.errors import CommandError, ExitCode
-from ..preprocess.anima import anima_caption
+from ..preprocess.anima import anima_caption, materialize_anima_view
 from ..preprocess.curation import Curation, SelectOptions
 from ..preprocess.selection import Selection, select_and_dedup
-from ..preprocess.views import materialize_view
 from ..presets import Preset
+from ..train import diffpipe
 
 VIEW_NAME = "anima"
 
@@ -90,9 +90,10 @@ def preprocess(dataset: str, preset: Preset, preview_count: int, output: Path | 
         view_dir = training_view_dir(dataset_dir, config)
         console.print(f"[dim]以上为预览。生成训练视图: llk --preprocess {dataset} --output {view_dir}")
         return ExitCode.OK
-    with console.status("正在生成视图 ..."):
-        summary = materialize_view(dataset_dir, selection.records, output,
-                                   lambda record: anima_caption(record, preset.caption))
+    with console.status("正在生成视图 ..."), diffpipe.exclusive_view_access(output) as acquired:
+        if not acquired:
+            raise CommandError(f"另一个训练正在使用 {output}，训练结束前不能更新该视图")
+        summary = materialize_anima_view(dataset_dir, selection.records, output, preset.caption)
     console.print(f"[green]视图已生成: {summary.path}")
     console.print(f"  {summary.images:,} 张图片（新建硬链接 {summary.linked:,}，复制 {summary.copied:,}），"
                   f"更新 caption {summary.captions_written:,} 个，清理过期文件 {summary.removed:,} 个")

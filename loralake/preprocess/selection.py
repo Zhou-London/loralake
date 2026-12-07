@@ -4,6 +4,7 @@ from dataclasses import dataclass, field
 from pathlib import Path
 
 from ..core.dataset import Record
+from ..core.images import try_image_size
 from .curation import Curation, SelectOptions
 from .dedup import DedupResult, deduplicate
 from .missing_tags import MissingTags
@@ -36,13 +37,31 @@ def tags_that_exclude(curated: Record, options: SelectOptions) -> set[str]:
     return {tag for excluding in options.exclude_images for tag in tags_matching(excluding, tags)}
 
 
+def is_below_min_size(record: Record, options: SelectOptions, dataset_dir: Path | None = None) -> bool:
+    if options.min_size <= 0:
+        return False
+    width, height = record.width, record.height
+    if (width <= 0 or height <= 0) and dataset_dir is not None:
+        measured = try_image_size(dataset_dir / record.file)
+        if measured is not None:
+            width, height = measured
+    return width > 0 and height > 0 and width * height < options.min_size**2
+
+
+def exclusion_reasons(curated: Record, options: SelectOptions, dataset_dir: Path | None = None) -> set[str]:
+    reasons = tags_that_exclude(curated, options)
+    if is_below_min_size(curated, options, dataset_dir):
+        reasons.add(f"<{options.min_size}px")
+    return reasons
+
+
 def required_tags_missing(curated: Record, options: SelectOptions) -> set[str]:
     tags = curated.all_tags
     return {required for required in options.include_images if not tags_matching(required, tags)}
 
 
-def is_excluded(curated: Record, options: SelectOptions) -> bool:
-    return bool(tags_that_exclude(curated, options) or required_tags_missing(curated, options))
+def is_excluded(curated: Record, options: SelectOptions, dataset_dir: Path | None = None) -> bool:
+    return bool(exclusion_reasons(curated, options, dataset_dir) or required_tags_missing(curated, options))
 
 
 def find_duplicates(dataset_dir: Path, curated: list[Record], excluded_keys: set[str], curation: Curation,
@@ -57,7 +76,7 @@ def select_and_dedup(dataset_dir: Path, records: Iterable[Record], options: Sele
     curation = Curation.load(dataset_dir)
     missing_tags = MissingTags.of(dataset_dir, curation)
     curated = [with_curated_tags(record, options, missing_tags) for record in records]
-    excluded_keys = {record.key for record in curated if is_excluded(record, options)}
+    excluded_keys = {record.key for record in curated if is_excluded(record, options, dataset_dir)}
 
     dedup = find_duplicates(dataset_dir, curated, excluded_keys, curation, options)
     not_duplicates = curated if dedup is None else dedup.records
@@ -67,7 +86,7 @@ def select_and_dedup(dataset_dir: Path, records: Iterable[Record], options: Sele
     return Selection(
         records=kept,
         excluded_count=len(excluded),
-        hits_by_tag=Counter(tag for record in excluded for tag in tags_that_exclude(record, options)),
+        hits_by_tag=Counter(reason for record in excluded for reason in exclusion_reasons(record, options, dataset_dir)),
         images_without_required_tag=Counter(
             tag for record in excluded for tag in required_tags_missing(record, options)),
         dropped_count=len(candidates) - len(kept),

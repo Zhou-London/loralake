@@ -11,9 +11,8 @@ from ..core.dataset import METADATA_FILE, dataset_name, find_dataset, require_da
 from ..core.errors import CommandError, ExitCode
 from ..core.files import human_size
 from ..manifest import read_manifest, write_manifest
-from ..preprocess.anima import anima_caption
+from ..preprocess.anima import anima_caption, materialize_anima_view
 from ..preprocess.selection import Selection
-from ..preprocess.views import materialize_view
 from ..presets import Preset, PresetOverrides
 from ..train import diffpipe, preview
 from ..train.layout import MANIFEST_FILE, RunLayout
@@ -21,7 +20,8 @@ from ..train.metrics import METRICS
 from ..train.models import AnimaModels, locate_anima_models
 from ..train.preview import Previewer
 from ..train.session import print_loras, run_session
-from ..train.settings import SettingsError, check_settings, dataset_config, to_toml, training_config
+from ..train.settings import (DEFAULT_LR_SCHEDULER, SettingsError, check_settings, dataset_config, to_toml,
+                              training_config)
 from ..transfer.auto_upload import AutoUploader
 from ..visual.settings import VisualSettingsError, check_visual_settings
 from .preprocess import (select_images, training_view_dir, what_does_not_fill_a_batch,
@@ -49,24 +49,41 @@ class TrainingJob:
         table.add_row("图片", f"{len(self.selection.records):,} 张")
         table.add_row("触发词", self.preset.caption.trigger or "[dim]无[/]")
         epochs = settings.max_steps / buckets.steps_per_epoch
-        table.add_row("训练量", f"{settings.max_steps:,} 步 × batch {settings.micro_batch_size_per_gpu}"
+        batch_detail = (f"（微批 {settings.micro_batch_size_per_gpu} × 累积 {settings.gradient_accumulation_steps}）"
+                        if settings.gradient_accumulation_steps > 1 else "")
+        table.add_row("训练量", f"{settings.max_steps:,} 步 × batch {settings.batch_size}{batch_detail}"
                                 f"（每张图约用 {epochs * buckets.uses_of_each_image_in_an_epoch:.1f} 次；"
                                 f"约 {epochs:.1f} 个 epoch，每个 epoch {buckets.steps_per_epoch:,} 步）")
         repeats = settings.repeats
-        shuffled = (f"、{repeats.cache_shuffle_num} 种打乱顺序的 caption（整条打乱，触发词也不固定在最前）"
-                    if repeats.cache_shuffle_num else "")
+        if not settings.model.cache_text_embeddings:
+            online_parts = ["在线文本编码"]
+            if settings.dataset.shuffle_tags:
+                online_parts.append("每步保前缀打乱 tag")
+            if settings.dataset.tag_dropout > 0:
+                online_parts.append(f"tag 丢弃 {settings.dataset.tag_dropout:.0%}")
+            caption_mode = "、" + "、".join(online_parts)
+        elif repeats.cache_shuffle_num:
+            caption_mode = f"、{repeats.cache_shuffle_num} 种保前缀打乱的缓存 caption"
+        else:
+            caption_mode = ""
         resolutions = settings.dataset.resolutions
         in_each_resolution = f"、{len(resolutions)} 个分辨率各一遍" if len(resolutions) > 1 else ""
         table.add_row("重复", f"每个 epoch 每张图用 {buckets.uses_of_each_image_in_an_epoch} 次"
-                              f"（num_repeats {repeats.num_repeats}{shuffled}{in_each_resolution}）")
+                              f"（num_repeats {repeats.num_repeats}{caption_mode}{in_each_resolution}）")
         table.add_row("分桶", f"{len(buckets.aspect_ratios)} 种宽高比，"
                               f"{what_does_not_fill_a_batch(buckets) or '不丢图'}，平均裁切 {buckets.mean_crop:.1%}")
         warmup = f"，预热 {settings.warmup_steps:,} 步" if settings.warmup_steps else ""
+        schedule = f"，{settings.lr_scheduler} 退火" if settings.lr_scheduler != DEFAULT_LR_SCHEDULER else ""
+        ema = f"，EMA {settings.ema_decay:g}" if settings.ema_decay > 0 else ""
+        excluded = (f"，排除 {', '.join(settings.adapter.exclude_modules)}"
+                    if settings.adapter.exclude_modules else "")
         learning_rate = (f"学习率由 {settings.optimizer.type} 估计（d_coef {settings.optimizer.d_coef:g}）"
                          if settings.optimizer.estimates_step_size else f"学习率 {settings.optimizer.lr:g}")
-        table.add_row("LoRA", f"rank {settings.adapter.rank}，{learning_rate}{warmup}，{settings.optimizer.type}，"
-                              f"训练时权重 {settings.adapter.dtype}")
-        table.add_row("分辨率", "、".join(map(str, resolutions))
+        table.add_row("LoRA", f"rank {settings.adapter.rank}{excluded}，{learning_rate}{warmup}{schedule}{ema}，"
+                              f"{settings.optimizer.type}，训练时权重 {settings.adapter.dtype}")
+        shift_text = "自适应 shift" if settings.model.flux_shift else f"shift {settings.model.shift:g}"
+        huber_text = f"，Huber δ={settings.huber_delta:g}" if settings.huber_delta > 0 else ""
+        table.add_row("分辨率", "、".join(map(str, resolutions)) + f"，{shift_text}{huber_text}"
                                 + ("，激活检查点" if settings.activation_checkpointing else "")
                                 + ("，编译" if settings.compile else ""))
         table.add_row("注意力后端", settings.attention_backend)
@@ -89,20 +106,10 @@ class TrainingJob:
         if small := buckets.buckets_smaller_than_a_batch:
             console.print(f"[dim]{small} 个桶的图片不足一个 batch，它们的 batch 里会重复出现同一张图")
 
-    def _remove_caches_no_longer_used(self, view_dir: Path) -> None:
-        removed = diffpipe.remove_stale_caches(view_dir, self.buckets)
-        if removed is None:
-            console.print("[dim]另一个训练正在用这个数据集的编码缓存，这次不清理旧缓存")
-        elif removed.directories:
-            console.print(f"[dim]清理了分桶或分辨率变化后不再用到的编码缓存: {human_size(removed.size)}")
-
-    def write_configs(self, config: Config) -> Path:
+    def _write_view_and_configs(self, view_dir: Path) -> None:
         with console.status("正在生成训练视图 ..."):
-            view = materialize_view(self.dataset_dir, self.selection.records,
-                                    training_view_dir(self.dataset_dir, config),
-                                    lambda record: anima_caption(record, self.preset.caption))
+            view = materialize_anima_view(self.dataset_dir, self.selection.records, view_dir, self.preset.caption)
         console.print(f"训练视图: {view.path}（更新 caption {view.captions_written:,} 个）")
-        self._remove_caches_no_longer_used(view.path)
 
         layout, settings = self.layout, self.preset.train
         layout.checkpoints.mkdir(parents=True, exist_ok=True)
@@ -110,13 +117,28 @@ class TrainingJob:
         layout.train_config.write_text(
             to_toml(training_config(self.models, settings, self.buckets, layout.dataset_config, layout.checkpoints)),
             encoding="utf-8")
-        return view.path
 
-    def run(self, config: Config, resume_from: diffpipe.TrainingState | None) -> int:
-        view_dir = self.write_configs(config)
-        with diffpipe.caches_in_use(view_dir):
+    def _run_with_locked_view(self, view_dir: Path, resume_from: diffpipe.TrainingState | None) -> int | None:
+        with diffpipe.prepare_and_hold_view(view_dir, lambda: self._write_view_and_configs(view_dir),
+                                            self.buckets) as removed:
+            if removed is None:
+                return None
+            if removed.directories:
+                console.print(f"[dim]清理了分桶或分辨率变化后不再用到的编码缓存: {human_size(removed.size)}")
             return run_session(self.layout, self.preset.train, self.preset.visual, self.buckets, resume_from,
                                self.uploader, self.previewer)
+
+    def run(self, config: Config, resume_from: diffpipe.TrainingState | None) -> int:
+        shared_view = training_view_dir(self.dataset_dir, config)
+        if not (resume_from is not None and self.layout.isolated_view.is_dir()):
+            exit_code = self._run_with_locked_view(shared_view, resume_from)
+            if exit_code is not None:
+                return exit_code
+            console.print(f"[dim]另一个训练正在使用 {shared_view}，本次使用独立训练视图 {self.layout.isolated_view}")
+        exit_code = self._run_with_locked_view(self.layout.isolated_view, resume_from)
+        if exit_code is None:
+            raise CommandError(f"训练视图 {self.layout.isolated_view} 正被另一个进程占用")
+        return exit_code
 
 
 def _locate_models(config: Config) -> AnimaModels:
@@ -127,10 +149,10 @@ def _locate_models(config: Config) -> AnimaModels:
 def _select_and_bucket(dataset_dir: Path, preset: Preset) -> tuple[Selection, BucketPlan]:
     selection = select_images(dataset_dir, preset.select)
     buckets = plan_buckets((image_aspect_ratio(dataset_dir / record.file) for record in selection.records),
-                           preset.train.micro_batch_size_per_gpu, preset.train.repeats.uses_of_each_image,
+                           preset.train.batch_size, preset.train.repeats.uses_of_each_image,
                            preset.train.dataset.resolutions)
     if buckets.steps_per_epoch == 0:
-        raise CommandError(f"图片数少于 batch 大小 {preset.train.micro_batch_size_per_gpu}，请用 --micro-batch-size-per-gpu 调小")
+        raise CommandError(f"图片数少于 batch 大小 {preset.train.batch_size}，请用 --micro-batch-size-per-gpu 调小")
     return selection, buckets
 
 

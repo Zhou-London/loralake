@@ -9,6 +9,7 @@ from collections.abc import Callable, Iterator
 from contextlib import contextmanager
 from dataclasses import dataclass
 from pathlib import Path
+from typing import IO
 
 from ..core.buckets import ASPECT_RATIO_DIGITS, BucketPlan
 from ..core.config import REPO_ROOT
@@ -177,19 +178,49 @@ def _file_lists_of_the_last_training(view_dir: Path) -> list[Path]:
             for file in (view_dir / CACHE_DIR).glob(f"*/{CACHE_METADATA_DIR}/{pattern}")]
 
 
-def remove_stale_caches(view_dir: Path, buckets: BucketPlan) -> RemovedCaches | None:
+def _remove_stale_caches_unlocked(view_dir: Path, buckets: BucketPlan) -> RemovedCaches:
+    for file in _file_lists_of_the_last_training(view_dir):
+        file.unlink()
+    unused = _caches_of_other_buckets(view_dir, buckets)
+    size = sum(map(folder_size, unused))
+    for directory in unused:
+        shutil.rmtree(directory)
+    return RemovedCaches(len(unused), size)
+
+
+@contextmanager
+def _try_exclusive_lock(view_dir: Path) -> Iterator[IO[str] | None]:
     with _cache_lock_file(view_dir).open("a") as lock:
         try:
             fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
         except BlockingIOError:
-            return None
-        for file in _file_lists_of_the_last_training(view_dir):
-            file.unlink()
-        unused = _caches_of_other_buckets(view_dir, buckets)
-        size = sum(map(folder_size, unused))
-        for directory in unused:
-            shutil.rmtree(directory)
-        return RemovedCaches(len(unused), size)
+            yield None
+            return
+        yield lock
+
+
+def remove_stale_caches(view_dir: Path, buckets: BucketPlan) -> RemovedCaches | None:
+    with _try_exclusive_lock(view_dir) as lock:
+        return None if lock is None else _remove_stale_caches_unlocked(view_dir, buckets)
+
+
+@contextmanager
+def exclusive_view_access(view_dir: Path) -> Iterator[bool]:
+    with _try_exclusive_lock(view_dir) as lock:
+        yield lock is not None
+
+
+@contextmanager
+def prepare_and_hold_view(view_dir: Path, prepare: Callable[[], None],
+                          buckets: BucketPlan) -> Iterator[RemovedCaches | None]:
+    with _try_exclusive_lock(view_dir) as lock:
+        if lock is None:
+            yield None
+            return
+        prepare()
+        removed = _remove_stale_caches_unlocked(view_dir, buckets)
+        fcntl.flock(lock, fcntl.LOCK_SH)
+        yield removed
 
 
 class SaveWatcher:

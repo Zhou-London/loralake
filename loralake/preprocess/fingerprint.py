@@ -10,7 +10,7 @@ import numpy.typing as npt
 from PIL import Image
 
 from ..core.files import write_text_atomically
-from ..core.images import has_transparency
+from ..core.images import has_transparency, with_exif_transposed
 from ..core.jsonio import parse_json
 
 CACHE_FILE = ".dedup_cache.json"
@@ -51,7 +51,8 @@ DCT = _dct_matrix(HASH_INPUT_SIZE, HASH_SIDE)
 
 
 def open_on_white(path: Path) -> Image.Image:
-    with Image.open(path) as image:
+    with Image.open(path) as raw:
+        image = with_exif_transposed(raw)
         if has_transparency(image):
             rgba = image.convert("RGBA")
             return Image.alpha_composite(Image.new("RGBA", rgba.size, OPAQUE_WHITE), rgba).convert("RGB")

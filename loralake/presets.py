@@ -61,6 +61,7 @@ def _tables_in(options: "DataclassInstance") -> dict[str, "DataclassInstance"]:
 class PresetOverrides:
     include_images: TagSet | None = None
     exclude_images: TagSet | None = None
+    min_size: int | None = None
     dedup: bool | None = None
     trigger: str | None = None
     remove_tags: TagSet | None = None
@@ -68,6 +69,7 @@ class PresetOverrides:
     lr: float | None = None
     max_steps: int | None = None
     micro_batch_size_per_gpu: int | None = None
+    gradient_accumulation_steps: int | None = None
     resolutions: tuple[int, ...] | None = None
     save_every_n_steps: int | None = None
     activation_checkpointing: bool | None = None
@@ -230,8 +232,10 @@ def _parse_preprocess(values: Values) -> tuple[SelectOptions, AnimaCaptionOption
     values = {key: value for key, value in values.items() if key not in PREPROCESS_SETTINGS_NO_LONGER_USED}
     select_defaults, caption_defaults = SelectOptions(), AnimaCaptionOptions()
     _check_keys(values, _field_names(select_defaults) | _field_names(caption_defaults), PREPROCESS_SECTION)
-    return (apply_options(select_defaults, _owned_by(select_defaults, values), PREPROCESS_SECTION),
-            apply_options(caption_defaults, _owned_by(caption_defaults, values), PREPROCESS_SECTION))
+    select = apply_options(select_defaults, _owned_by(select_defaults, values), PREPROCESS_SECTION)
+    if select.min_size < 0:
+        raise PresetError(f"{PREPROCESS_SECTION}.min_size 不能小于 0（现在是 {select.min_size}）")
+    return select, apply_options(caption_defaults, _owned_by(caption_defaults, values), PREPROCESS_SECTION)
 
 
 def _parse_train(values: Values) -> TrainSettings:

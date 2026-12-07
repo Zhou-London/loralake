@@ -8,9 +8,10 @@ from dataclasses import dataclass
 from pathlib import Path
 
 from ..core.background import BackgroundQueue
-from ..core.buckets import BucketPlan, ImageSize, bucket_size
+from ..core.buckets import BucketPlan, bucket_size
 from ..core.console import console
 from ..core.errors import LoralakeError
+from ..core.images import ImageSize
 from . import diffpipe, sample
 from .layout import RunLayout
 from .models import AnimaModels

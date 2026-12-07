@@ -22,8 +22,10 @@ DEFAULT_SEARCH_LIMIT = 10
 DEFAULT_PREVIEW_COUNT = 5
 USAGE_ERROR_EXIT_CODE = 2
 PARAMETERS_FIXED_WHEN_RESUMING = frozenset({
-    "preset_name", "trigger", "remove_tags", "include_images", "exclude_images", "name", "rank", "lr", "max_steps",
-    "micro_batch_size_per_gpu", "resolutions", "save_every_n_steps", "activation_checkpointing", "dedup"})
+    "preset_name", "trigger", "remove_tags", "include_images", "exclude_images", "min_size", "name", "rank", "lr",
+    "max_steps", "micro_batch_size_per_gpu", "gradient_accumulation_steps", "resolutions", "save_every_n_steps",
+    "activation_checkpointing", "dedup",
+})
 
 ACTION = "操作（一次只能用一个）"
 COMMON = "通用选项"
@@ -158,6 +160,9 @@ def main(
     exclude_images: Annotated[str | None, typer.Option(
         metavar="TAGS", rich_help_panel=SELECT,
         help="带有这些 tag 的图片不参与训练，逗号分隔，可用 * 通配（覆盖预设和页面上的）")] = None,
+    min_size: Annotated[int | None, typer.Option(
+        min=0, metavar="PX", rich_help_panel=SELECT,
+        help="图片等效正方形边长下限（width×height >= PX²），0 为不限制")] = None,
     dedup: Annotated[bool | None, typer.Option(
         "--dedup/--no-dedup", rich_help_panel=SELECT, help="开启 / 关闭去重")] = None,
     name: Annotated[str | None, typer.Option(
@@ -169,7 +174,9 @@ def main(
     max_steps: Annotated[int | None, typer.Option(
         min=1, metavar="N", rich_help_panel=TRAIN, help="训练的总步数")] = None,
     micro_batch_size_per_gpu: Annotated[int | None, typer.Option(
-        min=1, metavar="N", rich_help_panel=TRAIN, help="batch 大小（--review 按它算分桶）")] = None,
+        min=1, metavar="N", rich_help_panel=TRAIN, help="单卡微批大小（有效 batch = 微批 × 梯度累积）")] = None,
+    gradient_accumulation_steps: Annotated[int | None, typer.Option(
+        min=1, metavar="N", rich_help_panel=TRAIN, help="梯度累积步数（与单卡微批相乘得到有效 batch）")] = None,
     resolutions: Annotated[str | None, typer.Option(
         metavar="N[,N...]", rich_help_panel=TRAIN,
         help="训练分辨率，逗号分隔；写几个，每个 epoch 就把所有图过几遍")] = None,
@@ -218,9 +225,10 @@ def main(
                                         output, limit, workers, use_mirror, assume_yes=yes), config)
     if dataset := review_dataset or preprocess_dataset or train_dataset:
         overrides = PresetOverrides(
-            include_images=_tags(include_images), exclude_images=_tags(exclude_images), dedup=dedup,
+            include_images=_tags(include_images), exclude_images=_tags(exclude_images), min_size=min_size, dedup=dedup,
             trigger=None if trigger is None else trigger.strip(), remove_tags=_tags(remove_tags),
             rank=rank, lr=lr, max_steps=max_steps, micro_batch_size_per_gpu=micro_batch_size_per_gpu,
+            gradient_accumulation_steps=gradient_accumulation_steps,
             resolutions=_integers(ctx, "--resolutions", resolutions), save_every_n_steps=save_every_n_steps,
             activation_checkpointing=activation_checkpointing, attention_backend=attention_backend,
             auto_upload=auto_upload)

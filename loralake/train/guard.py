@@ -1,4 +1,4 @@
-"""由 DeepSpeed 代替 diffusion-pipe 的 train.py 启动：装上检查后再原样运行 train.py（不改子模块）。
+"""由 DeepSpeed 代替 diffusion-pipe 的 train.py 启动：选定注意力后端并挂上训练监控后运行 train.py。
 
 这个文件在 diffusion-pipe 目录下运行，只能依赖标准库和训练环境里的包，不能 import loralake。
 """
@@ -45,6 +45,7 @@ NAN_EXIT_CODE = 86
 MAX_UPDATES_SKIPPED_IN_A_ROW = 10
 EVENTS_DIR = "nan_events"
 HOLD_FILE = "preview_hold"
+SEED_FILE = ".seed"
 SEED_ENV = "LORALAKE_SEED"
 CONFIG_TABLE: Final = "loralake"
 CHECKPOINT_EVERY_N_STEPS: Final = "checkpoint_every_n_steps"
@@ -140,7 +141,7 @@ def _argument(flag: str) -> str:
 
 
 def _tags(caption: str) -> frozenset[str]:
-    # cache_shuffle_num 大于 0 时，每次用的 caption 是打乱了标签顺序的，所以按标签的集合认，不按原文
+    # 打乱过标签顺序的 caption 按标签集合认，不按原文
     return frozenset(tag.strip() for tag in caption.split(TAG_SEPARATOR))
 
 
@@ -163,6 +164,22 @@ def _image_names_by_tags(config: TrainToml) -> dict[frozenset[str], str]:
     return names
 
 
+def _choose_seed(output_dir: Path) -> int:
+    if given := os.environ.get(SEED_ENV):
+        return int(given)
+    seed_file = output_dir / SEED_FILE
+    try:
+        return int(seed_file.read_text(encoding="utf-8").strip())
+    except (OSError, ValueError):
+        seed = random.SystemRandom().randrange(MAX_SEED)
+        try:
+            output_dir.mkdir(parents=True, exist_ok=True)
+            seed_file.write_text(f"{seed}\n", encoding="utf-8")
+        except OSError:
+            pass
+        return seed
+
+
 def _is_main_process() -> bool:
     return os.environ.get("RANK", MAIN_PROCESS_RANK) == MAIN_PROCESS_RANK
 
@@ -174,6 +191,12 @@ def _say(message: str) -> None:
 
 def _write_json(path: Path, data: NanReport) -> None:
     path.write_text(json.dumps(data, ensure_ascii=False, indent=2, default=str), encoding="utf-8")
+
+
+def _storage_pointer(tensor: torch.Tensor) -> int:
+    # 梯度累积时 split_batch 把完整 batch 切成多个共享底层存储的切片（第二个起 data_ptr 带偏移），
+    # 用底层存储地址才能让每个微批都对应回这一个优化步的完整 batch 信息
+    return int(tensor.untyped_storage().data_ptr()) or int(tensor.data_ptr())
 
 
 class BatchRecorder:
@@ -193,7 +216,9 @@ class BatchRecorder:
                 "t": t.detach().float().flatten().tolist() if torch.is_tensor(t) else [],
                 "shape": list(features[0].shape),
             }
-            self.info_by_latents_pointer[features[0].data_ptr()] = info
+            pointer = _storage_pointer(features[0])
+            self.info_by_latents_pointer.pop(pointer, None)
+            self.info_by_latents_pointer[pointer] = info
             while len(self.info_by_latents_pointer) > MAX_REMEMBERED_BATCHES:
                 self.info_by_latents_pointer.pop(next(iter(self.info_by_latents_pointer)))
         except (IndexError, TypeError, AttributeError):
@@ -203,7 +228,7 @@ class BatchRecorder:
         try:
             if self.current is None:
                 return {}
-            return self.info_by_latents_pointer.get(self.current[0][0].data_ptr(), {})
+            return self.info_by_latents_pointer.get(_storage_pointer(self.current[0][0]), {})
         except (IndexError, TypeError, AttributeError):
             return {}
 
@@ -335,9 +360,10 @@ def _no_update(*args: object, **kwargs: object) -> None:
 @contextmanager
 def without_optimizer_update(optimizer: torch.optim.Optimizer) -> Iterator[None]:
     # DeepSpeed 的 _take_model_step 除了更新权重，还清梯度、推进学习率和步数。只把更新权重换成什么都不做，
-    # 其余照常：优化器的动量和权重衰减都不动，这一步和别的步一样计数、保存
+    # 其余照常：优化器的动量和权重衰减都不动，同时标上 _step_skipped 让 EMA 跳过这一步
     step_of_instance = vars(optimizer).get("step")  # 学习率调度器会把包装过的 step 放在实例上
     setattr(optimizer, "step", _no_update)
+    setattr(optimizer, "_step_skipped", True)
     try:
         yield
     finally:
@@ -400,12 +426,13 @@ def use_attention_backend(backend: str) -> None:
 
 
 def install(recorder: BatchRecorder, nan_guard: NanGuard, checkpoint_every_n_steps: int | None,
-            pause: PreviewPause | None, max_steps: int) -> None:
+            pause: PreviewPause | None, max_steps: int, seed: int = 0) -> None:
     import utils.dataset as dataset_util
     import utils.pipeline as pipeline_util
     import utils.saver as saver_util
     from deepspeed.runtime.engine import DeepSpeedEngine
 
+    dataset_util.EPOCH_SHUFFLE_SEED = seed
     loader_init = dataset_util.PipelineDataLoader.__init__
     loader_next = dataset_util.PipelineDataLoader.__next__
     module_init = pipeline_util.ManualPipelineModule.__init__
@@ -446,14 +473,13 @@ def install(recorder: BatchRecorder, nan_guard: NanGuard, checkpoint_every_n_ste
         module_init(module, *args, loss_fn=recording_loss_fn, **kwargs)
 
     def checked_model_step(engine: DeepSpeedEngine, *args: object, **kwargs: object) -> object:
+        setattr(engine.optimizer, "_step_skipped", False)
         if nan_guard.has_finite_gradients(engine):
             return take_model_step(engine, *args, **kwargs)
         with without_optimizer_update(engine.optimizer):
             return take_model_step(engine, *args, **kwargs)
 
     def process_step_and_checkpoint(saver: Saver, step: int, examples: int) -> tuple[bool, bool]:
-        # diffusion-pipe 每一步结束时调用：它先按 save_every_n_steps 保存 LoRA，这里接着保存训练状态。
-        # 返回的 checkpointed 为真时，训练结束处不会重复保存
         checkpointed, saved = process_step(saver, step, examples)
         if checkpoint_every_n_steps and step % checkpoint_every_n_steps == 0 and not checkpointed:
             saver.save_checkpoint(step, examples)
@@ -475,7 +501,8 @@ def main() -> None:
     # 脚本所在目录（loralake/train）里有 models.py、settings.py，会挡住 diffusion-pipe 的同名包
     sys.path[0] = str(pipe_dir)
     config = cast(TrainToml, tomllib.loads(Path(_argument("--config")).read_text(encoding="utf-8")))
-    seed = int(os.environ.get(SEED_ENV) or random.SystemRandom().randrange(MAX_SEED))
+    output_dir = Path(config["output_dir"])
+    seed = _choose_seed(output_dir)
 
     import numpy as np
     import torch
@@ -486,13 +513,13 @@ def main() -> None:
 
     options = config.get(CONFIG_TABLE, {})
     use_attention_backend(options.get(ATTENTION_BACKEND, FLASH_ATTENTION))
-    output_dir = Path(config["output_dir"])
     recorder = BatchRecorder(_image_names_by_tags(config))
     pause_seconds = float(options.get(PAUSE_AFTER_SAVE_SECONDS, 0))
     install(recorder, NanGuard(seed, output_dir / EVENTS_DIR, recorder),
             checkpoint_every_n_steps=int(options.get(CHECKPOINT_EVERY_N_STEPS, 0)) or None,
             pause=PreviewPause(output_dir / HOLD_FILE, pause_seconds) if pause_seconds else None,
-            max_steps=int(config.get("max_steps", 0)))
+            max_steps=int(config.get("max_steps", 0)),
+            seed=seed)
     train_script = pipe_dir / "train.py"
     sys.argv[0] = str(train_script)
     runpy.run_path(str(train_script), run_name="__main__")
