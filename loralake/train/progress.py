@@ -20,16 +20,16 @@ STATUS_WIDTH = 50
 SCAN_LABEL_WIDTH = STATUS_WIDTH - 12
 BAR_WIDTH = 28
 ASPECT_RATIO_TOLERANCE = 1e-3
-UNLABELLED_SCAN_BAR = "列出文件"
+UNLABELLED_SCAN_BAR = "scanning"
 
 
 class Phase(Enum):
-    LAUNCH = "启动"
-    SCAN = "扫描数据集"
-    ENCODE_IMAGES = "编码图片"
-    ENCODE_CAPTIONS = "编码 caption"
-    LOAD = "加载模型"
-    TRAIN = "训练"
+    LAUNCH = "launch"
+    SCAN = "scan"
+    ENCODE_IMAGES = "encode latents"
+    ENCODE_CAPTIONS = "encode text"
+    LOAD = "load model"
+    TRAIN = "train"
 
 
 ENCODING_PHASES = {Encoded.IMAGES: Phase.ENCODE_IMAGES, Encoded.CAPTIONS: Phase.ENCODE_CAPTIONS}
@@ -42,7 +42,7 @@ class RemainingColumn(ProgressColumn):
             return Text("")
         minutes, seconds = divmod(int(task.time_remaining), 60)
         hours, minutes = divmod(minutes, 60)
-        return Text(f"剩余 {hours}:{minutes:02d}:{seconds:02d}", style="progress.remaining")
+        return Text(f"eta {hours}:{minutes:02d}:{seconds:02d}", style="progress.remaining")
 
 
 @dataclass
@@ -138,10 +138,10 @@ class TrainingProgress:
             self._finish(self.current)
 
     def _steps_text(self, done: int) -> str:
-        return f"{done:,}/{self.total_steps:,} 步"
+        return f"{done:,}/{self.total_steps:,}"
 
     def _images_text(self, done: int) -> str:
-        return f"{done:,}/{self.images:,} 张" if self.images else ""
+        return f"{done:,}/{self.images:,}" if self.images else ""
 
     def handle(self, event: LogEvent | None) -> None:
         match event:
@@ -152,11 +152,10 @@ class TrainingProgress:
                 self.grad_norm = grad_norm
                 self.step_size_estimate = step_size_estimate
             case PausedForPreviews():
-                self._note_while_training("出预览图，训练暂停中")
+                self._note_while_training("paused for previews")
             case UpdateSkipped():
                 self.skipped_updates += 1
             case DatasetLoading():
-                # 第一次出现是扫描数据集；编码完 latent 之后 diffusion-pipe 会再读一遍缓存，那时已经在准备训练
                 images_encoded = Phase.ENCODE_IMAGES in self.done or self.current == Phase.ENCODE_IMAGES
                 self._start(Phase.LOAD if images_encoded else Phase.SCAN)
             case EncodingStarted(encoded):
@@ -167,9 +166,9 @@ class TrainingProgress:
                 entries_of_each_image = self.captions_of_each_image if self.current == Phase.ENCODE_CAPTIONS else 1
                 self._on_bucket_fraction(min(length / (self.bucket.planned_images * entries_of_each_image), 1.0))
             case SavingLora(directory):
-                self._note_while_training(f"保存 LoRA {directory}")
+                self._note_while_training(f"saving lora {directory}")
             case SavingState(directory):
-                self._note_while_training(f"保存训练状态 {directory}")
+                self._note_while_training(f"saving state {directory}")
             case TqdmBar():
                 self._on_tqdm(event)
             case StatusText(text) if self.current in PHASES_SHOWING_LOG_TEXT:
@@ -184,8 +183,8 @@ class TrainingProgress:
             if self.bucket is not None:
                 self.images_in_finished_buckets += self.bucket.planned_images
             self.bucket = _EncodingBucketProgress(aspect_ratio, self._planned_images_with(aspect_ratio))
-        size = f"（{width}×{height}）" if width and height else ""
-        self._show_encoded_images(status=f"宽高比 {aspect_ratio:g}{size}")
+        size = f" ({width}x{height})" if width and height else ""
+        self._show_encoded_images(status=f"ar {aspect_ratio:g}{size}")
 
     def _planned_images_with(self, aspect_ratio: float) -> int:
         return next((count for planned_ratio, count in self.planned_images_by_ratio.items()
@@ -222,16 +221,16 @@ class TrainingProgress:
     def _training_status(self) -> str:
         parts = []
         if self.epoch is not None:
-            parts.append(f"epoch {self.epoch}")
+            parts.append(f"ep {self.epoch}")
         averaged_steps = self.visual.averaged_steps(len(self.stats))
         if (loss := self.stats.recent_mean(LOSS, averaged_steps)) is not None:
-            parts.append(f"近 {averaged_steps:,} 步 loss {loss:.4f}")
+            parts.append(f"loss({averaged_steps:,}) {loss:.4f}")
         if self.grad_norm:
-            parts.append(f"梯度 {self.grad_norm}")
+            parts.append(f"grad {self.grad_norm}")
         if self.step_size_estimate:
             parts.append(f"d {self.step_size_estimate}")
         if self.skipped_updates:
-            parts.append(f"NaN 跳过 {self.skipped_updates:,} 步")
+            parts.append(f"nan-skip {self.skipped_updates:,}")
         return " · ".join(parts)
 
     def _note_while_training(self, note: str) -> None:

@@ -14,8 +14,13 @@
   <div class="search" id="searchBox">
     <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.4"><circle cx="11" cy="11" r="7"/><path d="m20 20-4-4"/></svg>
     <input id="search" placeholder="tag  -tag" autocomplete="off" spellcheck="false">
-    <kbd>/</kbd><button id="pin" hidden>设为条件</button>
+    <kbd>/</kbd><button id="toRule" hidden>作为规则</button>
     <ul class="suggest"></ul>
+  </div>
+  <div class="history-ctl">
+    <button class="icon-btn" id="undoBtn" title="撤销 (Ctrl+Z)" disabled>↩</button>
+    <button class="icon-btn" id="redoBtn" title="重做 (Ctrl+Shift+Z)" disabled>↪</button>
+    <button class="btn drawer-btn" id="drawerBtn" title="查看与执行 CLI 指令">指令 <b id="actionCount">0</b></button>
   </div>
   <input type="range" id="size" min="100" max="360" step="10" title="缩略图大小">
 </header>
@@ -25,16 +30,18 @@
   <span class="grow"></span>
   <div class="seg" id="filtersApart"></div>
 </div>
-<div class="conditions" id="conditions" hidden></div>
+<div class="action-bar" id="actionBar" hidden></div>
+<div class="actions-drawer" id="actionsDrawer" hidden></div>
 <div class="body">
   <main id="main" tabindex="-1"></main>
   <aside id="panel"></aside>
 </div>
 <div id="viewer" hidden>
   <div class="bar"><span class="pos"></span><a target="_blank" rel="noreferrer"></a><span class="dims"></span>
-    <span class="v-quality"></span><span class="note"></span><span class="flag"></span><span class="grow"></span>
+    <span class="v-quality"></span><button class="vq-act" id="viewerMaskBtn" title="切换白底 Mask 叠加 (M)">Mask</button>
+    <span class="note"></span><span class="flag"></span><span class="grow"></span>
     <button class="close" title="Esc">✕</button></div>
-  <div class="stage"><img alt=""></div>
+  <div class="stage"><div class="stage-frame"><img class="photo" alt=""><img class="mask-overlay" alt="" hidden></div></div>
   <button class="nav prev" title="←">‹</button><button class="nav next" title="→">›</button>
 </div>
 <div id="toast" hidden></div>

@@ -13,7 +13,7 @@ from safetensors.torch import load_file
 from torch import Tensor, nn
 from torch.nn import functional
 
-from .fingerprint import open_on_white
+from ..fingerprint import open_on_white
 
 INPUT_SIDE = 1024
 PATCH_SIDE = 64

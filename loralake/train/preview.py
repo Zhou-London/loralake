@@ -1,5 +1,6 @@
 import importlib.util
 import json
+import re
 import subprocess
 import sys
 import threading
@@ -9,7 +10,7 @@ from pathlib import Path
 
 from ..core.background import BackgroundQueue
 from ..core.buckets import BucketPlan, bucket_size
-from ..core.console import console
+from ..core.console import info, warn
 from ..core.errors import LoralakeError
 from ..core.images import ImageSize
 from . import diffpipe, sample
@@ -31,8 +32,8 @@ class PreviewError(LoralakeError):
 
 
 @dataclass(frozen=True)
-class RenderLora:
-    lora: Path
+class RenderPreview:
+    lora: Path | None
     label: str
 
 
@@ -43,23 +44,92 @@ class ReleaseTraining:
 
 def ensure_installed() -> None:
     if not (COMFYUI_DIR / "comfy").is_dir():
-        raise PreviewError(f"找不到 diffusion-pipe 自带的 ComfyUI（{COMFYUI_DIR}），请运行 ./install.sh")
+        raise PreviewError(f"ComfyUI submodule not found at {COMFYUI_DIR}", hint="run ./install.sh")
     if importlib.util.find_spec("torchsde") is None:
-        raise PreviewError("出预览图需要 torchsde（ComfyUI 的采样器要用），请重新运行 ./install.sh；"
-                           "不需要预览图时把预设里的 sample_count 设为 0")
+        raise PreviewError(
+            "preview rendering requires torchsde",
+            hint="run ./install.sh, or set train.sample_count: 0 to disable previews",
+        )
 
 
 def preview_size(buckets: BucketPlan) -> ImageSize:
     return bucket_size(buckets.most_common_aspect_ratio, max(buckets.resolutions))
 
 
+_EXPLICIT_WEIGHT_SUFFIX = re.compile(r":[+-]?\d+(?:\.\d+)?\s*$")
+
+
+def _is_comfy_weight_group(
+    prompt: str,
+    open_idx: int,
+    close_idx: int,
+    matched_pair_set: set[tuple[int, int]],
+) -> bool:
+    inner = prompt[open_idx + 1:close_idx]
+    has_numeric_weight = _EXPLICIT_WEIGHT_SUFFIX.search(inner) is not None
+    is_nested_emphasis = (
+        (open_idx + 1, close_idx - 1) in matched_pair_set
+        or (open_idx - 1, close_idx + 1) in matched_pair_set
+    )
+    prev_comma = prompt.rfind(",", 0, open_idx)
+    next_comma = prompt.find(",", close_idx + 1)
+    before_in_segment = prompt[prev_comma + 1:open_idx]
+    after_in_segment = prompt[close_idx + 1:] if next_comma == -1 else prompt[close_idx + 1:next_comma]
+    is_standalone_segment = not before_in_segment.strip() and not after_in_segment.strip()
+    return has_numeric_weight or is_nested_emphasis or is_standalone_segment
+
+
+def escape_comfy_parentheses(prompt: str, *, allow_weights: bool = True) -> str:
+    if "(" not in prompt and ")" not in prompt:
+        return prompt
+    to_escape: set[int] = set()
+    open_stack: list[int] = []
+    matched_pairs: list[tuple[int, int]] = []
+    index = 0
+    while index < len(prompt):
+        char = prompt[index]
+        if char == "\\" and index + 1 < len(prompt) and prompt[index + 1] in "()":
+            index += 2
+            continue
+        if char == "(":
+            open_stack.append(index)
+        elif char == ")":
+            if open_stack:
+                matched_pairs.append((open_stack.pop(), index))
+            else:
+                to_escape.add(index)
+        index += 1
+    to_escape.update(open_stack)
+
+    if not allow_weights:
+        for open_idx, close_idx in matched_pairs:
+            to_escape.add(open_idx)
+            to_escape.add(close_idx)
+    else:
+        matched_pair_set = set(matched_pairs)
+        for open_idx, close_idx in matched_pairs:
+            if not _is_comfy_weight_group(prompt, open_idx, close_idx, matched_pair_set):
+                to_escape.add(open_idx)
+                to_escape.add(close_idx)
+
+    if not to_escape:
+        return prompt
+    return "".join(f"\\{char}" if i in to_escape else char for i, char in enumerate(prompt))
+
+
 def pick_prompts(settings: TrainSettings, captions: Sequence[str]) -> list[str]:
     count = settings.sample_count
     if settings.sample_prompts:
-        prompts = [settings.sample_prompts[i % len(settings.sample_prompts)] for i in range(count)]
+        prompts = [
+            escape_comfy_parentheses(settings.sample_prompts[i % len(settings.sample_prompts)], allow_weights=True)
+            for i in range(count)
+        ]
     else:
-        prompts = [captions[i * len(captions) // count] for i in range(count)]
-    shared = settings.sample_positive.strip().rstrip(",").rstrip()
+        prompts = [
+            escape_comfy_parentheses(captions[i * len(captions) // count], allow_weights=False)
+            for i in range(count)
+        ]
+    shared = escape_comfy_parentheses(settings.sample_positive.strip().rstrip(",").rstrip(), allow_weights=True)
     return [", ".join(part for part in (shared, prompt.strip()) if part) for prompt in prompts]
 
 
@@ -73,18 +143,18 @@ class Previewer:
         self.size = size
         self.prompts = list(prompts)
         self._on_rendered = on_rendered
-        self._tasks: BackgroundQueue[RenderLora | ReleaseTraining] = BackgroundQueue("preview", self._perform)
+        self._tasks: BackgroundQueue[RenderPreview | ReleaseTraining] = BackgroundQueue("preview", self._perform)
         self._lock = threading.Lock()
         self._sample_process: SampleProcess | None = None
         self._stopped = False
 
-    def request(self, lora: Path, label: str) -> None:
-        self._enqueue(RenderLora(lora, label))
+    def request(self, lora: Path | None, label: str) -> None:
+        self._enqueue(RenderPreview(lora, label))
 
     def release_training_after_queued_previews(self) -> None:
         self._enqueue(ReleaseTraining())
 
-    def _enqueue(self, task: RenderLora | ReleaseTraining) -> None:
+    def _enqueue(self, task: RenderPreview | ReleaseTraining) -> None:
         with self._lock:
             if not self._stopped:
                 self._tasks.put(task)
@@ -115,22 +185,23 @@ class Previewer:
     def _release_training(self) -> None:
         self.layout.preview_hold.unlink(missing_ok=True)
 
-    def _perform(self, task: RenderLora | ReleaseTraining) -> None:
+    def _perform(self, task: RenderPreview | ReleaseTraining) -> None:
         if isinstance(task, ReleaseTraining):
             self._release_training()
             return
         try:
             self._render(task.lora, task.label)
-        except Exception as e:  # 后台线程里出错不能打断训练
-            console.print(f"[yellow]{task.label}的预览图没有出成功：{e}")
+        except Exception as e:
+            warn(f"preview render ({task.label}) failed: {e}")
 
-    def _job(self, lora: Path) -> sample.SampleJob:
+    def _job(self, lora: Path | None) -> sample.SampleJob:
         width, height = self.size
         return {
-            "lora": str(lora.resolve()),
+            "lora": None if lora is None else str(lora.resolve()),
             "width": width, "height": height,
             "steps": self.settings.sample_steps, "cfg": self.settings.sample_cfg,
-            "sampler": SAMPLER, "scheduler": SCHEDULER, "negative": self.settings.sample_negative,
+            "sampler": SAMPLER, "scheduler": SCHEDULER,
+            "negative": escape_comfy_parentheses(self.settings.sample_negative, allow_weights=True),
             "images": [{"prompt": prompt, "seed": seed, "file": str(self.layout.sample_image(lora, number))}
                        for number, (prompt, seed) in enumerate(zip(self.prompts, self.settings.preview_seeds), 1)],
         }
@@ -167,7 +238,7 @@ class Previewer:
             pass
         return False
 
-    def _render(self, lora: Path, label: str) -> None:
+    def _render(self, lora: Path | None, label: str) -> None:
         self.layout.samples.mkdir(exist_ok=True)
         self.layout.sample_job.write_text(json.dumps(self._job(lora), ensure_ascii=False, indent=2),
                                           encoding="utf-8")
@@ -181,8 +252,8 @@ class Previewer:
         if self._stopped:
             return
         if not succeeded:
-            console.print(f"[yellow]{label}的预览图没有出成功，不影响训练。日志: {self.layout.sample_log}")
+            warn(f"preview render ({label}) failed (training unaffected; log: {self.layout.sample_log})")
             return
-        console.print(f"[dim]已出{label}的预览图 → {self.layout.samples}")
+        info(f"rendered previews ({label}) -> {self.layout.samples}")
         if self._on_rendered is not None:
-            self._on_rendered(f"{label}的预览图")
+            self._on_rendered(f"{label} previews")

@@ -1,6 +1,6 @@
-import {configureBuckets} from "../actions.js";
+import {configureBuckets} from "../act.js";
 import {el, emptyView} from "../dom.js";
-import {DATA, S, isExcluded, isKept} from "../state.js";
+import {DATA, S, isKept} from "../store.js";
 import {matches, parseQuery} from "../tags.js";
 import {tile} from "../tiles.js";
 
@@ -10,7 +10,6 @@ const SHAPE_SIZE = 16;
 const MAX_BUCKETS_LIMIT = 16;
 
 const keptCount = () => DATA.images.filter(isKept).length;
-const candidates = () => DATA.images.filter(image => !isExcluded(image));
 
 function asFraction(ratio) {
   for (let height = 1; height <= LARGEST_DENOMINATOR; height++) {
@@ -27,12 +26,13 @@ function shape(ratio) {
 }
 
 // 每个分辨率下的同一个桶各自截到 batch 的整数倍，零头都是这么多
-const cutOffIn = images => images * DATA.buckets.uses % DATA.buckets.batch;
+const cutOffIn = count => count * DATA.buckets.uses % DATA.buckets.batch;
 const usesInAnEpoch = () => DATA.buckets.uses * DATA.buckets.resolutions;
 
 function fewestToChange(kept, direction) {
-  for (let images = 1; images <= DATA.buckets.batch; images++)
-    if (kept + direction * images >= 0 && !cutOffIn(kept + direction * images)) return images;
+  for (let delta = 1; delta <= DATA.buckets.batch; delta++) {
+    if (kept + direction * delta >= 0 && !cutOffIn(kept + direction * delta)) return delta;
+  }
   return null;
 }
 
@@ -100,7 +100,7 @@ export default {
   },
 
   filters() {
-    return [["kept", "参与训练", keptCount()], ["all", "连同丢弃的", candidates().length]];
+    return [["kept", "参与训练", keptCount()], ["all", "连同已排除", DATA.images.length]];
   },
 
   tools() {
@@ -136,10 +136,10 @@ export default {
 
   render(main) {
     const terms = parseQuery(S.query);
-    const showsDropped = this.filter === "all";
+    const showsAll = this.filter === "all";
     const sections = DATA.buckets.ratios.map((ratio, index) => {
-      const members = candidates().filter(image => DATA.buckets.of[image.key] === index);
-      const shown = members.filter(image => (showsDropped || isKept(image)) && matches(image, terms));
+      const members = DATA.images.filter(image => DATA.buckets.of[image.key] === index);
+      const shown = members.filter(image => (showsAll || isKept(image)) && matches(image, terms));
       return {section: bucketSection(ratio, index, DATA.buckets.sizes[index], members, shown), shown};
     });
     main.replaceChildren(...(sections.length ? [summary(), ...sections.map(({section}) => section)]

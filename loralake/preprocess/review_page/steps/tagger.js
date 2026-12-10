@@ -1,7 +1,7 @@
-import {setRejected} from "../actions.js";
+import {addTags, removeTags} from "../act.js";
 import {el, emptyView} from "../dom.js";
-import {move} from "../selection.js";
-import {DATA, S, emit, images, isKept, selectedInOrder} from "../state.js";
+import {move} from "../selector.js";
+import {DATA, S, emit, images, isKept, selectedInOrder} from "../store.js";
 import {addedTags, human, isRejected, matches, parseQuery, percent, rejectedTags, suggestedTags} from "../tags.js";
 import {makeTagList} from "../taglist.js";
 import {tile} from "../tiles.js";
@@ -10,13 +10,14 @@ const keptImages = () => DATA.images.filter(isKept);
 
 function tagStats() {
   const stats = new Map();
-  for (const image of keptImages())
+  for (const image of keptImages()) {
     for (const tag of suggestedTags(image)) {
       const entry = stats.get(tag) ?? {suggested: 0, rejected: 0};
       entry.suggested++;
       if (isRejected(image, tag)) entry.rejected++;
       stats.set(tag, entry);
     }
+  }
   return [...stats.entries()].sort((a, b) => b[1].suggested - a[1].suggested || a[0].localeCompare(b[0]));
 }
 
@@ -55,9 +56,10 @@ function notPredictedNote() {
   return missing ? el("div", {class: "note"}, `${missing} 张还没预测，重新运行 llk --review 会补上`) : null;
 }
 
-function toggleRejected(keys) {
+function toggleTagOnKeys(keys) {
   const tag = step.tag;
-  setRejected(keys, [tag], keys.some(key => !isRejected(images.get(key), tag)));
+  const shouldReject = keys.some(key => !isRejected(images.get(key), tag));
+  return shouldReject ? removeTags(keys, [tag]) : addTags(keys, [tag], "general");
 }
 
 const step = {
@@ -83,15 +85,15 @@ const step = {
     if (!this.tag) return [];
     const shown = () => [...S.visible];
     return [
-      el("button", {class: "btn", onclick: () => setRejected(shown(), [this.tag], true)}, "这些都不要"),
-      el("button", {class: "btn", onclick: () => setRejected(shown(), [this.tag], false)}, "这些都补上"),
+      el("button", {class: "btn", onclick: () => removeTags(shown(), [this.tag])}, "这些都不要"),
+      el("button", {class: "btn", onclick: () => addTags(shown(), [this.tag], "general")}, "这些都补上"),
     ];
   },
 
   panelAction(keys) {
     if (!this.tag) return null;
     const allRejected = keys.every(key => isRejected(images.get(key), this.tag));
-    return el("button", {class: "btn", onclick: () => toggleRejected(keys)}, allRejected ? "还是补上" : "不要这个 tag",
+    return el("button", {class: "btn", onclick: () => toggleTagOnKeys(keys)}, allRejected ? "还是补上" : "不要这个 tag",
               el("kbd", {}, "X"));
   },
 
@@ -120,14 +122,14 @@ const step = {
 
   onCornerButton(keys) {
     if (!this.tag) return false;
-    toggleRejected(keys);
+    toggleTagOnKeys(keys);
     return true;
   },
 
   onKey(event) {
     const keys = selectedInOrder();
     if (event.key.toLowerCase() !== "x" || !this.tag || !keys.length) return false;
-    toggleRejected(keys);
+    toggleTagOnKeys(keys);
     if (keys.length === 1) move(1, false);
     return true;
   },

@@ -26,6 +26,7 @@ LORA_STRENGTH = 1.0
 READY = "ready"
 DONE = "done"
 FAILED = "failed"
+BASE_MODEL_LABEL = "base model"
 
 
 class SampleImage(TypedDict):
@@ -35,7 +36,7 @@ class SampleImage(TypedDict):
 
 
 class SampleJob(TypedDict):
-    lora: str
+    lora: str | None
     width: int
     height: int
     steps: int
@@ -71,8 +72,12 @@ def main() -> None:
         report.flush()
 
     def render(job: SampleJob) -> None:
-        lora = comfy.utils.load_torch_file(job["lora"], safe_load=True)
-        patched_model, patched_clip = comfy.sd.load_lora_for_models(model, clip, lora, LORA_STRENGTH, LORA_STRENGTH)
+        lora_path = job["lora"]
+        if lora_path is None:
+            patched_model, patched_clip = model, clip
+        else:
+            lora = comfy.utils.load_torch_file(lora_path, safe_load=True)
+            patched_model, patched_clip = comfy.sd.load_lora_for_models(model, clip, lora, LORA_STRENGTH, LORA_STRENGTH)
         negative = patched_clip.encode_from_tokens_scheduled(patched_clip.tokenize(job["negative"]))
         for image in job["images"]:
             positive = patched_clip.encode_from_tokens_scheduled(patched_clip.tokenize(image["prompt"]))
@@ -96,7 +101,7 @@ def main() -> None:
         comfy.model_management.soft_empty_cache()
         if torch.cuda.is_available():
             free, total = torch.cuda.mem_get_info()
-            log(f"模型退回内存，显卡空着 {free / 2**30:.1f} / {total / 2**30:.1f} GB")
+            log(f"models offloaded to CPU ({free / 2**30:.1f} / {total / 2**30:.1f} GB VRAM free)")
 
     # ComfyUI 执行节点时就是在 inference_mode 里，Anima 的模型代码也靠它区分推理和训练
     with torch.inference_mode():
@@ -105,7 +110,7 @@ def main() -> None:
         clip = comfy.sd.load_clip(ckpt_paths=[qwen3_path])
         vae_weights, vae_metadata = comfy.utils.load_torch_file(vae_path, return_metadata=True)
         vae = comfy.sd.VAE(sd=vae_weights, metadata=vae_metadata)
-        log(f"模型加载好了，用时 {time.monotonic() - started:.1f} 秒")
+        log(f"models loaded in {time.monotonic() - started:.1f}s")
         say(READY)
 
         for line in iter(sys.stdin.readline, ""):
@@ -115,7 +120,8 @@ def main() -> None:
             try:
                 job: SampleJob = json.loads(Path(job_file).read_text(encoding="utf-8"))
                 render(job)
-                log(f"{Path(job['lora']).name}: {len(job['images'])} 张图，用时 {time.monotonic() - started:.1f} 秒")
+                subject = Path(job["lora"]).name if job["lora"] is not None else BASE_MODEL_LABEL
+                log(f"{subject}: rendered {len(job['images'])} image(s) in {time.monotonic() - started:.1f}s")
                 result = DONE
             except Exception:  # 一次出图失败（比如显存不够）不让进程退出，下一个 LoRA 还能接着出
                 traceback.print_exc()

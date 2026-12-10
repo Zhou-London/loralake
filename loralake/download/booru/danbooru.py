@@ -101,7 +101,7 @@ class Danbooru(Booru):
         data = await self._get("counts/posts.json", {"tags": tags}, CountsJson)
         counts = data.get("counts")
         if not isinstance(counts, dict) or "posts" not in counts:
-            raise BooruError(f"{self.name} 没有返回 \"{tags}\" 的帖子数 (统计超时或查询无效)，请稍后重试")
+            raise BooruError(f"{self.name} returned no post count for \"{tags}\" (timeout or invalid query)")
         return int(counts["posts"] or 0)
 
     async def tag_query_limit(self) -> int:

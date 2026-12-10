@@ -120,7 +120,7 @@ class Mirror:
             )
             location = response.headers.get("location")
             if response.status_code not in REDIRECT_STATUS or not location:
-                raise MirrorError(f"镜像分片 {shard:04d} 地址获取失败: HTTP {response.status_code}")
+                raise MirrorError(f"failed to resolve mirror shard {shard:04d}: HTTP {response.status_code}")
             self._signed_urls[shard] = SignedUrl(str(location), time.monotonic())
             return str(location)
 
@@ -132,15 +132,15 @@ def _auth_headers(token: str) -> dict[str, str]:
 async def _verify_access(client: httpx.AsyncClient, headers: dict[str, str]) -> None:
     response = await request(client, "HEAD", _resolve_url(REPO, "README.md"), headers=headers)
     if response.status_code in ACCESS_DENIED_STATUS:
-        raise MirrorError(f"无法访问 {REPO} (HTTP {response.status_code})，请检查 HF token 并确认已在数据集页面同意访问条款")
+        raise MirrorError(f"access denied for {REPO} (HTTP {response.status_code}); check HF_API_KEY and dataset terms")
     if response.status_code >= httpx.codes.BAD_REQUEST:
-        raise MirrorError(f"无法访问 {REPO} (HTTP {response.status_code})")
+        raise MirrorError(f"cannot access {REPO} (HTTP {response.status_code})")
 
 
 async def _download_index(client: httpx.AsyncClient, headers: dict[str, str], index_dir: Path) -> None:
     response = await request(client, "GET", _resolve_url(INDEX_REPO, INDEX_FILE), headers=headers)
     if response.status_code != httpx.codes.OK:
-        raise MirrorError(f"镜像索引下载失败: HTTP {response.status_code}")
+        raise MirrorError(f"failed to download mirror index: HTTP {response.status_code}")
     index_dir.mkdir(parents=True, exist_ok=True)
     parquet = index_dir / INDEX_FILE
     parquet.write_bytes(response.content)

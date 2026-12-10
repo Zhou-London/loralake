@@ -1,32 +1,24 @@
 preprocess:
   trigger: ""
-  include_images: []
-  exclude_images:
-    - ai-generated
-    - ai-assisted
-    - lowres
-    - jpeg_artifacts
-    - bad_anatomy
-    - bad_hands
-    - bad_feet
-    - bad_proportions
-    - bad_perspective
-  min_size: 512
   add_missing_tags: true
   include_quality: true
 
   quality_thresholds: [0.71, 0.45, 0.27]
   quality_tags:
     - [very aesthetic, masterpiece, best quality]
-    - [aesthetic, masterpiece, best quality]
-    - [displeasing]
-    - [very displeasing]
+    - [aesthetic, good quality]
+    - [displeasing, low quality]
+    - [very displeasing, worst quality, low quality]
 
-  remove_tags: ["absurdres", "highres", "novel illustration", "official art", "textless cover page"]
   prefix_tags: []
   include_rating: false
   include_year: false
   include_artist: false
+
+  actions:
+    - exclude --tag-any ai-generated,ai-assisted,lowres,jpeg_artifacts,bad_anatomy,bad_hands,bad_feet,bad_proportions,bad_perspective
+    - exclude --smaller-than 512
+    - remove-tag absurdres,highres,novel_illustration,official_art,textless_cover_page
 
 train:
   max_steps: 4000
@@ -35,8 +27,8 @@ train:
   save_every_n_steps: 200
   warmup_steps: 100
 
-  # false (>80G VRAM) | true (full recompute) | selective (save matmuls & SDPA, recompute elementwise/MLP GELU)
-  activation_checkpointing: selective
+  # false (>80G) | true (full recompute) | selective (all heavy ops, 48G+) | selective:1..6 (top-N highest-value ops)
+  activation_checkpointing: true
   activation_checkpoint_interval: 1
 
   uncond_fraction: 0.1
@@ -56,6 +48,7 @@ train:
     cache_shuffle_num: 4
     shuffle_tags: true
     tag_dropout: 0.05
+    white_bg_loss_weight: 0.25
     max_buckets: 9
 
     # 0 uses smart regularization; > 0 forces every bucket to have at least N images
@@ -78,7 +71,7 @@ train:
     # For Prodigy
     d_coef: 1
 
-    # Ignored by Prodigy
+    # Ignored when Prodigy
     lr: 4e-5
 
   model:
@@ -96,6 +89,8 @@ train:
   attention_backend: cudnn
 
   sample_count: 5
+  sample_start_step: 0
+  sample_baseline: true
   sample_prompts:
     [
       "1girl, elaina (majo no tabitabi), majo no tabitabi, :d, ahoge, animal, arabian clothes, architecture, awning, bare shoulders, blue eyes, blue flower, blue sky, cat, cloud, cover, dancer, day, flower, gold trim, hair between eyes, hair flower, hair ornament, hexagram, holding, holding unworn clothes, light particles, long hair, looking at viewer, middle eastern architecture, multicolored clothes, navel, open mouth, outdoors, palm tree, pond, scenery, sidelocks, sky, smile, solo, sparkle, standing, tree, veil, water, white hair, wrist cuffs, bracelet, jewelry, ankles, barefoot, purple sash, midriff, purple bikini, gems, curtains, arch, lamp",
@@ -108,12 +103,12 @@ train:
 
       "1girl, elaina (majo no tabitabi), majo no tabitabi, ahoge, beach, bikini, black choker, blue eyes, choker, cloud, cowboy shot, frilled bikini, frilled thigh strap, frills, grey hair, halterneck, long hair, long sleeves, looking at viewer, looking back, off shoulder, outdoors, palm tree, purple eyes, sidelocks, solo, standing, sunset, swimsuit, swimsuit cover-up, thigh strap, tree, wading, water, wet, wet clothes, wet hair, white hair, witch, bare shoulders, parted lips, see-through clothes, breasts, from side, sky, white bikini, small breasts",
     ]
-  sample_positive: "very aesthetic, aesthetic, masterpiece, best quality,"
-  sample_negative: "displeasing, worst quality, low quality, score_1, score_2, score_3, artist name, blurry, jpeg artifacts, chromatic aberration"
+  sample_positive: "very aesthetic, masterpiece, best quality"
+  sample_negative: "very displeasing, displeasing, worst quality, low quality, score_1, score_2, score_3, artist name, blurry, jpeg artifacts, chromatic aberration"
   sample_seeds: [1, 1, 1, 1, 1]
   sample_steps: 30
   sample_cfg: 5
-  sample_preload: true
+  sample_preload: false
   sample_pause: true
   auto_upload: true
 

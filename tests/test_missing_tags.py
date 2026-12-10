@@ -13,26 +13,34 @@ from PIL import Image
 
 from loralake.core.config import Config
 from loralake.core.dataset import METADATA_FILE, Record, available_records
+from loralake.core.images import has_transparency, to_rgb_or_rgba
 from loralake.core.net import RemoteFile, RequestError, download_verified
 from loralake.download.booru import Danbooru
-from loralake.preprocess.anima import AnimaCaptionOptions, anima_caption
-from loralake.preprocess.curation import Curation, SelectOptions
-from loralake.preprocess.missing_tags import (
-    MissingTags,
-    predicted_names_not_checked_yet,
-    record_current_names,
-    suggested_tags,
-)
-from loralake.preprocess.selection import select_and_dedup
-from loralake.preprocess.tagger import (
+from loralake.preprocess.passes.tagger import (
     MODEL_FILES,
     TAG_LIST_FILE,
     TagPredictions,
     TaggerError,
+    TaggerPass,
     images_without_prediction,
     model_dir,
     model_files_to_download,
     predict_new_images,
+    predicted_names_not_checked_yet,
+    record_current_names,
+    suggested_tags,
+)
+from loralake.preprocess.pipeline import DatasetState, run_passes
+from loralake.preprocess.review import ReviewSession
+from loralake.preprocess.state import BucketOptions, Curation, SelectOptions
+from loralake.preprocess.strategies.anima import (
+    AnimaCaptionOptions,
+    anima_compile_passes,
+    anima_signal_passes,
+    compile_anima_record,
+    materialize_anima_view,
+    run_anima_curation,
+    select_and_dedup,
 )
 from loralake.preprocess.tags import TAGGER_CATEGORY
 
@@ -66,6 +74,13 @@ def _predicted(dataset_dir: Path, confidences_of_post: dict[int, dict[str, float
     predictions.save(dataset_dir)
 
 
+def _after_tagger(dataset_dir: Path) -> DatasetState:
+    initial = DatasetState.from_records(
+        dataset_dir, available_records(dataset_dir), Curation.load(dataset_dir), SelectOptions(dedup=False),
+    )
+    return run_passes(initial, (TaggerPass(),))
+
+
 def test_confident_predictions_that_are_not_tagged_yet_are_missing_tags() -> None:
     record = _record(general=["1girl", "smile"], character=["hatsune_miku"])
     predicted = {"smile": 0.99, "hat": 0.6, "blush": 0.9, "hatsune_miku": 0.95, "tail": 0.49}
@@ -90,11 +105,6 @@ def test_renamed_tags_are_added_under_their_current_name() -> None:
     assert list(suggested_tags(record, predicted, current_names)) == ["holding_unworn_shoes", "hat"]
 
 
-def _tags_with_missing_ones_added(dataset_dir: Path) -> list[dict[str, list[str]]]:
-    missing_tags = MissingTags.of(dataset_dir, Curation.load(dataset_dir))
-    return [missing_tags.added_to(record).tags for record in available_records(dataset_dir)]
-
-
 def test_the_most_confident_suggestion_comes_first() -> None:
     assert suggested_tags(_record(general=["1girl"]), {"hat": 0.6, "blush": 0.9}, {}) == {"blush": 0.9, "hat": 0.6}
 
@@ -102,59 +112,44 @@ def test_the_most_confident_suggestion_comes_first() -> None:
 def test_missing_tags_are_kept_apart_from_the_tags_of_the_post(tmp_path: Path) -> None:
     dataset_dir = _dataset(tmp_path, {1: ["1girl"], 2: ["1girl"], 3: ["1girl", "hat"]})
     _predicted(dataset_dir, {1: {"hat": 0.9}, 3: {"hat": 0.9}})
-    assert _tags_with_missing_ones_added(dataset_dir) == [
+    state = _after_tagger(dataset_dir)
+    assert [record.tags for record in state.records] == [
         {"general": ["1girl"], TAGGER_CATEGORY: ["hat"]}, {"general": ["1girl"]}, {"general": ["1girl", "hat"]}]
-    missing_tags = MissingTags.of(dataset_dir, Curation())
-    assert [missing_tags.suggested_for(record) for record in available_records(dataset_dir)] == [
-        {"hat": 0.9}, None, {}]
+    assert state.suggested_tags.get("danbooru_1") == {"hat": 0.9}
+    assert "danbooru_2" in state.missing_tagger_keys
+    assert state.suggested_tags.get("danbooru_3") == {}
 
 
 def test_predictions_of_an_image_that_changed_are_not_used(tmp_path: Path) -> None:
     dataset_dir = _dataset(tmp_path, {1: ["1girl"]})
     _predicted(dataset_dir, {1: {"hat": 0.9}})
     Image.new("RGB", (65, 96)).save(dataset_dir / "danbooru_1.png")
-    assert _tags_with_missing_ones_added(dataset_dir) == [{"general": ["1girl"]}]
-    [record] = available_records(dataset_dir)
-    assert not MissingTags.of(dataset_dir, Curation()).has_prediction_for(record)
+    state = _after_tagger(dataset_dir)
+    assert [record.tags for record in state.records] == [{"general": ["1girl"]}]
+    assert state.missing_tagger_keys == frozenset({"danbooru_1"})
 
 
 def test_missing_tags_follow_the_general_tags_in_the_caption() -> None:
     record = _record(general=["1girl", "smile"], character=["hatsune_miku"], **{TAGGER_CATEGORY: ["hat", "blush"]})
-    assert anima_caption(record, AnimaCaptionOptions(remove_tags=frozenset({"blush"}))) == (
-        "1girl, hatsune miku, smile, hat")
+    sample = compile_anima_record(record, AnimaCaptionOptions(), blocked_tags=frozenset({"blush"}))
+    assert sample.caption_text == "1girl, hatsune miku, smile, hat"
 
 
-def test_rejected_suggestions_are_not_added_but_stay_suggested(tmp_path: Path) -> None:
+def test_removed_suggestions_are_not_added_but_stay_suggested(tmp_path: Path) -> None:
     dataset_dir = _dataset(tmp_path, {1: ["1girl"]})
     _predicted(dataset_dir, {1: {"hat": 0.9, "blush": 0.8}})
-    [record] = available_records(dataset_dir)
-    curation = Curation()
-    curation.reject_tags(record.key, ["hat"], rejected=True)
-    missing_tags = MissingTags.of(dataset_dir, curation)
-    assert missing_tags.added_to(record).tags == {"general": ["1girl"], TAGGER_CATEGORY: ["blush"]}
-    assert missing_tags.suggested_for(record) == {"hat": 0.9, "blush": 0.8}
-    curation.reject_tags(record.key, ["hat", "tail"], rejected=False)
-    assert curation == Curation()
-
-
-def test_tags_removed_or_added_by_hand_are_not_suggested(tmp_path: Path) -> None:
-    dataset_dir = _dataset(tmp_path, {1: ["1girl", "hat"]})
-    _predicted(dataset_dir, {1: {"hat": 0.9, "blush": 0.8, "smile": 0.7}})
-    [record] = available_records(dataset_dir)
-    curation = Curation()
-    curation.edit_tags(record, {"general": ["1girl", "smile"]})
-    missing_tags = MissingTags.of(dataset_dir, curation)
-    assert missing_tags.suggested_for(record) == {"blush": 0.8}
-    assert missing_tags.added_to(record).tags == {"general": ["1girl", "smile"], TAGGER_CATEGORY: ["blush"]}
+    curation = Curation(actions=["remove-tag hat --keys danbooru_1"])
+    state = run_anima_curation(dataset_dir, available_records(dataset_dir), SelectOptions(dedup=False), curation=curation)
+    assert state.records[0].tags == {"general": ["1girl"], TAGGER_CATEGORY: ["blush"]}
+    assert state.suggested_tags["danbooru_1"] == {"hat": 0.9, "blush": 0.8}
+    assert state.removed_tags_by_key["danbooru_1"] == frozenset({"hat"})
 
 
 def test_training_uses_the_missing_tags_unless_the_preset_turns_them_off(tmp_path: Path) -> None:
     dataset_dir = _dataset(tmp_path, {1: ["1girl"], 2: ["1girl"], 3: ["1girl"]})
     _predicted(dataset_dir, {1: {"hat": 0.9, "blush": 0.9}, 2: {"hat": 0.9}})
     records = available_records(dataset_dir)
-    curation = Curation()
-    curation.reject_tags("danbooru_1", ["hat"], rejected=True)
-    curation.save(dataset_dir)
+    Curation(actions=["remove-tag hat --keys danbooru_1"]).save(dataset_dir)
 
     selection = select_and_dedup(dataset_dir, records, SelectOptions(dedup=False))
     assert [record.tags.get(TAGGER_CATEGORY) for record in selection.records] == [["blush"], ["hat"], None]
@@ -172,7 +167,7 @@ def test_only_new_names_among_the_confident_predictions_need_checking(tmp_path: 
     assert predicted_names_not_checked_yet(dataset_dir, records) == ["blush", "china_dress", "pot"]
     record_current_names(dataset_dir, {"blush": "blush", "china_dress": "qipao", "pot": None})
     assert predicted_names_not_checked_yet(dataset_dir, records) == []
-    assert [tags.get(TAGGER_CATEGORY) for tags in _tags_with_missing_ones_added(dataset_dir)] == [["hat"], ["blush"]]
+    assert [record.tags.get(TAGGER_CATEGORY) for record in _after_tagger(dataset_dir).records] == [["hat"], ["blush"]]
 
 
 def test_danbooru_tells_which_tags_were_renamed_or_retired(tmp_path: Path) -> None:
@@ -200,7 +195,7 @@ def test_danbooru_tells_which_tags_were_renamed_or_retired(tmp_path: Path) -> No
 
 def _tagger_that_sees(probabilities: npt.NDArray[np.float32], monkeypatch: pytest.MonkeyPatch,
                       cache_dir: Path) -> list[list[Path]]:
-    tagger_model = pytest.importorskip("loralake.preprocess.tagger_model")
+    tagger_model = pytest.importorskip("loralake.preprocess.passes.tagger_model")
     calls: list[list[Path]] = []
 
     def tag_probabilities(paths: list[Path], weights: Path) -> Iterator[npt.NDArray[np.float32]]:
@@ -244,7 +239,7 @@ def test_images_predicted_before_memory_ran_out_are_not_predicted_again(
     dataset_dir = _dataset(tmp_path, {1: ["1girl"], 2: ["1girl"], 3: ["1girl"]})
     _tagger_that_sees(np.full((2, TAG_LIST_SIZE), 0.9, dtype=np.float32), monkeypatch, tmp_path / "cache")
     paths = {record.key: dataset_dir / record.file for record in available_records(dataset_dir)}
-    with pytest.raises(TaggerError, match="显存"):
+    with pytest.raises(TaggerError, match="out of VRAM"):
         predict_new_images(dataset_dir, paths, tmp_path / "cache", lambda done, total: None)
     assert images_without_prediction(dataset_dir, paths) == ["danbooru_3"]
 
@@ -283,7 +278,7 @@ def test_a_download_is_kept_only_when_its_checksum_matches(tmp_path: Path) -> No
     target = tmp_path / "models" / "model.bin"
     assert _downloaded(target, REMOTE) == [""]
     assert target.read_bytes() == CONTENT
-    with pytest.raises(RequestError, match="校验值"):
+    with pytest.raises(RequestError, match="checksum mismatch"):
         _downloaded(tmp_path / "other.bin", replace(REMOTE, sha256="0" * 64))
     assert list(tmp_path.glob("other.bin*")) == []
 
@@ -294,3 +289,59 @@ def test_an_interrupted_download_continues_where_it_stopped(tmp_path: Path) -> N
     assert _downloaded(target, REMOTE) == ["bytes=1000-"]
     assert target.read_bytes() == CONTENT
     assert not (tmp_path / "model.bin.part").exists()
+
+
+def test_transparent_cutouts_integrate_across_review_selection_and_view_while_respecting_rejection(
+        tmp_path: Path) -> None:
+    heterochromia = _record(general=["1girl", "blue_eyes", "yellow_eyes", "skirt", "pleated_skirt"])
+    assert list(suggested_tags(heterochromia, {"transparent_background": 0.95, "shirt": 0.9, "white_shirt": 0.8}, {})) == [
+        "shirt", "white_shirt"
+    ]
+
+    dataset_dir = tmp_path / "cutouts"
+    dataset_dir.mkdir()
+    cutout = np.zeros((64, 64, 4), dtype=np.uint8)
+    cutout[16:48, 16:48] = (120, 80, 200, 255)
+    Image.fromarray(cutout, mode="RGBA").save(dataset_dir / "danbooru_1.webp", "WEBP", quality=95)
+    opaque_rgba = Image.fromarray(np.full((64, 64, 4), (40, 90, 60, 255), dtype=np.uint8), mode="RGBA")
+    assert not has_transparency(opaque_rgba)
+    assert to_rgb_or_rgba(opaque_rgba).mode == "RGB"
+    opaque_rgba.save(dataset_dir / "danbooru_2.webp", "WEBP", quality=95)
+
+    with (dataset_dir / METADATA_FILE).open("w", encoding="utf-8") as metadata:
+        metadata.write(json.dumps({
+            "site": "danbooru", "id": 1, "file": "danbooru_1.webp", "width": 64, "height": 64,
+            "tags": {"general": ["1girl", "dress"]},
+        }) + "\n")
+        metadata.write(json.dumps({
+            "site": "danbooru", "id": 2, "file": "danbooru_2.webp", "width": 64, "height": 64,
+            "tags": {"general": ["1girl", "forest", "outdoors"]},
+        }) + "\n")
+
+    records = available_records(dataset_dir)
+    options = SelectOptions(dedup=False)
+    caption_options = AnimaCaptionOptions(include_rating=False, include_year=False, include_artist=False)
+    base_state = run_passes(
+        DatasetState.from_records(dataset_dir, records, Curation.load(dataset_dir), options),
+        anima_signal_passes(options, caption_options),
+    )
+    session = ReviewSession(
+        base_state, tmp_path / "thumbs", batch_size=2, uses_of_each_image=1, resolutions=(1024,),
+        compile_passes=anima_compile_passes(caption_options), default_buckets=BucketOptions(),
+    )
+    page_images = {img["key"]: img for img in session.page_data()["images"]}
+    assert page_images["danbooru_1"]["suggested"] == {"simple_background": 1.0, "white_background": 1.0}
+    assert page_images["danbooru_2"]["suggested"] is None
+
+    selected = select_and_dedup(
+        dataset_dir, records, SelectOptions(actions=("exclude --missing-tag white_background",), dedup=False),
+    )
+    assert [r.key for r in selected.records] == ["danbooru_1"]
+    assert selected.images_without_predicted_tags == 1
+
+    session.act({"command": "remove-tag white_background --keys danbooru_1"})
+    curated_state = run_anima_curation(dataset_dir, records, SelectOptions(dedup=False), caption_options)
+    view_dir = tmp_path / "view"
+    materialize_anima_view(dataset_dir, curated_state.kept_records, view_dir, caption_options, state=curated_state)
+    assert (view_dir / "danbooru_1.txt").read_text(encoding="utf-8") == "1girl, dress, simple background"
+    assert (view_dir / "danbooru_2.txt").read_text(encoding="utf-8") == "1girl, forest, outdoors"

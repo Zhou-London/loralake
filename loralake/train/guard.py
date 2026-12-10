@@ -50,6 +50,7 @@ SEED_ENV = "LORALAKE_SEED"
 CONFIG_TABLE: Final = "loralake"
 CHECKPOINT_EVERY_N_STEPS: Final = "checkpoint_every_n_steps"
 PAUSE_AFTER_SAVE_SECONDS: Final = "pause_after_save_seconds"
+SAMPLE_START_STEP: Final = "sample_start_step"
 ATTENTION_BACKEND: Final = "attention_backend"
 # attention_backend 的取值。flash 是 PyTorch 内置的 FlashAttention-2；fa4 是 flash-attn-4 包里的 FlashAttention-4，
 # 由 PyTorch 换到 flash 后端的位置上
@@ -84,6 +85,7 @@ MAX_SEED = 2**31
 class GuardOptions(TypedDict, total=False):
     checkpoint_every_n_steps: int
     pause_after_save_seconds: float
+    sample_start_step: int
     attention_backend: str
 
 
@@ -138,7 +140,7 @@ def _argument(flag: str) -> str:
             return args[i + 1]
         if arg.startswith(f"{flag}="):
             return arg.split("=", 1)[1]
-    raise SystemExit(f"{LOG_PREFIX} 缺少参数 {flag}")
+    raise SystemExit(f"{LOG_PREFIX} missing required argument: {flag}")
 
 
 def _tags(caption: str) -> frozenset[str]:
@@ -250,9 +252,13 @@ class BatchRecorder:
 
 
 class PreviewPause:
-    def __init__(self, hold_file: Path, timeout_seconds: float) -> None:
+    def __init__(self, hold_file: Path, timeout_seconds: float, sample_start_step: int = 0) -> None:
         self.hold_file = hold_file
         self.timeout_seconds = timeout_seconds
+        self.sample_start_step = sample_start_step
+
+    def should_pause(self, step: int, max_steps: int) -> bool:
+        return self.sample_start_step <= step < max_steps
 
     def hold_until_released(self, step: int) -> None:
         import gc
@@ -264,8 +270,8 @@ class PreviewPause:
         _say(f"paused step {step}")
         deadline = time.monotonic() + self.timeout_seconds
         while self.hold_file.exists():
-            if time.monotonic() > deadline:  # llk 没了或者出图卡住了，训练不能一直等下去
-                _say(f"等了 {self.timeout_seconds:g} 秒预览图还没出完，继续训练")
+            if time.monotonic() > deadline:
+                _say(f"preview wait timed out after {self.timeout_seconds:g}s; resuming training")
                 self.hold_file.unlink(missing_ok=True)
                 break
             time.sleep(HOLD_POLL_SECONDS)
@@ -320,7 +326,7 @@ class NanGuard:
                                info: BatchInfo) -> None:
         import torch
         self.updates_skipped_in_a_row += 1
-        _say(f"skipped step {step}（{len(nonfinite)}/{trainable_count} 个 LoRA 参数的梯度不是有限值，这一步不更新权重）")
+        _say(f"skipped step {step} ({len(nonfinite)}/{trainable_count} LoRA params had non-finite gradients)")
         report: NanReport = {
             "step": step,
             "epoch": self.recorder.current_epoch,
@@ -339,10 +345,10 @@ class NanGuard:
         try:
             self.events_dir.mkdir(parents=True, exist_ok=True)
             _write_json(self.events_dir / f"step{step:06d}-{int(time.time())}.json", report)
-        except OSError as e:  # 记录写不下来不能影响训练
-            _say(f"没能写下第 {step} 步的记录: {e!r}")
+        except OSError as e:
+            _say(f"failed to write nan event for step {step}: {e!r}")
         if self.updates_skipped_in_a_row >= MAX_UPDATES_SKIPPED_IN_A_ROW:
-            _say(f"连续 {MAX_UPDATES_SKIPPED_IN_A_ROW} 步的梯度都不是有限值，停止训练")
+            _say(f"stopping after {MAX_UPDATES_SKIPPED_IN_A_ROW} consecutive non-finite steps")
             sys.stdout.flush()
             sys.stderr.flush()
             os._exit(NAN_EXIT_CODE)
@@ -409,24 +415,23 @@ def _try_attention_backend(backend: str) -> None:
         output = torch.nn.functional.scaled_dot_product_attention(query, query, query)
         (gradient,) = torch.autograd.grad(output.float().sum(), query)
     if not torch.isfinite(gradient).all():
-        raise ValueError("试跑的梯度不是有限值")
+        raise ValueError("probe gradient is not finite")
 
 
 def use_attention_backend(backend: str) -> None:
     if backend not in ATTENTION_BACKENDS:
-        _say(f"不认识的 {ATTENTION_BACKEND} {backend!r}（可用: {', '.join(ATTENTION_BACKENDS)}）")
+        _say(f"unknown {ATTENTION_BACKEND} {backend!r} (valid: {', '.join(ATTENTION_BACKENDS)})")
         raise SystemExit(ATTENTION_BACKEND_EXIT_CODE)
     try:
         _prefer_attention_backend(backend)
-        # flash 是一直在用的后端，不试跑，启动过程和以前一样
         if backend != FLASH_ATTENTION:
             _try_attention_backend(backend)
-    except Exception as e:  # 后端来自别的包和显卡驱动，会抛什么不由这里决定
-        _say(f"注意力后端 {backend} 在这台机器上用不了: {e!r}")
-        _say(f"把预设里的 {ATTENTION_BACKEND} 改成 {FLASH_ATTENTION}，或者命令行加 --attention-backend {FLASH_ATTENTION}")
+    except Exception as e:
+        _say(f"attention backend {backend} unavailable: {e!r}")
+        _say(f"set {ATTENTION_BACKEND}: {FLASH_ATTENTION} in preset or pass --attention-backend {FLASH_ATTENTION}")
         sys.stdout.flush()
         raise SystemExit(ATTENTION_BACKEND_EXIT_CODE) from e
-    _say(f"注意力后端: {backend}")
+    _say(f"attention backend: {backend}")
 
 
 def install(recorder: BatchRecorder, nan_guard: NanGuard, checkpoint_every_n_steps: int | None,
@@ -492,7 +497,7 @@ def install(recorder: BatchRecorder, nan_guard: NanGuard, checkpoint_every_n_ste
             saver.save_checkpoint(step, examples)
             checkpointed = True
         # 最后一步不用停：训练进程马上就退出，最终的预览图在那之后出
-        if saved and pause is not None and step < max_steps:
+        if saved and pause is not None and pause.should_pause(step, max_steps):
             pause.hold_until_released(step)
         return checkpointed, saved
 
@@ -516,15 +521,16 @@ def main() -> None:
     random.seed(seed)
     np.random.seed(seed)
     torch.manual_seed(seed)
-    _say(f"seed {seed}（设置环境变量 {SEED_ENV}={seed} 可以复现）")
+    _say(f"seed {seed} (set {SEED_ENV}={seed} to reproduce)")
 
     options = config.get(CONFIG_TABLE, {})
     use_attention_backend(options.get(ATTENTION_BACKEND, FLASH_ATTENTION))
     recorder = BatchRecorder(_image_names_by_tags(config))
     pause_seconds = float(options.get(PAUSE_AFTER_SAVE_SECONDS, 0))
+    sample_start_step = int(options.get(SAMPLE_START_STEP, 0))
     install(recorder, NanGuard(seed, output_dir / EVENTS_DIR, recorder),
             checkpoint_every_n_steps=int(options.get(CHECKPOINT_EVERY_N_STEPS, 0)) or None,
-            pause=PreviewPause(output_dir / HOLD_FILE, pause_seconds) if pause_seconds else None,
+            pause=PreviewPause(output_dir / HOLD_FILE, pause_seconds, sample_start_step) if pause_seconds else None,
             max_steps=int(config.get("max_steps", 0)),
             seed=seed)
     train_script = pipe_dir / "train.py"

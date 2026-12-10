@@ -30,8 +30,10 @@ def _rewritten(layout: RunLayout, **changes: object) -> None:
 
 def test_a_run_is_read_back_with_the_settings_it_was_started_with(tmp_path: Path) -> None:
     preset = Preset(source=Path("/presets/default.yaml"))
-    preset = replace(preset, select=replace(preset.select, include_images=frozenset({"solo"}),
-                                           exclude_images=frozenset({"lowres"})),
+    preset = replace(preset, select=replace(preset.select, actions=(
+                         "exclude --missing-tag solo",
+                         "exclude --tag-any lowres",
+                     )),
                      caption=replace(preset.caption, trigger="mychar"),
                      train=replace(preset.train, adapter=AdapterSettings(rank=8), sample_prompts=("1girl, solo",),
                                    sample_seeds=(1, 2, 3, 4)))
@@ -41,6 +43,24 @@ def test_a_run_is_read_back_with_the_settings_it_was_started_with(tmp_path: Path
         Path("/datasets/miku"), 16, "anima-base.safetensors")
     assert recorded.same_buckets(BUCKETS)
     assert not recorded.same_buckets(replace(BUCKETS, images=(10, 7)))
+
+
+def test_legacy_manifest_selection_fields_translate_into_actions(tmp_path: Path) -> None:
+    layout = _written(tmp_path, Preset())
+    manifest = json.loads(layout.manifest.read_text(encoding="utf-8"))
+    del manifest["actions"]
+    manifest["include_images"] = ["solo"]
+    manifest["exclude_images"] = ["lowres"]
+    manifest["min_size"] = 512
+    manifest["caption"]["remove_tags"] = ["absurdres"]
+    layout.manifest.write_text(json.dumps(manifest), encoding="utf-8")
+    recorded = read_manifest(layout)
+    assert recorded.preset.select.actions == (
+        "exclude --tag-any lowres",
+        "exclude --missing-tag solo",
+        "exclude --smaller-than 512",
+        "remove-tag absurdres",
+    )
 
 
 def test_a_run_without_dedup_stays_without_dedup(tmp_path: Path) -> None:

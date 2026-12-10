@@ -31,23 +31,25 @@ def _newest_match(models_dir: Path | None, subdir: str, patterns: tuple[str, ...
         )
         if matches:
             return matches[-1]
-    raise ModelNotFoundError(f"找不到 {label}（在 {directory} 中查找 {', '.join(patterns)}），"
-                             f"可在 config 中用 {config_key}= 指定路径")
+    raise ModelNotFoundError(
+        f"{label} not found in {directory} (patterns: {', '.join(patterns)})",
+        hint=f"set {config_key}=<path> in config",
+    )
 
 
 def _configured(path: Path | None, label: str) -> Path | None:
     if path is not None and not path.is_file():
-        raise ModelNotFoundError(f"config 中指定的{label}不存在: {path}")
+        raise ModelNotFoundError(f"configured {label} not found: {path}")
     return path
 
 
 def locate_anima_models(config: Config) -> AnimaModels:
     models_dir = config.comfyui_models_dir
     return AnimaModels(
-        dit=_configured(config.anima_dit, "Anima 底模")
-        or _newest_match(models_dir, "diffusion_models", DIT_PATTERNS, "Anima 底模", "ANIMA_DIT"),
-        qwen3=_configured(config.anima_qwen3, "Qwen3 文本编码器")
-        or _newest_match(models_dir, "text_encoders", QWEN3_PATTERNS, "Qwen3 文本编码器", "ANIMA_QWEN3"),
+        dit=_configured(config.anima_dit, "Anima DiT")
+        or _newest_match(models_dir, "diffusion_models", DIT_PATTERNS, "Anima DiT", "ANIMA_DIT"),
+        qwen3=_configured(config.anima_qwen3, "Qwen3 text encoder")
+        or _newest_match(models_dir, "text_encoders", QWEN3_PATTERNS, "Qwen3 text encoder", "ANIMA_QWEN3"),
         vae=_configured(config.anima_vae, "VAE")
         or _newest_match(models_dir, "vae", VAE_PATTERNS, "Qwen-Image VAE", "ANIMA_VAE"),
     )

@@ -1,28 +1,18 @@
-import {invert, restoreAll} from "../actions.js";
-import {toggleCondition} from "../conditions.js";
 import {el, emptyView} from "../dom.js";
-import {DATA, S, emit, isEdited, isExcluded, isKept} from "../state.js";
+import {clearSelection, invertSelection, selectAll, selectMatching} from "../selector.js";
+import {DATA, S, emit, isEdited, isExcluded, isKept} from "../store.js";
 import {makeTagList} from "../taglist.js";
 import {QUALITY, formatScore, matches, parseQuery, tagIndex, tagSet} from "../tags.js";
 import {tile, whyExcluded} from "../tiles.js";
 
-const isCandidate = image => !isExcluded(image);
-// 可选的图片和已排除的图片分开看，前四个筛选只在可选的图片里筛
 const SHOWN_BY_FILTER = {
-  all: isCandidate, kept: isKept, dropped: image => isCandidate(image) && image.dropped,
-  edited: image => isCandidate(image) && isEdited(image), excluded: isExcluded,
+  all: () => true,
+  kept: isKept,
+  edited: image => isKept(image) && isEdited(image),
+  excluded: isExcluded,
 };
-const FILTERS_OF_CANDIDATES = ["all", "kept", "dropped"];
-const count = filter => DATA.images.filter(SHOWN_BY_FILTER[filter]).length;
-const CONDITIONS = [{kind: "include", option: "includeImages", sign: "+", title: "只包含"},
-                    {kind: "exclude", option: "excludeImages", sign: "−", title: "排除"}];
-const conditionWith = tag => CONDITIONS.find(({option}) => DATA.options[option].includes(tag));
 
-function conditionButtons(tag) {
-  return CONDITIONS.map(({kind, sign, title}) =>
-    el("button", {class: `condition ${kind}` + (conditionWith(tag)?.kind === kind ? " on" : ""), title,
-                  onclick: () => toggleCondition(kind, tag)}, sign));
-}
+const count = filter => DATA.images.filter(SHOWN_BY_FILTER[filter]).length;
 
 const list = makeTagList({
   placeholder: "筛选 tag",
@@ -32,9 +22,18 @@ const list = makeTagList({
     step.tag = tag === step.tag ? null : tag;
     emit("viewChanged");
   },
-  details: (tag, {n}) => [el("span", {class: "n"}, n), ...conditionButtons(tag)],
-  mark: tag => [conditionWith(tag)?.kind, tagIndex.get(tag)?.category === QUALITY ? "quality" : ""]
-    .filter(Boolean).join(" "),
+  details: (tag, {n}) => [
+    el("span", {class: "n"}, n),
+    el("button", {
+      class: "condition pick",
+      title: "选中当前视图里带此 tag 的图片",
+      onclick: event => {
+        event.stopPropagation();
+        selectMatching(image => tagSet(image).has(tag));
+      },
+    }, "选"),
+  ],
+  mark: tag => tagIndex.get(tag)?.category === QUALITY ? "quality" : "",
 });
 
 const step = {
@@ -42,7 +41,6 @@ const step = {
   label: "图片",
   filter: "all",
   tag: null,
-  showsConditions: true,
 
   count() {
     return {images: count("kept")};
@@ -56,24 +54,25 @@ const step = {
   },
 
   filters() {
-    return [["all", "可选"], ["kept", "保留"], ["dropped", "丢弃"], ["edited", "改过 tag"]]
-      .map(([key, label]) => [key, label, count(key)]);
+    return [
+      ["all", "全部"],
+      ["kept", "参与训练"],
+      ["edited", "已修改"],
+    ].map(([key, label]) => [key, label, count(key)]);
   },
 
   filtersApart() {
     return [["excluded", "已排除", count("excluded")]];
   },
 
-  // 反选和重置的范围跟着列表里选的 tag 和搜索走，和上面看的是保留还是丢弃无关
   tools() {
-    if (!FILTERS_OF_CANDIDATES.includes(this.filter)) return [];
-    const candidates = this.matching().filter(isCandidate);
-    const keys = candidates.map(image => image.key);
-    const dropped = candidates.filter(image => image.dropped).length;
-    return [el("button", {class: "btn", disabled: !keys.length, onclick: () => invert(keys)},
-               "反选", el("b", {}, keys.length.toLocaleString())),
-            el("button", {class: "btn", disabled: !dropped, onclick: () => restoreAll(keys)},
-               "重置", el("b", {}, dropped.toLocaleString()))];
+    return [
+      el("button", {class: "btn", onclick: selectAll, title: "全选当前视图 (Ctrl+A)"},
+         "全选", el("b", {}, S.visible.length.toLocaleString())),
+      el("button", {class: "btn", disabled: !S.visible.length, onclick: invertSelection, title: "反选当前选区"},
+         "反选选区"),
+      S.selected.size ? el("button", {class: "btn", onclick: clearSelection, title: "清空选区 (Esc)"}, "清空选区") : null,
+    ];
   },
 
   matching() {
@@ -82,7 +81,7 @@ const step = {
   },
 
   render(main) {
-    if (!tagIndex.has(this.tag)) this.tag = null;
+    if (this.tag && !tagIndex.has(this.tag)) this.tag = null;
     const keys = this.matching().filter(SHOWN_BY_FILTER[this.filter]).map(image => image.key);
     main.classList.add("split");
     main.replaceChildren(list.render(), el("div", {class: "content"},

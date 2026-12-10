@@ -27,6 +27,7 @@ OPAQUE_WHITE = (255, 255, 255, 255)
 
 type Pixels = npt.NDArray[np.float32]
 type HashWords = npt.NDArray[np.uint64]
+type KeyPair = tuple[str, str]
 
 
 class Fingerprint(TypedDict):

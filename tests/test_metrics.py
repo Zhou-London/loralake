@@ -28,7 +28,7 @@ def _step_lines(step: int, loss: str, grad_norm: str = "0.5", epoch: int = 1, sk
     before_the_update = [f"[loralake] step {step} epoch {epoch} loss {loss} grad_norm {grad_norm} lora_max 0.2 "
                          f"{step_size}t {timesteps} images danbooru_1,uncond"]
     if skipped:
-        before_the_update.append(f"[loralake] skipped step {step}（1/448 个 LoRA 参数的梯度不是有限值，这一步不更新权重）")
+        before_the_update.append(f"[loralake] skipped step {step} (1/448 LoRA param(s) had non-finite grad; weights not updated)")
     return [*before_the_update, f"steps: {step} loss: {loss} iter time (s): 1.000 samples/sec: 4.000"]
 
 
@@ -97,10 +97,10 @@ def test_the_progress_bar_shows_the_loss_averaged_over_the_steps_the_visual_sett
             event = parse_line(line)
             metrics.handle(event)
             display.handle(event)
-        assert "近 2 步 loss 0.3000" in display._training_status()
+        assert "loss(2) 0.3000" in display._training_status()
         assert " d " not in display._training_status()
         display.handle(parse_line(_step_lines(4, "0.4", step_size_estimate="0.0001234")[0]))
-        assert display._training_status().endswith("梯度 0.5 · d 0.0001234")
+        assert display._training_status().endswith("grad 0.5 · d 0.0001234")
 
 
 def test_the_statistics_written_at_a_save_end_at_the_saved_step_and_the_rest_follows_when_training_stops(

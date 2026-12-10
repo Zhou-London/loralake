@@ -1,12 +1,14 @@
-import {setQuality} from "./actions.js";
+import {setQuality} from "./act.js";
 import {$, el} from "./dom.js";
-import {move} from "./selection.js";
-import {DATA, S, images, isKept, on} from "./state.js";
+import {move} from "./selector.js";
+import {DATA, S, emit, images, isKept, on} from "./store.js";
 import {formatScore, human, qualityNote} from "./tags.js";
-import {full, thumb, whyExcluded} from "./tiles.js";
+import {full, maskUrl, thumb, whyExcluded} from "./tiles.js";
 
 const viewer = $("viewer");
-const picture = viewer.querySelector(".stage img");
+const picture = viewer.querySelector(".stage .photo");
+const maskPicture = viewer.querySelector(".stage .mask-overlay");
+const maskBtn = $("viewerMaskBtn");
 
 export const viewerIsOpen = () => !viewer.hidden;
 export const closeViewer = () => { viewer.hidden = true; };
@@ -35,7 +37,7 @@ function renderViewerQuality(image) {
     image.qualityEdited ? el("button", {
       class: "vq-act",
       title: `还原为模型打分（${image.qualityDefault || "不加"}） [0]`,
-      onclick: () => setQuality([image.key], null),
+      onclick: () => setQuality([image.key], "auto"),
     }, "↩") : null,
     image.qualityRaw || image.qualityTier === 0 ? el("button", {
       class: "vq-act" + (image.qualityTier === 0 ? " on" : ""),
@@ -57,8 +59,17 @@ function render() {
   viewer.querySelector(".dims").textContent = `${image.w}×${image.h} · ${image.kb} KB`;
   viewer.querySelector(".v-quality").replaceChildren(...renderViewerQuality(image));
   const hasChoices = Boolean(DATA.qualityChoices?.length);
-  viewer.querySelector(".note").textContent = S.step.noteInViewer?.(image) || (hasChoices ? "" : qualityNote(image));
-  viewer.querySelector(".flag").textContent = whyExcluded(image) || (image.dropped ? "丢弃" : "");
+  viewer.querySelector(".note").textContent = S.step?.noteInViewer?.(image) || (hasChoices ? "" : qualityNote(image));
+  viewer.querySelector(".flag").textContent = whyExcluded(image);
+
+  maskBtn.hidden = !image.hasMask;
+  maskBtn.classList.toggle("on", S.showMasks && image.hasMask);
+  const showMask = S.showMasks && image.hasMask;
+  maskPicture.hidden = !showMask;
+  if (showMask) {
+    maskPicture.src = maskUrl(image.key);
+  }
+
   if (picture.dataset.key !== image.key) {
     picture.dataset.key = image.key;
     picture.src = thumb(image.key);
@@ -76,10 +87,12 @@ export function openViewer() {
 
 export const toggleViewer = () => viewer.hidden ? openViewer() : closeViewer();
 
+maskBtn.onclick = () => { S.showMasks = !S.showMasks; emit("masksToggled"); };
 viewer.querySelector(".close").onclick = closeViewer;
 viewer.querySelector(".prev").onclick = () => move(-1, false);
 viewer.querySelector(".next").onclick = () => move(1, false);
-viewer.querySelector(".stage").onclick = event => { if (event.target !== picture) closeViewer(); };
+viewer.querySelector(".stage").onclick = event => { if (event.target !== picture && event.target !== maskPicture) closeViewer(); };
 on("selectionChanged", render);
 on("imagesChanged", render);
+on("masksToggled", render);
 on("openViewer", openViewer);

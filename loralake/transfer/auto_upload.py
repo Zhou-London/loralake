@@ -9,7 +9,7 @@ from huggingface_hub.utils.tqdm import disable_progress_bars
 
 from ..core.background import BackgroundQueue
 from ..core.config import Config
-from ..core.console import console
+from ..core.console import info, status, warn
 from .hub import Hub, HubError, describe_error, run_path_in_repo
 
 SNAPSHOT_STAGING_DIR = ".hf-upload"
@@ -55,7 +55,7 @@ class AutoUploader:
             hub = Hub.connect(config, write=True)
             hub.create_private_repo_if_missing()
         except (HubError, HfHubHTTPError, OSError) as e:
-            raise HubError(describe_error(e), hint="不需要自动上传时用 --no-auto-upload") from e
+            raise HubError(describe_error(e), hint="pass --no-auto-upload to disable auto-upload") from e
         # huggingface_hub 自己的进度条和日志会打乱训练进度的显示
         disable_progress_bars()
         hub_logging.set_verbosity_error()  # type: ignore[no-untyped-call]
@@ -71,9 +71,9 @@ class AutoUploader:
     def finish(self, label: str) -> bool:
         self._labels.discard_pending()
         if self._labels.is_busy:
-            console.print("[dim]等待正在进行的自动上传 ...")
+            info("waiting for active auto-upload ...")
             self._labels.wait_until_idle()
-        with console.status(f"正在上传{label} ..."):
+        with status(f"uploading {label} ..."):
             return self._upload(label, will_retry_on_next_save=False)
 
     def _upload_in_background(self, label: str) -> None:
@@ -83,11 +83,11 @@ class AutoUploader:
         try:
             _snapshot(self.run_dir, self.staging)
             self.hub.mirror_run(self.staging, self.run_dir.name, label)
-            console.print(f"[dim]已上传{label} → {self.url}")
+            info(f"uploaded {label} -> {self.url}")
             return True
         except Exception as e:  # 后台线程里出错不能打断训练
-            retry = "下次保存后会再试，" if will_retry_on_next_save else ""
-            console.print(f"[yellow]自动上传（{label}）失败：{e}。{retry}也可以运行 llk --upload {self.run_dir.name}")
+            retry = "will retry on next save; " if will_retry_on_next_save else ""
+            warn(f"auto-upload ({label}) failed: {e} ({retry}manual: llk --upload {self.run_dir.name})")
             return False
         finally:
             shutil.rmtree(self.staging, ignore_errors=True)

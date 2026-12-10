@@ -1,4 +1,4 @@
-import {S, emit} from "./state.js";
+import {S, emit, images} from "./store.js";
 import {paintTile, tileOf} from "./tiles.js";
 
 export function setSelection(keys, focus) {
@@ -60,6 +60,24 @@ export function move(delta, extend) {
 }
 
 export function selectAll() {
+  if (!S.visible.length) return;
   S.anchor = S.visible[0];
-  setSelection([...S.visible], S.focus || S.visible[0]);
+  setSelection([...S.visible], S.focus && S.visible.includes(S.focus) ? S.focus : S.visible[0]);
+}
+
+export function invertSelection() {
+  const next = S.visible.filter(key => !S.selected.has(key));
+  S.anchor = next[0] ?? null;
+  setSelection(next, next[0] ?? null);
+}
+
+export function clearSelection() {
+  S.anchor = null;
+  setSelection([], null);
+}
+
+export function selectMatching(predicate) {
+  const matched = S.visible.filter(key => predicate(images.get(key)));
+  S.anchor = matched[0] ?? null;
+  setSelection(matched, matched[0] ?? null);
 }

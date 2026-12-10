@@ -10,10 +10,10 @@ from PIL import Image
 from loralake.core.config import Config
 from loralake.core.dataset import METADATA_FILE, Record, available_records, record_parents
 from loralake.download.booru import Danbooru
-from loralake.preprocess import dedup
-from loralake.preprocess.curation import KeyPair
-from loralake.preprocess.dedup import DedupResult, Relation, deduplicate
-from loralake.preprocess.lookalike import (
+from loralake.preprocess.fingerprint import KeyPair
+from loralake.preprocess.passes import dedup
+from loralake.preprocess.passes.dedup import deduplicate
+from loralake.preprocess.passes.lookalike import (
     MIN_SIMILARITY_ABOVE_USUAL,
     Embedding,
     cached_embeddings,
@@ -21,6 +21,7 @@ from loralake.preprocess.lookalike import (
     images_without_embedding,
     lookalike_pairs,
 )
+from loralake.preprocess.pipeline import DedupResult, Relation
 
 NO_PARENT_RECORDED = "unrecorded"
 EMBEDDING_SIZE = 1024
@@ -45,7 +46,7 @@ def _dataset(tmp_path: Path, images: dict[int, Image.Image], parents: dict[int, 
 
 
 def _deduplicated(dataset_dir: Path) -> DedupResult:
-    return deduplicate(dataset_dir, available_records(dataset_dir), confirmed_pairs=set(), dropped_keys=set())
+    return deduplicate(dataset_dir, available_records(dataset_dir), confirmed_pairs=set(), excluded_keys=set())
 
 
 def _unit_vectors(count: int, seed: int = 0) -> Embedding:

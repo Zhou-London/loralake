@@ -7,11 +7,10 @@ import numpy as np
 import numpy.typing as npt
 from PIL import Image
 
-from ..core.errors import LoralakeError
-from ..core.files import replaced_atomically
-from ..core.net import Progress, RemoteFile
-from .curation import KeyPair
-from .fingerprint import file_signature, open_on_white
+from ...core.errors import LoralakeError
+from ...core.files import replaced_atomically
+from ...core.net import Progress, RemoteFile
+from ..fingerprint import KeyPair, file_signature, open_on_white
 
 MODEL_FILE = "sscd_disc_large.torchscript.pt"
 MODEL = RemoteFile(f"https://dl.fbaipublicfiles.com/sscd-copy-detection/{MODEL_FILE}",
@@ -23,8 +22,7 @@ EMBEDDING_FILE = ".dedup_embeddings.npz"
 IMAGES_PER_BATCH = 32
 MAX_DECODING_THREADS = 16
 SIMILARITY_ROWS_PER_CHUNK = 1024
-# 同一个画师的图彼此本来就像（线稿之间、同一套立绘模板之间尤其像），所以不看相似度本身，
-# 看它比两张图各自「第 10 像的图」高出多少
+# 同一个画师的图彼此本来就像，比较两张图相似度比各自第 10 近邻高出多少
 NEIGHBOURS_AS_ALIKE_AS_USUAL = 10
 MIN_SIMILARITY_ABOVE_USUAL = 0.2
 
@@ -69,7 +67,7 @@ def _embedded(batches: Iterator[ModelInput], model_file: Path) -> Iterator[Embed
     try:
         import torch
     except ImportError as e:
-        raise LookalikeError("按画面找相似图片需要 PyTorch", hint="训练环境里已经带有，在那个环境里运行即可") from e
+        raise LookalikeError("visual dedup requires PyTorch", hint="run inside the training environment") from e
 
     def embed(batch: ModelInput, device: torch.device) -> Embedding:
         mean, std = (torch.tensor(values, device=device).view(1, 3, 1, 1) for values in (IMAGENET_MEAN, IMAGENET_STD))
@@ -79,13 +77,13 @@ def _embedded(batches: Iterator[ModelInput], model_file: Path) -> Iterator[Embed
         embeddings: Embedding = descriptors.cpu().numpy()
         return embeddings
 
-    # TorchScript 默认把相邻算子融合后现场编译成 CUDA 内核，pip 装的 PyTorch 不一定带编译要用的 libnvrtc-builtins
+    # TorchScript 默认把相邻算子融合后现场编译成 CUDA 内核，pip 装的 PyTorch 不一定带 libnvrtc-builtins
     torch.jit.set_fusion_strategy([])
     device = torch.device("cuda" if torch.cuda.is_available() else "cpu")
     try:
         model = torch.jit.load(str(model_file), map_location=device).eval()  # type: ignore[no-untyped-call]
     except RuntimeError as e:
-        raise LookalikeError(f"{model_file} 无法加载: {e}", hint="删掉这个文件后重试，会重新下载") from e
+        raise LookalikeError(f"failed to load {model_file}: {e}", hint="delete the file and re-run to re-download") from e
     try:
         for batch in batches:
             try:

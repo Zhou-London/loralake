@@ -9,7 +9,7 @@ from loralake.core.buckets import BucketPlan, bucket_size, buckets_for_ratios, i
 from loralake.core.dataset import Record
 from loralake.download.downloader import convert_to_webp
 from loralake.preprocess.fingerprint import open_on_white
-from loralake.preprocess.views import materialize_view
+from loralake.preprocess.passes.materialize import materialize_view
 
 BATCH_SIZE = 4
 
@@ -122,7 +122,7 @@ def test_exif_rotated_images_use_their_upright_dimensions_and_pixels(tmp_path: P
 def test_copied_view_image_is_refreshed_when_mtime_changes_even_with_same_file_size(
         tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
     import os
-    from loralake.preprocess import views
+    from loralake.preprocess.passes import materialize as views
 
     monkeypatch.setattr(views, "_try_hard_link", lambda _src, _dst: False)
     dataset_dir, view_dir = tmp_path / "dataset", tmp_path / "view"

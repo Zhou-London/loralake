@@ -110,7 +110,7 @@ class DownloadProgress:
             TextColumn("{task.fields[status]}"),
             console=console,
         )
-        self._task = self._progress.add_task("下载", total=max(total, 1), size="0 B", speed="", status="")
+        self._task = self._progress.add_task("download", total=max(total, 1), size="0 B", speed="", status="")
         self._byte_samples: deque[tuple[float, int]] = deque([(time.monotonic(), 0)])
         self.total = total
 
@@ -136,8 +136,8 @@ class DownloadProgress:
             self._byte_samples.popleft()
         since, bytes_then = self._byte_samples[0]
         speed = (streamed_bytes - bytes_then) / max(now - since, 1e-6)
-        status = [f"[dim]镜像 {result.from_mirror} · CDN {result.from_cdn}[/]"] if self._show_sources else []
-        status += [f"[yellow]{site} 限流中，{seconds:.0f}s 后继续[/]" for site, seconds in paused_sites()]
+        status = [f"[dim]mirror {result.from_mirror} · cdn {result.from_cdn}[/]"] if self._show_sources else []
+        status += [f"[yellow]{site} rate-limited, resuming in {seconds:.0f}s[/]" for site, seconds in paused_sites()]
         self._progress.update(self._task, size=human_size(result.total_bytes),
                               speed=f"{human_size(speed)}/s", status=" ".join(status))
 
@@ -334,10 +334,10 @@ class Downloader:
                     if response.status_code >= httpx.codes.BAD_REQUEST:
                         raise RuntimeError(f"HTTP {response.status_code}")
                     if response.headers.get("Content-Type", "").startswith("text/"):
-                        raise RuntimeError(f"返回了网页而不是图片: {response.url}")
+                        raise RuntimeError(f"received HTML instead of image: {response.url}")
                     file_md5 = await self._write_stream(response, part)
                 if post.md5 and file_md5 != post.md5:
-                    raise RetryableError("md5 校验失败")
+                    raise RetryableError("md5 mismatch")
                 size = await asyncio.to_thread(convert_to_webp, part, target)
                 self.result.total_bytes += target.stat().st_size
                 return size

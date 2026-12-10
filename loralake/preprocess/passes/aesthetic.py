@@ -4,14 +4,14 @@ from dataclasses import dataclass, field, replace
 from pathlib import Path
 from typing import Self, TypedDict
 
-from ..core.dataset import Record
-from ..core.errors import LoralakeError
-from ..core.files import write_text_atomically
-from ..core.jsonio import parse_json
-from ..core.net import Progress, RemoteFile
-from .curation import Curation
-from .fingerprint import file_signature
-from .tags import QUALITY_CATEGORY, canonical_tag
+from ...core.dataset import Record
+from ...core.errors import LoralakeError
+from ...core.files import write_text_atomically
+from ...core.jsonio import parse_json
+from ...core.net import Progress, RemoteFile, RequestError
+from ..fingerprint import file_signature
+from ..pipeline import DatasetState, PassRuntime
+from ..tags import QUALITY_CATEGORY, canonical_tag, split_quality_parts
 
 REPO_AT_A_FIXED_COMMIT = ("https://huggingface.co/NeoChen1024/aesthetic-shadow-v2-backup/resolve/"
                           "87b428deaba5c7ceae0e32d93c9d86e6df9ef07e")
@@ -65,10 +65,6 @@ def quality_tag_for(score: float, quality_tags: QualityTiers = DEFAULT_QUALITY_T
     return quality_tags[quality_tier_for(score, thresholds) - 1].strip()
 
 
-def split_quality_parts(raw: str) -> list[str]:
-    return list(dict.fromkeys(part.strip() for part in raw.replace("，", ",").split(",") if part.strip()))
-
-
 def normalize_quality_tier(raw: str) -> str:
     return ", ".join(split_quality_parts(raw))
 
@@ -103,8 +99,10 @@ class AestheticScores:
 
     def save(self, dataset_dir: Path) -> None:
         saved: AestheticsJson = {"version": SCORE_VERSION, "images": self.of_image}
-        write_text_atomically(dataset_dir / SCORE_FILE,
-                              json.dumps(saved, ensure_ascii=False, separators=(",", ":")))
+        write_text_atomically(
+            dataset_dir / SCORE_FILE,
+            json.dumps(saved, ensure_ascii=False, separators=(",", ":")),
+        )
 
     def of(self, key: str, image: Path) -> float | None:
         entry = self.of_image.get(key)
@@ -119,19 +117,16 @@ class QualityTags:
     dataset_dir: Path
     scores: AestheticScores
     quality_tags: QualityTiers = DEFAULT_QUALITY_TAGS
-    curation: Curation | None = None
     thresholds: tuple[float, ...] = QUALITY_THRESHOLDS
 
     @classmethod
     def of(cls, dataset_dir: Path,
            quality_tags: QualityTiers = DEFAULT_QUALITY_TAGS,
            enabled: bool = False,
-           curation: Curation | None = None,
            thresholds: tuple[float, ...] = QUALITY_THRESHOLDS) -> Self | None:
         if not enabled:
             return None
-        active_curation = Curation.load(dataset_dir) if curation is None else curation
-        return cls(dataset_dir, AestheticScores.load(dataset_dir), quality_tags, active_curation, thresholds)
+        return cls(dataset_dir, AestheticScores.load(dataset_dir), quality_tags, thresholds)
 
     @property
     def tier_count(self) -> int:
@@ -153,35 +148,8 @@ class QualityTags:
         tier = self.default_tier_for(record)
         return None if tier is None else self.raw_of_tier(tier)
 
-    def is_edited(self, record: Record) -> bool:
-        return self.curation is not None and record.key in self.curation.edited_quality
-
-    def tier_for(self, record: Record) -> int | None:
-        if self.curation is not None and record.key in self.curation.edited_quality:
-            override = self.curation.edited_quality[record.key]
-            if isinstance(override, int):
-                return override if 0 <= override <= len(self.quality_tags) else self.default_tier_for(record)
-            normalized = normalize_quality_tier(override)
-            if not normalized:
-                return 0
-            for tier in range(1, len(self.quality_tags) + 1):
-                if self.raw_of_tier(tier) == normalized:
-                    return tier
-            return None
-        return self.default_tier_for(record)
-
-    def raw_for(self, record: Record) -> str | None:
-        if self.curation is not None and record.key in self.curation.edited_quality:
-            override = self.curation.edited_quality[record.key]
-            if isinstance(override, int):
-                return (self.raw_of_tier(override)
-                        if 0 <= override <= len(self.quality_tags)
-                        else self.default_raw_for(record))
-            return normalize_quality_tier(override)
-        return self.default_raw_for(record)
-
     def tags_for(self, record: Record) -> list[str]:
-        raw = self.raw_for(record)
+        raw = self.default_raw_for(record)
         return canonical_quality_tags(raw) if raw else []
 
     def added_to(self, record: Record) -> Record:
@@ -202,8 +170,8 @@ def score_new_images(dataset_dir: Path, paths: Mapping[str, Path], cache_dir: Pa
     try:
         from . import aesthetic_model
     except ImportError as e:
-        raise AestheticError("美学打分需要 PyTorch 和 safetensors",
-                             hint="训练环境里已经带有，在那个环境里运行即可") from e
+        raise AestheticError("aesthetic scoring requires PyTorch and safetensors",
+                             hint="run inside the training environment") from e
 
     scored = 0
     try:
@@ -217,8 +185,69 @@ def score_new_images(dataset_dir: Path, paths: Mapping[str, Path], cache_dir: Pa
             scored += len(batch)
             on_progress(scored, len(new))
     except aesthetic_model.OutOfMemoryError as e:
-        raise AestheticError("显存不够，美学打分没有做完",
-                             hint="等显卡空出来后重新运行，已经打过分的图片不会重算") from e
+        raise AestheticError("out of VRAM during aesthetic scoring",
+                             hint="re-run once VRAM is free; already scored images are cached") from e
     finally:
         if scored:
             scores.save(dataset_dir)
+
+
+@dataclass(frozen=True)
+class AestheticPass:
+    quality_tags: QualityTiers = DEFAULT_QUALITY_TAGS
+    thresholds: tuple[float, ...] = QUALITY_THRESHOLDS
+    scores: AestheticScores | None = None
+    name: str = "aesthetic"
+
+    def _compute_missing(self, state: DatasetState, runtime: PassRuntime) -> None:
+        paths = state.image_paths
+        if runtime.cache_dir is None or not images_without_aesthetic_score(state.dataset_dir, paths):
+            return
+        try:
+            if (to_download := model_files_to_download(runtime.cache_dir)) and runtime.ensure_files is not None:
+                runtime.ensure_files("aesthetic model", to_download)
+            score_new_images(state.dataset_dir, paths, runtime.cache_dir, runtime.progress_callback("aesthetic"))
+        except (LoralakeError, RequestError) as e:
+            if runtime.on_warning is not None:
+                runtime.on_warning(f"aesthetic scoring skipped: {e}")
+
+    def run(self, state: DatasetState, runtime: PassRuntime = PassRuntime()) -> DatasetState:
+        if runtime.compute_missing and self.scores is None:
+            self._compute_missing(state, runtime)
+        active_scores = AestheticScores.load(state.dataset_dir) if self.scores is None else self.scores
+        resolver = QualityTags(state.dataset_dir, active_scores, self.quality_tags, self.thresholds)
+
+        quality_scores = dict(state.quality_scores)
+        default_tier_by_key = dict(state.default_quality_tier_by_key)
+        default_raw_by_key = dict(state.default_quality_raw_by_key)
+        quality_tier_by_key = dict(state.quality_tier_by_key)
+        quality_raw_by_key = dict(state.quality_raw_by_key)
+        missing_keys = set(state.missing_quality_keys)
+        updated_records: list[Record] = []
+        for record in state.records:
+            score = resolver.score_for(record)
+            if score is None:
+                missing_keys.add(record.key)
+                updated_records.append(record)
+                continue
+            tier = quality_tier_for(score, self.thresholds)
+            quality_raw = resolver.raw_of_tier(tier)
+            quality_scores[record.key] = score
+            default_tier_by_key[record.key] = tier
+            default_raw_by_key[record.key] = quality_raw
+            quality_tier_by_key[record.key] = tier
+            quality_raw_by_key[record.key] = quality_raw
+            updated_records.append(resolver.added_to(record))
+
+        return replace(
+            state,
+            records=tuple(updated_records),
+            quality_scores=quality_scores,
+            quality_tiers=self.quality_tags,
+            quality_thresholds=self.thresholds,
+            default_quality_tier_by_key=default_tier_by_key,
+            default_quality_raw_by_key=default_raw_by_key,
+            quality_tier_by_key=quality_tier_by_key,
+            quality_raw_by_key=quality_raw_by_key,
+            missing_quality_keys=frozenset(missing_keys),
+        )

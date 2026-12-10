@@ -2,18 +2,16 @@ from dataclasses import dataclass, replace
 from datetime import datetime
 from pathlib import Path
 
-from rich.table import Table
-
 from ..core.buckets import BucketPlan, image_aspect_ratio
 from ..core.config import Config
-from ..core.console import confirm_or_cancel, console
+from ..core.console import confirm_or_cancel, info, kv_table, ok, status, warn
 from ..core.dataset import METADATA_FILE, dataset_name, find_dataset, require_dataset
 from ..core.errors import CommandError, ExitCode
 from ..core.files import human_size
 from ..manifest import read_manifest, write_manifest
-from ..preprocess.aesthetic import QualityTags
-from ..preprocess.anima import anima_caption, materialize_anima_view
-from ..preprocess.selection import Selection
+from ..preprocess.passes.aesthetic import QualityTags
+from ..preprocess.pipeline import DatasetState, Selection
+from ..preprocess.strategies.anima import AnimaCaptionPass, materialize_anima_view
 from ..presets import Preset, PresetOverrides
 from ..train import diffpipe, preview
 from ..train.layout import MANIFEST_FILE, RunLayout
@@ -25,7 +23,7 @@ from ..train.settings import (DEFAULT_LR_SCHEDULER, SettingsError, check_setting
                               plan_dataset_buckets, to_toml, training_config)
 from ..transfer.auto_upload import AutoUploader
 from ..visual.settings import VisualSettingsError, check_visual_settings
-from .preprocess import (select_images, training_view_dir, what_does_not_fill_a_batch,
+from .preprocess import (curate_dataset, training_view_dir, what_does_not_fill_a_batch,
                          with_options_of_the_last_review)
 
 UNKNOWN_IMAGE_COUNT = "?"
@@ -36,6 +34,7 @@ class TrainingJob:
     layout: RunLayout
     dataset_dir: Path
     preset: Preset
+    state: DatasetState
     selection: Selection
     buckets: BucketPlan
     models: AnimaModels
@@ -44,82 +43,90 @@ class TrainingJob:
 
     def print_plan(self) -> None:
         settings, buckets = self.preset.train, self.buckets
-        table = Table(show_header=False, box=None, padding=(0, 2))
-        table.add_column(no_wrap=True)
-        table.add_column(overflow="fold")
-        table.add_row("图片", f"{len(self.selection.records):,} 张")
-        table.add_row("触发词", self.preset.caption.trigger or "[dim]无[/]")
         epochs = settings.max_steps / buckets.steps_per_epoch
-        batch_detail = (f"（微批 {settings.micro_batch_size_per_gpu} × 累积 {settings.gradient_accumulation_steps}）"
+        batch_detail = (f" ({settings.micro_batch_size_per_gpu}x{settings.gradient_accumulation_steps})"
                         if settings.gradient_accumulation_steps > 1 else "")
-        table.add_row("训练量", f"{settings.max_steps:,} 步 × batch {settings.batch_size}{batch_detail}"
-                                f"（每张图约用 {epochs * buckets.uses_of_each_image_in_an_epoch:.1f} 次；"
-                                f"约 {epochs:.1f} 个 epoch，每个 epoch {buckets.steps_per_epoch:,} 步）")
         repeats = settings.repeats
         if not settings.model.cache_text_embeddings:
-            online_parts = ["在线文本编码"]
+            online_parts = ["online text enc"]
             if settings.dataset.shuffle_tags:
-                online_parts.append("每步保前缀打乱 tag")
+                online_parts.append("prefix-safe shuffle")
             if settings.dataset.tag_dropout > 0:
-                online_parts.append(f"tag 丢弃 {settings.dataset.tag_dropout:.0%}")
-            caption_mode = "、" + "、".join(online_parts)
+                online_parts.append(f"tag dropout {settings.dataset.tag_dropout:.0%}")
+            caption_mode = ", " + ", ".join(online_parts)
         elif repeats.cache_shuffle_num:
-            caption_mode = f"、{repeats.cache_shuffle_num} 种保前缀打乱的缓存 caption"
+            caption_mode = f", {repeats.cache_shuffle_num} cached shuffles"
         else:
             caption_mode = ""
         resolutions = settings.dataset.resolutions
-        in_each_resolution = f"、{len(resolutions)} 个分辨率各一遍" if len(resolutions) > 1 else ""
-        table.add_row("重复", f"每个 epoch 每张图用 {buckets.uses_of_each_image_in_an_epoch} 次"
-                              f"（num_repeats {repeats.num_repeats}{caption_mode}{in_each_resolution}）")
-        table.add_row("分桶", f"{len(buckets.aspect_ratios)} 种宽高比，"
-                              f"{what_does_not_fill_a_batch(buckets) or '不丢图'}，平均裁切 {buckets.mean_crop:.1%}")
-        warmup = f"，预热 {settings.warmup_steps:,} 步" if settings.warmup_steps else ""
-        schedule = f"，{settings.lr_scheduler} 退火" if settings.lr_scheduler != DEFAULT_LR_SCHEDULER else ""
-        ema = f"，EMA {settings.ema_decay:g}" if settings.ema_decay > 0 else ""
-        excluded = (f"，排除 {', '.join(settings.adapter.exclude_modules)}"
+        in_each_resolution = f", {len(resolutions)} resolutions" if len(resolutions) > 1 else ""
+        warmup = f", warmup {settings.warmup_steps:,}" if settings.warmup_steps else ""
+        schedule = f", {settings.lr_scheduler}" if settings.lr_scheduler != DEFAULT_LR_SCHEDULER else ""
+        ema = f", ema {settings.ema_decay:g}" if settings.ema_decay > 0 else ""
+        excluded = (f", excl {', '.join(settings.adapter.exclude_modules)}"
                     if settings.adapter.exclude_modules else "")
-        learning_rate = (f"学习率由 {settings.optimizer.type} 估计（d_coef {settings.optimizer.d_coef:g}）"
-                         if settings.optimizer.estimates_step_size else f"学习率 {settings.optimizer.lr:g}")
-        table.add_row("LoRA", f"rank {settings.adapter.rank}{excluded}，{learning_rate}{warmup}{schedule}{ema}，"
-                              f"{settings.optimizer.type}，训练时权重 {settings.adapter.dtype}")
-        shift_text = "自适应 shift" if settings.model.flux_shift else f"shift {settings.model.shift:g}"
-        huber_text = f"，Huber δ={settings.huber_delta:g}" if settings.huber_delta > 0 else ""
-        if settings.activation_checkpointing == "selective":
-            ckpt_label = "，选择性激活检查点"
+        learning_rate = (f"auto lr (d_coef {settings.optimizer.d_coef:g})"
+                         if settings.optimizer.estimates_step_size else f"lr {settings.optimizer.lr:g}")
+        shift_text = "flux shift" if settings.model.flux_shift else f"shift {settings.model.shift:g}"
+        huber_text = f", huber d={settings.huber_delta:g}" if settings.huber_delta > 0 else ""
+        if isinstance(settings.activation_checkpointing, str):
+            ckpt_label = f", {settings.activation_checkpointing} ckpt"
         elif settings.activation_checkpointing:
-            ckpt_label = "，激活检查点"
+            ckpt_label = ", ckpt"
         else:
             ckpt_label = ""
         if ckpt_label and settings.activation_checkpoint_interval > 1:
-            ckpt_label += f"（间隔 {settings.activation_checkpoint_interval}）"
-        compile_label = ("，编译" if settings.compile_dynamic else "，静态编译") if settings.compile else ""
-        fp8_label = "，FP8 矩阵乘" if settings.model.fp8_matmul else ""
-        table.add_row("分辨率", "、".join(map(str, resolutions)) + f"，{shift_text}{huber_text}"
-                                + ckpt_label + compile_label + fp8_label)
-        table.add_row("注意力后端", settings.attention_backend)
-        table.add_row("保存", f"每 {settings.save_every_n_steps:,} 步保存 LoRA 和训练状态（用于续训）")
-        table.add_row("底模", self.models.dit.name)
-        table.add_row("输出", str(self.layout.root))
+            ckpt_label += f" (every {settings.activation_checkpoint_interval})"
+        compile_label = (", compile" if settings.compile_dynamic else ", static compile") if settings.compile else ""
+        fp8_label = ", fp8 matmul" if settings.model.fp8_matmul else ""
+
+        rows: list[tuple[str, str]] = [
+            ("images", f"{len(self.selection.records):,}"),
+            ("trigger", self.preset.caption.trigger or "[dim]none[/]"),
+            ("steps", f"{settings.max_steps:,} x batch {settings.batch_size}{batch_detail} "
+                      f"(~{epochs * buckets.uses_of_each_image_in_an_epoch:.1f} views/img, "
+                      f"~{epochs:.1f} epochs @ {buckets.steps_per_epoch:,} steps/ep)"),
+            ("repeats", f"{buckets.uses_of_each_image_in_an_epoch}x/epoch "
+                        f"(num_repeats {repeats.num_repeats}{caption_mode}{in_each_resolution})"),
+            ("buckets", f"{len(buckets.aspect_ratios)} ARs · "
+                        f"{what_does_not_fill_a_batch(buckets) or 'no drops'} · mean crop {buckets.mean_crop:.1%}"),
+            ("lora", f"rank {settings.adapter.rank}{excluded}, {learning_rate}{warmup}{schedule}{ema}, "
+                     f"{settings.optimizer.type}, {settings.adapter.dtype}"),
+            ("resolution", ", ".join(map(str, resolutions)) + f", {shift_text}{huber_text}"
+                           + ckpt_label + compile_label + fp8_label),
+            ("attention", settings.attention_backend),
+            ("save", f"every {settings.save_every_n_steps:,} steps (lora + state)"),
+            ("model", self.models.dit.name),
+            ("output", str(self.layout.root)),
+        ]
         if self.previewer is not None:
             width, height = self.previewer.size
-            table.add_row("预览图", f"每次保存后出 {settings.sample_count} 张（{width}×{height}，"
-                                    f"{settings.sample_steps} 步，CFG {settings.sample_cfg:g}），放在 samples/")
+            from_step = f" from step {settings.sample_start_step:,}" if settings.sample_start_step else ""
+            with_baseline = " + baseline" if settings.renders_baseline_previews else ""
+            rows.append(("previews", f"{settings.sample_count} per save{from_step}{with_baseline} ({width}x{height}, "
+                                     f"{settings.sample_steps} steps, cfg {settings.sample_cfg:g}) -> samples/"))
+        elif settings.sample_count > 0:
+            rows.append(("previews", f"[dim]skipped (from step {settings.sample_start_step:,} > {settings.max_steps:,})[/]"))
         if self.uploader is not None:
-            table.add_row("自动上传", f"每次保存后上传到 {self.uploader.url}")
-        console.print(table)
+            rows.append(("upload", f"auto -> {self.uploader.url}"))
+        kv_table(rows)
         if buckets.dropped and buckets.uses_of_each_image_in_an_epoch == 1:
-            console.print(f"[yellow]{buckets.dropped} 张图片凑不满 batch，整个训练都用不上，具体哪几张由 diffusion-pipe 决定；"
-                          f"想自己挑: llk --review {self.dataset_dir.name}，或把预设的 dataset.num_repeats 设成 auto")
+            warn(f"{buckets.dropped:,} image(s) cannot fill a batch and will be unused; "
+                 f"adjust in 'llk --review {self.dataset_dir.name}' or set dataset.num_repeats: auto")
         elif buckets.dropped:
-            console.print("[yellow]num_repeats × cache_shuffle_num 不是 batch 的倍数，每个桶的零头会被截掉；"
-                          "把预设的 dataset.num_repeats 设成 auto 就不会")
+            warn("num_repeats * cache_shuffle_num is not a multiple of batch size; "
+                 "partial buckets will be truncated (set dataset.num_repeats: auto to avoid)")
         if small := buckets.buckets_smaller_than_a_batch:
-            console.print(f"[dim]{small} 个桶的图片不足一个 batch，它们的 batch 里会重复出现同一张图")
+            info(f"{small} bucket(s) smaller than batch size (images will repeat within a batch)")
 
     def _write_view_and_configs(self, view_dir: Path) -> None:
-        with console.status("正在生成训练视图 ..."):
-            view = materialize_anima_view(self.dataset_dir, self.selection.records, view_dir, self.preset.caption)
-        console.print(f"训练视图: {view.path}（更新 caption {view.captions_written:,} 个）")
+        with status("materializing training view..."):
+            view = materialize_anima_view(
+                self.dataset_dir, self.selection.records, view_dir, self.preset.caption,
+                white_bg_loss_weight=self.preset.train.dataset.white_bg_loss_weight,
+                state=self.state,
+            )
+        info(f"view: {view.path} ({view.captions_written:,} captions written)")
 
         layout, settings = self.layout, self.preset.train
         layout.checkpoints.mkdir(parents=True, exist_ok=True)
@@ -134,7 +141,7 @@ class TrainingJob:
             if removed is None:
                 return None
             if removed.directories:
-                console.print(f"[dim]清理了分桶或分辨率变化后不再用到的编码缓存: {human_size(removed.size)}")
+                info(f"cleaned stale encoding cache: {human_size(removed.size)}")
             return run_session(self.layout, self.preset.train, self.preset.visual, self.buckets, resume_from,
                                self.uploader, self.previewer)
 
@@ -144,10 +151,10 @@ class TrainingJob:
             exit_code = self._run_with_locked_view(shared_view, resume_from)
             if exit_code is not None:
                 return exit_code
-            console.print(f"[dim]另一个训练正在使用 {shared_view}，本次使用独立训练视图 {self.layout.isolated_view}")
+            info(f"{shared_view} is in use; using isolated view {self.layout.isolated_view}")
         exit_code = self._run_with_locked_view(self.layout.isolated_view, resume_from)
         if exit_code is None:
-            raise CommandError(f"训练视图 {self.layout.isolated_view} 正被另一个进程占用")
+            raise CommandError(f"training view {self.layout.isolated_view} is locked by another process")
         return exit_code
 
 
@@ -156,47 +163,54 @@ def _locate_models(config: Config) -> AnimaModels:
     return locate_anima_models(config)
 
 
-def _select_and_bucket(dataset_dir: Path, preset: Preset) -> tuple[Selection, BucketPlan]:
+def _select_and_bucket(dataset_dir: Path, preset: Preset) -> tuple[DatasetState, Selection, BucketPlan]:
     quality_tags = QualityTags.of(
         dataset_dir, preset.caption.quality_tags, preset.caption.include_quality,
         thresholds=preset.caption.quality_thresholds,
     )
-    selection = select_images(dataset_dir, preset.select, quality_tags)
+    state, selection = curate_dataset(
+        dataset_dir,
+        preset.select,
+        preset.caption,
+        quality_tags=quality_tags,
+        white_bg_loss_weight=preset.train.dataset.white_bg_loss_weight,
+    )
     buckets = plan_dataset_buckets((image_aspect_ratio(dataset_dir / record.file) for record in selection.records),
                                    preset.train)
     if buckets.steps_per_epoch == 0:
-        raise CommandError(f"图片数少于 batch 大小 {preset.train.batch_size}，请用 --micro-batch-size-per-gpu 调小")
-    return selection, buckets
+        raise CommandError(f"fewer images than batch size {preset.train.batch_size}; "
+                           "reduce micro_batch_size_per_gpu in preset")
+    return state, selection, buckets
 
 
-def _previewer(layout: RunLayout, preset: Preset, selection: Selection, buckets: BucketPlan,
+def _previewer(layout: RunLayout, preset: Preset, state: DatasetState, selection: Selection, buckets: BucketPlan,
                models: AnimaModels, uploader: AutoUploader | None) -> Previewer:
     preview.ensure_installed()
     settings = preset.train
-    # sample_positive 会统一加在每条预览提示词前面，兜底抽训练集 caption 时不再叠一层单图质量词
     without_image_quality = replace(preset.caption, include_quality=False)
-    captions = [anima_caption(record, without_image_quality) for record in selection.records]
+    compiled_state = AnimaCaptionPass(without_image_quality).run(state)
+    captions = [compiled_state.compiled[record.key].caption_text for record in selection.records]
     return Previewer(layout, models, settings, preview.preview_size(buckets),
                      preview.pick_prompts(settings, captions), on_rendered=uploader.request if uploader else None)
 
 
-def _job(layout: RunLayout, dataset_dir: Path, preset: Preset, selection: Selection, buckets: BucketPlan,
-         models: AnimaModels, config: Config) -> TrainingJob:
+def _job(layout: RunLayout, dataset_dir: Path, preset: Preset, state: DatasetState, selection: Selection,
+         buckets: BucketPlan, models: AnimaModels, config: Config) -> TrainingJob:
     uploader = AutoUploader.connect(config, layout.root) if preset.train.auto_upload else None
-    previewer = (_previewer(layout, preset, selection, buckets, models, uploader)
+    previewer = (_previewer(layout, preset, state, selection, buckets, models, uploader)
                  if preset.train.renders_previews else None)
-    return TrainingJob(layout, dataset_dir, preset, selection, buckets, models, uploader, previewer)
+    return TrainingJob(layout, dataset_dir, preset, state, selection, buckets, models, uploader, previewer)
 
 
 def _check_settings(preset: Preset) -> None:
     try:
         check_settings(preset.train)
     except SettingsError as e:
-        raise CommandError(f"训练设置有误: {e}") from e
+        raise CommandError(f"invalid training settings: {e}") from e
     try:
         check_visual_settings(preset.visual, METRICS)
     except VisualSettingsError as e:
-        raise CommandError(f"visual 设置有误: {e}") from e
+        raise CommandError(f"invalid visual settings: {e}") from e
 
 
 def train(dataset: str, preset: Preset, name: str | None, assume_yes: bool, config: Config) -> int:
@@ -207,13 +221,13 @@ def train(dataset: str, preset: Preset, name: str | None, assume_yes: bool, conf
     run_name = dataset_name(name or f"{dataset_dir.name}_{datetime.now():%Y%m%d-%H%M}")
     layout = RunLayout(config.output_dir / run_name)
     if layout.root.exists():
-        raise CommandError(f"输出目录已存在: {layout.root}，请用 --name 指定其他名称；"
-                           f"继续中断的训练用 --resume {layout.name}")
+        raise CommandError(f"output directory already exists: {layout.root}",
+                           hint=f"pass --name <name>, or resume with 'llk -r {layout.name}'")
     preset = with_options_of_the_last_review(dataset_dir, preset)
-    selection, buckets = _select_and_bucket(dataset_dir, preset)
-    job = _job(layout, dataset_dir, preset, selection, buckets, models, config)
+    state, selection, buckets = _select_and_bucket(dataset_dir, preset)
+    job = _job(layout, dataset_dir, preset, state, selection, buckets, models, config)
     job.print_plan()
-    confirm_or_cancel("是否开始训练?", assume_yes)
+    confirm_or_cancel("Start training?", assume_yes)
 
     layout.root.mkdir(parents=True)
     write_manifest(layout, dataset_dir, len(selection.records), preset, buckets, models)
@@ -231,7 +245,7 @@ def _dataset_of_recorded_run(recorded_dataset: Path, config: Config) -> Path:
         return recorded_dataset
     moved_with_the_data_root = find_dataset(recorded_dataset.name, config.dataset_dir)
     if moved_with_the_data_root is None:
-        raise CommandError(f"找不到数据集 {recorded_dataset}")
+        raise CommandError(f"dataset not found: {recorded_dataset}")
     return moved_with_the_data_root
 
 
@@ -239,31 +253,30 @@ def resume(run: str, changed_since_started: PresetOverrides, assume_yes: bool, c
     models = _locate_models(config)
     layout = _find_run(run, config.output_dir)
     if layout is None:
-        raise CommandError(f"找不到训练输出 {run}（{config.output_dir} 下需要包含 {MANIFEST_FILE} 的目录）")
+        raise CommandError(f"run not found: {run} (expected {MANIFEST_FILE} under {config.output_dir})")
     state = diffpipe.latest_training_state(layout)
     if state is None:
         if layout.final_lora.exists():
-            console.print(f"[green]{layout.name} 已经训练完成")
+            ok(f"{layout.name} already completed")
             print_loras(layout)
             return ExitCode.OK
-        raise CommandError(f"{layout.root} 中没有保存的训练状态，无法续训")
+        raise CommandError(f"no saved training state in {layout.root}; cannot resume")
 
     recorded = read_manifest(layout)
     if recorded.preset.source:
-        console.print(f"[dim]预设: {recorded.preset.source}（沿用开始训练时的设置）")
+        info(f"preset: {recorded.preset.source} (inherited from run start)")
     if models.dit.name != recorded.dit_name:
-        raise CommandError(f"底模与开始训练时不同（原来 {recorded.dit_name}，现在 {models.dit.name}），无法续训")
+        raise CommandError(f"base model changed ({recorded.dit_name} -> {models.dit.name}); cannot resume")
     dataset_dir = _dataset_of_recorded_run(recorded.dataset, config)
 
-    selection, buckets = _select_and_bucket(dataset_dir, recorded.preset)
+    curated_state, selection, buckets = _select_and_bucket(dataset_dir, recorded.preset)
     if not recorded.same_buckets(buckets):
         images_when_recorded = UNKNOWN_IMAGE_COUNT if recorded.images is None else recorded.images
-        raise CommandError(f"数据集与开始训练时不同（原来选用 {images_when_recorded} 张，"
-                           f"现在 {len(selection.records):,} 张），无法续训")
+        raise CommandError(f"dataset changed ({images_when_recorded} -> {len(selection.records):,} images); cannot resume")
     preset = changed_since_started.apply_to(recorded.preset)
     _check_settings(preset)
-    job = _job(layout, dataset_dir, preset, selection, buckets, models, config)
+    job = _job(layout, dataset_dir, preset, curated_state, selection, buckets, models, config)
     job.print_plan()
-    console.print(f"从第 {state.step:,} / {preset.train.max_steps:,} 步继续")
-    confirm_or_cancel("是否继续训练?", assume_yes)
+    info(f"resuming from step {state.step:,} / {preset.train.max_steps:,}")
+    confirm_or_cancel("Resume training?", assume_yes)
     return job.run(config, state)

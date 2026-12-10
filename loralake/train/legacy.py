@@ -60,6 +60,6 @@ def with_epochs_converted_to_steps(settings: Mapping[str, object], steps_per_epo
         for epoch_setting, step_setting in STEP_SETTING_THAT_REPLACED.items():
             epochs = converted.pop(epoch_setting)
             if not isinstance(epochs, int):
-                raise TypeError(f"{epoch_setting} 的值 {epochs!r} 无效")
+                raise TypeError(f"invalid value for {epoch_setting}: {epochs!r}")
             converted[step_setting] = epochs * steps_per_epoch
     return converted

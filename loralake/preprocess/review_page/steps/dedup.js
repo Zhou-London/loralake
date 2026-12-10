@@ -1,9 +1,9 @@
+import {confirmGroup} from "../act.js";
 import {el, emptyView} from "../dom.js";
-import {api} from "../server.js";
-import {setSelection} from "../selection.js";
-import {DATA, S, emit, images, isKept} from "../state.js";
+import {setSelection} from "../selector.js";
+import {DATA, S, images, isKept} from "../store.js";
 import {human, matches, parseQuery, tagSet} from "../tags.js";
-import {full, thumb, tile, whyOutOfConditions} from "../tiles.js";
+import {full, thumb, tile, whyExcluded} from "../tiles.js";
 
 const LEAVING_MILLISECONDS = 300;
 const groupOf = new Map();
@@ -54,12 +54,10 @@ function autoDroppedCard({kept, copies}) {
 async function confirm(index) {
   const group = DATA.groups[index];
   if (settled(group)) return;
-  await api("/api/confirm", {group: index});
-  group.confirmed = true;
-  emit("imagesChanged", []);
+  await confirmGroup(index);
   const card = cardOf(index);
   if (!card) return;
-  paintGroup(card, group);
+  paintGroup(card, DATA.groups[index]);
   if (step.filter !== "pending") return;
   const next = card.nextElementSibling;
   const nextKey = next?.querySelector(".tile")?.dataset.key;
@@ -82,7 +80,7 @@ const step = {
   filter: "pending",
   dropsAsDuplicates: true,
   isOff: () => !DATA.options.dedup,
-  decorate: image => ({badge: whyOutOfConditions(image)}),
+  decorate: image => ({badge: whyExcluded(image)}),
 
   count() {
     const pending = pendingCount();

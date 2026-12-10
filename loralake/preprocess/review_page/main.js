@@ -1,32 +1,37 @@
-import {setQuality, toggleDrop} from "./actions.js";
-import {pinQuery, renderConditions} from "./conditions.js";
+import {redo, setQuality, toggleExclude, undo} from "./act.js";
+import "./action_bar.js";
+import {openDrawerWithDraft, renderActionsHeader, toggleDrawer} from "./actions_drawer.js";
 import {$, el} from "./dom.js";
 import "./panel.js";
-import {clickSelect, keepSelectionWithin, move, moveTo, selectAll, setSelection} from "./selection.js";
-import {DATA, S, emit, on, selectedInOrder} from "./state.js";
-import dedup from "./steps/dedup.js";
+import {clearSelection, clickSelect, keepSelectionWithin, move, moveTo, selectAll, setSelection} from "./selector.js";
+import {DATA, S, emit, on, selectedInOrder} from "./store.js";
 import buckets from "./steps/buckets.js";
+import dedup from "./steps/dedup.js";
 import allImages from "./steps/images.js";
 import tagger from "./steps/tagger.js";
+import whiteBg from "./steps/white_bg.js";
 import {attachSuggest} from "./suggest.js";
-import {rebuildTagIndex} from "./tags.js";
+import {queryToActionDraft, rebuildTagIndex} from "./tags.js";
 import {forgetTiles} from "./tiles.js";
 import {closeViewer, openViewer, toggleViewer, viewerIsOpen} from "./viewer.js";
 
-const STEPS_IN_PIPELINE_ORDER = [dedup, tagger, allImages, buckets];
+const STEPS_IN_PIPELINE_ORDER = [dedup, tagger, whiteBg, allImages, buckets];
 const REMEMBERED_STEP = "llkStep:" + DATA.dataset;
 const REMEMBERED_SIZE = "llkCell";
 const SEARCH_DELAY_MILLISECONDS = 180;
 const main = $("main");
 const search = $("search");
-const pin = $("pin");
+const toRule = $("toRule");
 
 function renderSteps() {
   const tabs = STEPS_IN_PIPELINE_ORDER.flatMap((step, index) => {
     const count = step.count();
-    const tab = el("button", {class: (step === S.step ? "on" : "") + (step.isOff?.() ? " off" : ""),
-                              onclick: () => show(step)},
-      el("span", {class: "number"}, index + 1), el("span", {class: "label"}, step.label),
+    const tab = el("button", {
+      class: (step === S.step ? "on" : "") + (step.isOff?.() ? " off" : ""),
+      onclick: () => show(step),
+    },
+      el("span", {class: "number"}, index + 1),
+      el("span", {class: "label"}, step.label),
       count ? el("span", {class: "count" + (count.needsAttention ? " alert" : "")},
                  count.images.toLocaleString()) : null);
     return index ? [el("span", {class: "arrow"}, "›"), tab] : [tab];
@@ -36,14 +41,15 @@ function renderSteps() {
 
 function renderToolbar() {
   const filterButton = ([key, label, count]) =>
-    el("button", {class: key === S.step.filter ? "on" : "", onclick: () => { S.step.filter = key; refresh(); }},
-       label, el("b", {}, count.toLocaleString()));
+    el("button", {
+      class: key === S.step.filter ? "on" : "",
+      "data-filter": key,
+      onclick: () => { S.step.filter = key; refresh(); },
+    }, label, el("b", {}, count.toLocaleString()));
   $("filters").replaceChildren(...S.step.filters().map(filterButton));
   $("filtersApart").replaceChildren(...(S.step.filtersApart?.() ?? []).map(filterButton));
   $("tools").replaceChildren(...(S.step.tools?.() ?? []));
-  $("conditions").hidden = !S.step.showsConditions;
-  if (S.step.showsConditions) renderConditions($("conditions"));
-  pin.hidden = !S.step.showsConditions || !search.value.trim();
+  toRule.hidden = !search.value.trim();
 }
 
 function renderMain() {
@@ -56,6 +62,7 @@ function refresh() {
   renderSteps();
   renderToolbar();
   renderMain();
+  renderActionsHeader();
 }
 
 function show(step, destination = {}) {
@@ -83,13 +90,15 @@ function moveVertically(direction, extend) {
 main.addEventListener("click", event => {
   const clicked = event.target.closest(".tile");
   if (!clicked) {
-    if (event.target === main || event.target.matches(".grid, .content")) setSelection([]);
+    if (event.target === main || event.target.matches(".grid, .content")) clearSelection();
     return;
   }
   const key = clicked.dataset.key;
   if (event.target.closest(".x")) {
     const keys = S.selected.has(key) ? selectedInOrder() : [key];
-    if (!S.step.onCornerButton?.(keys)) toggleDrop(keys, false);
+    if (!S.step.onCornerButton?.(keys)) {
+      toggleExclude(keys, false, S.step.dropsAsDuplicates ? "duplicate" : "");
+    }
     return;
   }
   clickSelect(key, event);
@@ -105,7 +114,7 @@ main.addEventListener("dblclick", event => {
 let searchTimer;
 const applySearch = () => { S.query = search.value; refresh(); };
 search.addEventListener("input", () => {
-  pin.hidden = !S.step.showsConditions || !search.value.trim();
+  toRule.hidden = !search.value.trim();
   clearTimeout(searchTimer);
   searchTimer = setTimeout(applySearch, SEARCH_DELAY_MILLISECONDS);
 });
@@ -121,11 +130,14 @@ attachSuggest(search, {
   },
 });
 
-pin.addEventListener("click", async () => {
-  await pinQuery(search.value);
-  search.value = "";
-  applySearch();
+toRule.addEventListener("click", () => {
+  const draft = queryToActionDraft(search.value);
+  if (draft) openDrawerWithDraft(draft);
 });
+
+$("undoBtn").addEventListener("click", () => undo());
+$("redoBtn").addEventListener("click", () => redo());
+$("drawerBtn").addEventListener("click", () => toggleDrawer());
 
 const size = $("size");
 size.value = localStorage.getItem(REMEMBERED_SIZE) || 180;
@@ -137,21 +149,35 @@ size.addEventListener("input", applySize);
 size.addEventListener("change", () => size.blur());
 
 document.addEventListener("keydown", event => {
-  if (event.target.matches("input:not([type=range])")) return;
+  if (event.target.matches("input:not([type=range]), select, textarea")) return;
   const key = event.key;
+  const mod = event.ctrlKey || event.metaKey;
   const horizontal = {ArrowRight: 1, ArrowLeft: -1}[key];
   const vertical = {ArrowDown: 1, ArrowUp: -1}[key];
-  if (key === "Escape") {
-    if (viewerIsOpen()) closeViewer(); else setSelection([]);
+  if (mod && key.toLowerCase() === "z" && !event.shiftKey) {
+    event.preventDefault();
+    if (DATA.actions?.canUndo) undo();
+  } else if (mod && ((key.toLowerCase() === "z" && event.shiftKey) || key.toLowerCase() === "y")) {
+    event.preventDefault();
+    if (DATA.actions?.canRedo) redo();
+  } else if (mod && key.toLowerCase() === "a") {
+    event.preventDefault();
+    selectAll();
+  } else if (key === "Escape") {
+    if (viewerIsOpen()) closeViewer();
+    else if (S.drawerOpen) toggleDrawer();
+    else clearSelection();
   } else if (key === "/") {
     event.preventDefault();
     search.focus();
     search.select();
-  } else if ((event.ctrlKey || event.metaKey) && key.toLowerCase() === "a") {
-    event.preventDefault();
-    selectAll();
-  } else if (event.ctrlKey || event.metaKey || event.altKey) {
+  } else if (mod || event.altKey) {
     return;
+  } else if (key.toLowerCase() === "m") {
+    event.preventDefault();
+    S.showMasks = !S.showMasks;
+    emit("masksToggled");
+    renderToolbar();
   } else if (horizontal) {
     event.preventDefault();
     move(horizontal, event.shiftKey);
@@ -167,10 +193,10 @@ document.addEventListener("keydown", event => {
     setQuality(selectedInOrder(), DATA.qualityChoices[Number(key) - 1].tier);
   } else if (DATA.qualityChoices?.length && S.selected.size && key === "0") {
     event.preventDefault();
-    setQuality(selectedInOrder(), null);
+    setQuality(selectedInOrder(), "auto");
   } else if (["d", "D", "Delete", "Backspace"].includes(key) && S.selected.size) {
     event.preventDefault();
-    toggleDrop(selectedInOrder(), true);
+    toggleExclude(selectedInOrder(), true, S.step.dropsAsDuplicates ? "duplicate" : "");
   } else if (key === " " || key === "Enter") {
     event.preventDefault();
     toggleViewer();

@@ -1,0 +1,116 @@
+preprocess:
+  trigger: "wuwa_official"
+  add_missing_tags: true
+  include_quality: true
+
+  quality_thresholds: [0.71, 0.45, 0.27]
+  quality_tags:
+    - [very aesthetic, masterpiece, best quality]
+    - [aesthetic, masterpiece, best quality]
+    - [displeasing, low quality]
+    - [very displeasing, worst quality, low quality]
+
+  prefix_tags: []
+  include_rating: false
+  include_year: false
+  include_artist: false
+
+  actions:
+    - exclude --tag-any ai-generated,ai-assisted,lowres,jpeg_artifacts,bad_anatomy,bad_hands,bad_feet,bad_proportions,bad_perspective
+    - exclude --smaller-than 512
+    - remove-tag absurdres,highres,novel_illustration,official_art,textless_cover_page
+    - remove-tag wuthering_waves
+
+train:
+  max_steps: 10000
+  micro_batch_size_per_gpu: 4
+  gradient_accumulation_steps: 1
+  save_every_n_steps: 500
+  warmup_steps: 100
+
+  # false (>80G) | true (full recompute) | selective (all heavy ops, 48G+) | selective:1..6 (top-N highest-value ops)
+  activation_checkpointing: selective:4
+  activation_checkpoint_interval: 1
+
+  uncond_fraction: 0.1
+  compile: true
+  compile_dynamic: true
+
+  # constant | cosine | linear
+  lr_scheduler: constant
+  ema_decay: 0.99
+
+  # > 0 switches MSE to Huber loss (e.g. 0.5) to dampen outlier spikes
+  huber_delta: 0
+
+  dataset:
+    resolutions: [768, 1024]
+    num_repeats: 1
+    cache_shuffle_num: 4
+    shuffle_tags: true
+    tag_dropout: 0
+    white_bg_loss_weight: 0.25
+    max_buckets: 9
+
+    # 0 uses smart regularization; > 0 forces every bucket to have at least N images
+    min_bucket_size: 0
+
+  adapter:
+    rank: 32
+
+    # Prodigy only accepts float32
+    dtype: bfloat16
+
+    # adaln_modulation
+    exclude_modules: []
+
+  optimizer:
+    # adamw_optimi | StableAdamW | AdamW8bitKahan | Prodigy
+    type: adamw_optimi
+    weight_decay: 0.01
+
+    # For Prodigy
+    d_coef: 1
+
+    # Ignored when Prodigy
+    lr: 4e-5
+
+  model:
+    llm_adapter_lr: 0
+
+    # 3 matches Anima's inference schedule; or set flux_shift: true for resolution-adaptive shift
+    shift: 3
+    flux_shift: true
+    cache_text_embeddings: false
+
+    # RTX 4090/5090/Hopper
+    fp8_matmul: true
+
+  # fa4 (B200/B300, fastest) | flash (RTX) | cudnn (RTX, Hopper)
+  attention_backend: cudnn
+
+  sample_count: 2
+  sample_start_step: 0
+  sample_baseline: true
+  sample_prompts: [
+      "1girl, lily (wuthering waves), wuthering waves, bare shoulders, black dress,
+      black veil, bottle, bow, braid, breasts, chest bow, copyright name, detached sleeves, dress, flower, hair flower, hair
+      ornament, holding, holding bottle, lily (flower), logo, long hair, perfume bottle, purple hair, small breasts, solo,
+      tacet mark (wuthering waves), thighhighs, veil, white bow, white flower, white thighhighs, white veil, bug, parted lips,
+      hair between eyes, butterfly, hand on own chest",
+
+      ""
+    ]
+  sample_positive: "very aesthetic, masterpiece, best quality"
+  sample_negative: "worst quality, low quality, score_1, score_2, score_3, artist name, blurry, jpeg artifacts, chromatic aberration, logo, watermark, copyright notice"
+  sample_seeds: [1]
+  sample_steps: 30
+  sample_cfg: 5
+  sample_preload: true
+  sample_pause: true
+  auto_upload: true
+
+visual:
+  charts: [loss, grad_norm]
+  average_fraction: 0.1
+  average_min_steps: 10

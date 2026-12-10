@@ -438,6 +438,8 @@ With `sample_count` above 0 in the preset's `train`, after every save of the LoR
 - Positive prompts are given in `sample_prompts` and used in turn; without them, a fixed few captions are picked from the training set. `sample_positive` is the shared part put in front of every positive prompt, for quality words. The negative prompt is in `sample_negative`, shared by all images, and defaults to the one recommended on Anima's model card. Leaving either empty means it is not used.
 - The seed of each image is in `sample_seeds` (such as `[1, 2, 3, 4]`, as many as `sample_count`); without it they are 1, 2, 3, ... Prompts and seeds stay the same from save to save, so the effect of different step counts can be compared directly.
 - The width and height of the images take the aspect ratio with the most images in the training set, with the same area as the training resolution; with several resolutions the largest is used.
+- `sample_start_step` (`0` by default): start rendering preview images from this step (inclusive). Earlier saves still save and upload the LoRA as usual without rendering previews or pausing training; if greater than `max_steps`, all previews (including the final LoRA) are skipped.
+- `sample_baseline` (on by default): before training starts, render a baseline set of preview images with the base model alone (`<name>-000000-<number>.png`) for direct comparison against later checkpoints; VRAM is freed before training begins, and `--resume` skips re-rendering it.
 - `sample_pause` (on by default): while rendering, training waits between two steps and gives up its cached GPU memory, and goes on when this save's images are done, so rendering and training do not compete for GPU memory. Turned off, both run at the same time, which takes another base model's worth of GPU memory and slows both down.
 - When rendering fails, for lack of GPU memory or other reasons, only a notice is shown and training is not affected; the log is in `samples/sample.log`. Training waits at most "120 seconds + 60 seconds per image" and goes on by itself after that.
 - `sample_preload` (on by default): the base model, text encoder and VAE used for rendering are loaded when training starts and kept, so they are not loaded again at every save (measured to save about 20 seconds each time). The models stay in main memory (about 6 GB), take GPU memory only while rendering and go back to main memory afterwards, leaving the GPU memory to training. When main memory is tight (on Colab, for example) turn it off, and the models are loaded for each rendering and released afterwards.
@@ -525,7 +527,7 @@ train:
   ema_decay: 0            # CPU fp32 EMA decay for LoRA weights (e.g. 0.99), 0 disables EMA
   huber_delta: 0          # > 0 switches MSE to Huber loss to dampen outlier spikes, 0 uses MSE
   save_every_n_steps: 200 # save the LoRA every this many steps; llk saves the training state too (for --resume); always saved at the end
-  activation_checkpointing: true   # activation checkpointing, saves GPU memory
+  activation_checkpointing: true   # activation checkpointing: true (full recompute), false (none), selective (full SAC), selective:1..6 (keep top-N highest-value ops)
   uncond_fraction: 0      # share of samples trained with an empty caption
   compile: false          # compile the model with torch.compile: the first step takes about half a minute longer, every step after is faster; results are not bit-identical to the uncompiled model
   dataset:
@@ -556,6 +558,8 @@ train:
     cache_text_embeddings: true # pre-cache text embeddings; set false for online encoding with shuffle_tags / tag_dropout
   attention_backend: flash   # attention backend: flash, cudnn or fa4 (see "Attention backend")
   sample_count: 0         # how many preview images to render after every save of the LoRA, 0 is none (see "Preview images during training")
+  sample_start_step: 0    # start rendering preview images from this step (inclusive), 0 renders at every save; > max_steps skips all previews
+  sample_baseline: true   # render a base-model baseline set (<name>-000000-<number>.png) before training starts
   sample_prompts: []      # positive prompts of the preview images (a list), used in turn; without them a fixed few captions are picked from the training set
   sample_positive: "masterpiece, best quality, score_7"
                           # the shared part put in front of every positive prompt, for quality words; empty adds nothing

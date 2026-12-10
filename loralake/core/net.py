@@ -132,7 +132,7 @@ async def request(client: httpx.AsyncClient, method: str, url: str, *, params: Q
             await asyncio.sleep(backoff_delay(attempt))
             continue
         return response
-    raise RequestError(f"{method} {url} 失败: {last_error!r}")
+    raise RequestError(f"{method} {url} failed: {last_error!r}")
 
 
 def _chunks_of(file: Path) -> Iterator[bytes]:
@@ -166,8 +166,8 @@ async def download_verified(client: httpx.AsyncClient, remote: RemoteFile, targe
                         on_progress(file.tell(), total)
         if digest.hexdigest() != remote.sha256:
             unfinished.unlink()
-            raise RequestError(f"下载到的 {target.name} 校验值不对，已丢弃", hint="重新运行会重新下载")
+            raise RequestError(f"checksum mismatch for {target.name} (discarded)", hint="re-run to download again")
         os.replace(unfinished, target)
     except (httpx.HTTPError, OSError) as e:
-        raise RequestError(f"{target.name} 下载失败: {e!r}",
-                           hint=f"重新运行会从断点继续；也可以手动下载 {remote.url} 放到 {target}") from e
+        raise RequestError(f"failed to download {target.name}: {e!r}",
+                           hint=f"re-run to resume, or place {remote.url} at {target}") from e

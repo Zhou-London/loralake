@@ -18,11 +18,21 @@ type TomlValue = TomlScalar | list[TomlScalar]
 type TomlTable = Mapping[str, TomlValue | TomlTable]
 type Prompts = tuple[str, ...]
 type CountOrAuto = int | Literal["auto"]
-type ActivationCheckpointing = bool | Literal["selective"]
+type SelectiveCheckpointingLevel = Literal[
+    "selective:1", "selective:2", "selective:3", "selective:4", "selective:5", "selective:6",
+]
+type ActivationCheckpointing = bool | Literal["selective"] | SelectiveCheckpointingLevel
 
 AUTO: Literal["auto"] = "auto"
 SELECTIVE_CHECKPOINTING: Literal["selective"] = "selective"
-ACTIVATION_CHECKPOINTING_MODES: tuple[ActivationCheckpointing, ...] = (False, True, SELECTIVE_CHECKPOINTING)
+SELECTIVE_CHECKPOINT_MIN_LEVEL = 1
+SELECTIVE_CHECKPOINT_MAX_LEVEL = 6
+SELECTIVE_CHECKPOINT_LEVELS: tuple[SelectiveCheckpointingLevel, ...] = (
+    "selective:1", "selective:2", "selective:3", "selective:4", "selective:5", "selective:6",
+)
+ACTIVATION_CHECKPOINTING_MODES: tuple[ActivationCheckpointing, ...] = (
+    False, True, SELECTIVE_CHECKPOINTING, *SELECTIVE_CHECKPOINT_LEVELS,
+)
 
 
 class SettingsError(LoralakeError):
@@ -54,6 +64,7 @@ class DatasetSettings:
     # 在线编码文本（model.cache_text_embeddings = false）时每一步动态随机打乱普通 tag、随机丢弃普通 tag
     shuffle_tags: bool = False
     tag_dropout: float = 0.0
+    white_bg_loss_weight: float = 1.0
     # 自动分桶的桶数上限、每桶最少图片数（小于它时自动并入最近邻桶），或直接手动指定宽高比列表
     max_buckets: int = MAX_BUCKETS
     min_bucket_size: int = 0
@@ -62,11 +73,11 @@ class DatasetSettings:
     def repeats_with(self, batch_size: int) -> Repeats:
         cache_shuffle_num = batch_size if self.cache_shuffle_num == AUTO else self.cache_shuffle_num
         if cache_shuffle_num < 0:
-            raise SettingsError(f"dataset.cache_shuffle_num 不能小于 0（现在是 {cache_shuffle_num}）")
+            raise SettingsError(f"dataset.cache_shuffle_num must be >= 0 (got {cache_shuffle_num})")
         captions = max(cache_shuffle_num, 1)
         num_repeats = batch_size // math.gcd(captions, batch_size) if self.num_repeats == AUTO else self.num_repeats
         if num_repeats < 1:
-            raise SettingsError(f"dataset.num_repeats 不能小于 1（现在是 {num_repeats}）")
+            raise SettingsError(f"dataset.num_repeats must be >= 1 (got {num_repeats})")
         return Repeats(num_repeats, cache_shuffle_num)
 
 
@@ -131,6 +142,8 @@ class TrainSettings:
     optimizer: OptimizerSettings = field(default_factory=OptimizerSettings)
     attention_backend: str = guard.FLASH_ATTENTION
     sample_count: int = 0
+    sample_start_step: int = 0
+    sample_baseline: bool = True
     sample_prompts: Prompts = ()
     sample_positive: str = "masterpiece, best quality, score_7"
     sample_negative: str = ("worst quality, low quality, score_1, score_2, score_3, artist name, blurry, "
@@ -156,11 +169,18 @@ class TrainSettings:
 
     @property
     def renders_previews(self) -> bool:
-        return self.sample_count > 0
+        return self.sample_count > 0 and self.sample_start_step <= self.max_steps
+
+    @property
+    def renders_baseline_previews(self) -> bool:
+        return self.renders_previews and self.sample_baseline
+
+    def renders_previews_at(self, step: int) -> bool:
+        return self.sample_count > 0 and step >= self.sample_start_step
 
     @property
     def pauses_training_for_previews(self) -> bool:
-        return self.renders_previews and self.sample_pause
+        return self.renders_previews and self.sample_pause and self.sample_start_step < self.max_steps
 
     @property
     def preview_seeds(self) -> list[int]:
@@ -177,7 +197,7 @@ MAXIMUM_AR_BUCKETS = 16
 MINIMUM_OF_INTEGER_SETTING = {
     "adapter.rank": 1, "max_steps": 1, "micro_batch_size_per_gpu": 1, "gradient_accumulation_steps": 1,
     "save_every_n_steps": 1, "activation_checkpoint_interval": 1, "warmup_steps": 0, "sample_count": 0,
-    "sample_steps": 1, "dataset.min_bucket_size": 0,
+    "sample_start_step": 0, "sample_steps": 1, "dataset.min_bucket_size": 0,
 }
 # diffusion-pipe 的 train.py 按名字（不分大小写）认前三个优化器。它们带 Kahan 补偿、收得下 AdamW 的参数
 # （lr、betas、weight_decay、eps）：LoRA 权重是 bf16，diffusion-pipe 的文档说 bf16 训练要有 Kahan 补偿才算正确。
@@ -208,86 +228,103 @@ def _is_same_optimizer(name: str, other: str) -> bool:
 
 def _check_resolutions(resolutions: tuple[int, ...]) -> None:
     if not 1 <= len(resolutions) <= MAXIMUM_RESOLUTIONS:
-        raise SettingsError(f"dataset.resolutions 要写 1～{MAXIMUM_RESOLUTIONS} 个分辨率（现在是 {list(resolutions)}）")
+        raise SettingsError(f"dataset.resolutions expects 1..{MAXIMUM_RESOLUTIONS} values (got {list(resolutions)})")
     if min(resolutions) < MINIMUM_RESOLUTION:
-        raise SettingsError(f"dataset.resolutions 不能小于 {MINIMUM_RESOLUTION}（现在有 {min(resolutions)}）")
+        raise SettingsError(f"dataset.resolutions must be >= {MINIMUM_RESOLUTION} (got {min(resolutions)})")
     in_order = sorted(resolutions)
     for lower, higher in zip(in_order, in_order[1:]):
-        # 离得再近，同一个宽高比在两个分辨率下会取整成同一个尺寸，diffusion-pipe 把它们并成一个桶
         if higher - lower < SIZE_MULTIPLE:
-            raise SettingsError(f"dataset.resolutions 里的分辨率至少要相差 {SIZE_MULTIPLE}（现在有 {lower} 和 {higher}）")
+            raise SettingsError(
+                f"dataset.resolutions values must differ by at least {SIZE_MULTIPLE} (got {lower} and {higher})"
+            )
 
 
 def _check_exclude_modules(patterns: tuple[str, ...]) -> None:
     for pattern in patterns:
         if not pattern.strip():
-            raise SettingsError("adapter.exclude_modules 里不能有空字符串")
+            raise SettingsError("adapter.exclude_modules cannot contain empty strings")
         try:
             re.compile(pattern)
         except re.error as e:
-            raise SettingsError(f"adapter.exclude_modules 里的 {pattern!r} 不是合法的正则表达式: {e}") from e
+            raise SettingsError(f"invalid regex in adapter.exclude_modules ({pattern!r}): {e}") from e
 
 
 def check_settings(settings: TrainSettings) -> None:
     for name, minimum in MINIMUM_OF_INTEGER_SETTING.items():
         if (value := attrgetter(name)(settings)) < minimum:
-            raise SettingsError(f"{name} 不能小于 {minimum}（现在是 {value}）")
-    settings.repeats  # 取值不合法时报错
+            raise SettingsError(f"{name} must be >= {minimum} (got {value})")
+    settings.repeats
     _check_resolutions(settings.dataset.resolutions)
     _check_exclude_modules(settings.adapter.exclude_modules)
     if not 1 <= settings.dataset.max_buckets <= MAXIMUM_AR_BUCKETS:
-        raise SettingsError(f"dataset.max_buckets 应在 1～{MAXIMUM_AR_BUCKETS} 之间（现在是 {settings.dataset.max_buckets}）")
+        raise SettingsError(f"dataset.max_buckets must be within 1..{MAXIMUM_AR_BUCKETS} (got {settings.dataset.max_buckets})")
     if len(settings.dataset.ar_buckets) > MAXIMUM_AR_BUCKETS:
-        raise SettingsError(f"dataset.ar_buckets 最多写 {MAXIMUM_AR_BUCKETS} 个宽高比（现在有 {len(settings.dataset.ar_buckets)} 个）")
+        raise SettingsError(
+            f"dataset.ar_buckets supports at most {MAXIMUM_AR_BUCKETS} ratios (got {len(settings.dataset.ar_buckets)})"
+        )
     if bad_ratios := [r for r in settings.dataset.ar_buckets if not _is_finite_and(r, 0, exclusive=True)]:
-        raise SettingsError(f"dataset.ar_buckets 里的宽高比应大于 0（现在有 {bad_ratios[0]:g}）")
+        raise SettingsError(f"dataset.ar_buckets ratios must be > 0 (got {bad_ratios[0]:g})")
     if not (math.isfinite(settings.dataset.tag_dropout) and 0 <= settings.dataset.tag_dropout < 1):
-        raise SettingsError(f"dataset.tag_dropout 应在 [0, 1) 之间（现在是 {settings.dataset.tag_dropout:g}）")
+        raise SettingsError(f"dataset.tag_dropout must be in [0, 1) (got {settings.dataset.tag_dropout:g})")
+    if not (math.isfinite(settings.dataset.white_bg_loss_weight) and 0 < settings.dataset.white_bg_loss_weight <= 1):
+        raise SettingsError(
+            f"dataset.white_bg_loss_weight must be in (0, 1] (got {settings.dataset.white_bg_loss_weight:g})"
+        )
     if settings.model.cache_text_embeddings and (settings.dataset.shuffle_tags or settings.dataset.tag_dropout > 0):
-        raise SettingsError("dataset.shuffle_tags 和 dataset.tag_dropout 需要在线编码文本才能每步生效；"
-                            "请把 model.cache_text_embeddings 设成 false")
+        raise SettingsError(
+            "dataset.shuffle_tags and dataset.tag_dropout require online text encoding; "
+            "set model.cache_text_embeddings: false"
+        )
     if not _is_finite_and(settings.optimizer.lr, 0, exclusive=True):
-        raise SettingsError(f"optimizer.lr 应大于 0（现在是 {settings.optimizer.lr:g}）")
+        raise SettingsError(f"optimizer.lr must be > 0 (got {settings.optimizer.lr:g})")
     if settings.warmup_steps >= settings.max_steps:
-        raise SettingsError(f"warmup_steps（{settings.warmup_steps}）应小于 max_steps（{settings.max_steps}）")
+        raise SettingsError(f"warmup_steps ({settings.warmup_steps}) must be < max_steps ({settings.max_steps})")
     if settings.lr_scheduler not in LR_SCHEDULERS:
-        raise SettingsError(f"不支持的 lr_scheduler {settings.lr_scheduler}（可用: {', '.join(LR_SCHEDULERS)}）")
+        raise SettingsError(f"unsupported lr_scheduler: {settings.lr_scheduler} (valid: {', '.join(LR_SCHEDULERS)})")
     if not (math.isfinite(settings.ema_decay) and 0 <= settings.ema_decay < 1):
-        raise SettingsError(f"ema_decay 应在 [0, 1) 之间（现在是 {settings.ema_decay:g}）")
+        raise SettingsError(f"ema_decay must be in [0, 1) (got {settings.ema_decay:g})")
     for name in ("optimizer.weight_decay", "model.llm_adapter_lr", "huber_delta"):
         if not _is_finite_and(value := attrgetter(name)(settings), 0):
-            raise SettingsError(f"{name} 不能小于 0（现在是 {value:g}）")
+            raise SettingsError(f"{name} must be >= 0 (got {value:g})")
     if settings.adapter.dtype not in ADAPTER_DTYPES:
-        raise SettingsError(f"不支持的 adapter.dtype {settings.adapter.dtype}（可用: {', '.join(ADAPTER_DTYPES)}）")
+        raise SettingsError(f"unsupported adapter.dtype: {settings.adapter.dtype} (valid: {', '.join(ADAPTER_DTYPES)})")
     if settings.optimizer.estimates_step_size and settings.adapter.dtype != FULL_PRECISION_DTYPE:
-        # bf16 权重上比半个最小间隔还小的更新会被舍入掉，别的几个优化器靠 Kahan 补偿把它们攒回来
-        raise SettingsError(f"{PRODIGY} 没有 Kahan 补偿，不能训练 {settings.adapter.dtype} 的 LoRA 权重；"
-                            f"请把 adapter.dtype 设成 {FULL_PRECISION_DTYPE}，或者换一个优化器")
+        raise SettingsError(
+            f"{PRODIGY} lacks Kahan summation and cannot train {settings.adapter.dtype} LoRA weights; "
+            f"set adapter.dtype: {FULL_PRECISION_DTYPE} or choose another optimizer"
+        )
     if not _is_finite_and(settings.optimizer.d_coef, 0, exclusive=True):
-        raise SettingsError(f"optimizer.d_coef 应大于 0（现在是 {settings.optimizer.d_coef:g}）")
+        raise SettingsError(f"optimizer.d_coef must be > 0 (got {settings.optimizer.d_coef:g})")
     if settings.optimizer.estimates_step_size and settings.model.llm_adapter_lr > 0:
-        # pytorch_optimizer 的 Prodigy 只看第一个参数组的学习率，别的组写多少都按它来
-        raise SettingsError(f"{PRODIGY} 对所有参数用同一个步长，不能给 LLM adapter 单独设学习率；"
-                            f"请把 model.llm_adapter_lr 设成 0（现在是 {settings.model.llm_adapter_lr:g}），或者换一个优化器")
+        raise SettingsError(
+            f"{PRODIGY} shares one step size across all parameters; "
+            f"set model.llm_adapter_lr: 0 (got {settings.model.llm_adapter_lr:g}) or choose another optimizer"
+        )
     if not _is_finite_and(settings.model.shift, 0, exclusive=True):
-        raise SettingsError(f"model.shift 应大于 0（现在是 {settings.model.shift:g}）")
+        raise SettingsError(f"model.shift must be > 0 (got {settings.model.shift:g})")
     if settings.sample_seeds and len(settings.sample_seeds) != settings.sample_count:
-        raise SettingsError(f"sample_seeds 写了 {len(settings.sample_seeds)} 个种子，应和 sample_count"
-                            f"（{settings.sample_count}）一样多；不写就是 1, 2, 3, ...")
+        raise SettingsError(
+            f"sample_seeds length ({len(settings.sample_seeds)}) must match sample_count ({settings.sample_count})"
+        )
     if out_of_range := [seed for seed in settings.sample_seeds if not 0 <= seed < MAX_SEED]:
-        raise SettingsError(f"sample_seeds 里的种子应在 0～{MAX_SEED - 1} 之间（现在有 {out_of_range[0]}）")
+        raise SettingsError(f"sample_seeds values must be in 0..{MAX_SEED - 1} (got {out_of_range[0]})")
     if not _is_finite_and(settings.sample_cfg, 1):
-        raise SettingsError(f"sample_cfg 不能小于 1（现在是 {settings.sample_cfg:g}）")
+        raise SettingsError(f"sample_cfg must be >= 1 (got {settings.sample_cfg:g})")
     if not (math.isfinite(settings.uncond_fraction) and 0 <= settings.uncond_fraction <= 1):
-        raise SettingsError(f"uncond_fraction 应在 0～1 之间（现在是 {settings.uncond_fraction:g}）")
+        raise SettingsError(f"uncond_fraction must be in 0..1 (got {settings.uncond_fraction:g})")
     if not any(_is_same_optimizer(settings.optimizer.type, name) for name in OPTIMIZERS):
-        raise SettingsError(f"不支持的 optimizer.type {settings.optimizer.type}（可用: {', '.join(OPTIMIZERS)}）")
+        raise SettingsError(f"unsupported optimizer.type: {settings.optimizer.type} (valid: {', '.join(OPTIMIZERS)})")
     if settings.attention_backend not in guard.ATTENTION_BACKENDS:
-        raise SettingsError(f"不支持的 attention_backend {settings.attention_backend}"
-                            f"（可用: {', '.join(guard.ATTENTION_BACKENDS)}）")
+        raise SettingsError(
+            f"unsupported attention_backend: {settings.attention_backend} "
+            f"(valid: {', '.join(guard.ATTENTION_BACKENDS)})"
+        )
     if settings.activation_checkpointing not in ACTIVATION_CHECKPOINTING_MODES:
-        raise SettingsError(f"不支持的 activation_checkpointing {settings.activation_checkpointing!r}"
-                            f"（可用: false, true, {SELECTIVE_CHECKPOINTING}）")
+        raise SettingsError(
+            f"unsupported activation_checkpointing: {settings.activation_checkpointing!r} "
+            f"(valid: false, true, {SELECTIVE_CHECKPOINTING}, "
+            f"{SELECTIVE_CHECKPOINTING}:{SELECTIVE_CHECKPOINT_MIN_LEVEL}..{SELECTIVE_CHECKPOINT_MAX_LEVEL})"
+        )
 
 
 def _toml_value(value: TomlValue) -> str:
@@ -330,6 +367,10 @@ def dataset_config(view_dir: Path, settings: TrainSettings, buckets: BucketPlan)
     if settings.dataset.tag_dropout > 0:
         general["tag_dropout"] = settings.dataset.tag_dropout
     directory: dict[str, TomlValue] = {"path": view_dir.as_posix()}
+    if settings.dataset.white_bg_loss_weight < 1.0:
+        masks_dir = view_dir / f".masks_w{int(round(settings.dataset.white_bg_loss_weight * 100)):03d}"
+        if masks_dir.is_dir() and any(masks_dir.iterdir()):
+            directory["mask_path"] = masks_dir.as_posix()
     return to_toml(general) + "\n[[directory]]\n" + to_toml(directory)
 
 
@@ -383,6 +424,8 @@ def _guard_table(settings: TrainSettings) -> dict[str, TomlValue]:
                                    guard.ATTENTION_BACKEND: settings.attention_backend}
     if settings.pauses_training_for_previews:
         table[guard.PAUSE_AFTER_SAVE_SECONDS] = PAUSE_BASE_SECONDS + PAUSE_SECONDS_PER_SAMPLE * settings.sample_count
+        if settings.sample_start_step > 0:
+            table[guard.SAMPLE_START_STEP] = settings.sample_start_step
     return table
 
 

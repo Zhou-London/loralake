@@ -7,8 +7,9 @@ from typing import TYPE_CHECKING, NotRequired, Required, TypedDict
 from .core.buckets import BucketPlan
 from .core.errors import LoralakeError
 from .core.jsonio import parse_json
-from .preprocess.anima import AnimaCaptionOptions
-from .preprocess.curation import SelectOptions
+from .preprocess.passes.action import legacy_preset_actions
+from .preprocess.state import SelectOptions
+from .preprocess.strategies.anima import AnimaCaptionOptions
 from .presets import Preset, PresetError, apply_options
 from .train import diffpipe
 from .train.layout import RunLayout
@@ -41,8 +42,9 @@ class ManifestJson(TypedDict, total=False):
     preset: str | None
     dataset: Required[str]
     images: int
+    actions: list[str]
     include_images: list[str]
-    exclude_images: Required[list[str]]
+    exclude_images: list[str]
     min_size: int
     dedup: int | bool | None
     add_missing_tags: bool
@@ -59,7 +61,7 @@ def _sets_sorted_and_paths_as_text(value: object) -> list[str] | str:
         return sorted(value)
     if isinstance(value, Path):
         return str(value)
-    raise TypeError(f"无法序列化 {type(value).__name__}")
+    raise TypeError(f"cannot serialize {type(value).__name__}")
 
 
 def _as_json[Shape](options: "DataclassInstance", shape: type[Shape]) -> Shape:
@@ -73,9 +75,7 @@ def write_manifest(layout: RunLayout, dataset_dir: Path, images: int, preset: Pr
         "preset": str(preset.source) if preset.source else None,
         "dataset": str(dataset_dir),
         "images": images,
-        "include_images": sorted(preset.select.include_images),
-        "exclude_images": sorted(preset.select.exclude_images),
-        "min_size": preset.select.min_size,
+        "actions": list(preset.select.actions),
         "dedup": preset.select.dedup,
         "add_missing_tags": preset.select.add_missing_tags,
         "caption": _as_json(preset.caption, dict[str, object]),
@@ -104,17 +104,33 @@ class RecordedRun:
         return _as_json(buckets, BucketsJson) == as_recorded_now
 
 
-def _recorded_select(manifest: ManifestJson) -> SelectOptions:
+def _legacy_remove_tags(caption: dict[str, object]) -> tuple[str, ...]:
+    raw = caption.get("remove_tags")
+    if isinstance(raw, list) and all(isinstance(item, str) for item in raw):
+        return tuple(raw)
+    return ()
+
+
+def _recorded_select(manifest: ManifestJson, caption: dict[str, object]) -> SelectOptions:
     dedup = manifest.get("dedup")
     if dedup is not None and not isinstance(dedup, int):
-        raise TypeError(f"dedup 的值 {dedup!r} 无效")
+        raise TypeError(f"invalid dedup value: {dedup!r}")
     # 以前开启去重时记的是 pHash 距离上限（可以是 0），关闭时记 null
     was_on = dedup is not None and dedup is not False
-    return SelectOptions(include_images=frozenset(manifest.get("include_images", [])),
-                         exclude_images=frozenset(manifest["exclude_images"]),
-                         min_size=int(manifest.get("min_size", 0)),
-                         dedup=was_on,
-                         add_missing_tags=manifest.get("add_missing_tags", False))
+    if "actions" in manifest:
+        actions = tuple(manifest["actions"])
+    else:
+        actions = legacy_preset_actions(
+            include_images=manifest.get("include_images", []),
+            exclude_images=manifest.get("exclude_images", []),
+            min_size=int(manifest.get("min_size", 0)),
+            remove_tags=_legacy_remove_tags(caption),
+        )
+    return SelectOptions(
+        actions=actions,
+        dedup=was_on,
+        add_missing_tags=manifest.get("add_missing_tags", False),
+    )
 
 
 def _recorded_settings(manifest: ManifestJson) -> TrainSettings:
@@ -130,14 +146,17 @@ def read_manifest(layout: RunLayout) -> RecordedRun:
     try:
         manifest = parse_json(layout.manifest.read_text(encoding="utf-8"), ManifestJson)
         preset_file = manifest.get("preset")
+        caption_data = dict(manifest["caption"])
+        select = _recorded_select(manifest, caption_data)
+        caption_data.pop("remove_tags", None)
         preset = Preset(
             source=Path(preset_file) if preset_file else None,
-            select=_recorded_select(manifest),
-            caption=apply_options(AnimaCaptionOptions(), manifest["caption"], "caption"),
+            select=select,
+            caption=apply_options(AnimaCaptionOptions(), caption_data, "caption"),
             train=_recorded_settings(manifest),
             visual=apply_options(VisualSettings(), manifest.get("visual", {}), "visual"),
         )
         return RecordedRun(preset=preset, dataset=Path(manifest["dataset"]), images=manifest.get("images"),
                            dit_name=Path(manifest["models"]["dit"]).name, buckets=manifest["buckets"])
     except (OSError, ValueError, KeyError, TypeError, PresetError) as e:
-        raise ManifestError(f"无法读取 {layout.manifest}: {e}") from e
+        raise ManifestError(f"failed to read {layout.manifest}: {e}") from e

@@ -51,8 +51,8 @@ class Hub:
     @classmethod
     def connect(cls, config: Config, write: bool) -> Self:
         if not config.hf_token:
-            kind = "write" if write else "read 或 write"
-            raise HubError(f"config 里没有 HF_API_KEY。在 {TOKEN_URL} 生成一个 {kind} 权限的 token 填进去")
+            kind = "write" if write else "read or write"
+            raise HubError(f"missing HF_API_KEY in config (create a {kind} token at {TOKEN_URL})")
         if config.proxy:
             os.environ.setdefault("HTTPS_PROXY", config.proxy)
             os.environ.setdefault("HTTP_PROXY", config.proxy)
@@ -61,7 +61,7 @@ class Hub:
             return cls(api, config.hf_repo)
         account = api.whoami()
         if write and _token_role(account) == READ_ONLY_ROLE:
-            raise HubError(f"HF_API_KEY 是只读 token，上传需要 write 权限。在 {TOKEN_URL} 重新生成一个")
+            raise HubError(f"HF_API_KEY is read-only; upload requires write access ({TOKEN_URL})")
         return cls(api, config.hf_repo or f"{account['name']}/{DEFAULT_REPO_NAME}")
 
     def url(self, path: str) -> str:
@@ -115,7 +115,7 @@ def describe_error(error: Exception) -> str:
     if isinstance(error, HubError):
         return str(error)
     if isinstance(error, RepositoryNotFoundError):
-        return "仓库不存在，或者 HF_API_KEY 没有访问权限。先用 llk --upload 上传过才会创建仓库"
+        return "repository not found or HF_API_KEY lacks access (run llk --upload first to create it)"
     if isinstance(error, HfHubHTTPError):
-        return f"Hugging Face 返回错误：{error}"
-    return f"网络错误：{error}"
+        return f"Hugging Face error: {error}"
+    return f"network error: {error}"

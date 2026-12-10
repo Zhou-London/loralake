@@ -78,7 +78,7 @@ def pack_dataset(dataset_dir: Path, archive: Path) -> PackedArchive:
     archive.parent.mkdir(parents=True, exist_ok=True)
     with (replaced_atomically(archive) as partial, byte_progress() as progress,
           tarfile.open(partial, "w:zst", options=_compression_options()) as tar):
-        task = progress.add_task("打包", total=total_bytes)
+        task = progress.add_task("pack", total=total_bytes)
         for path in files:
             name_in_archive = f"{dataset_dir.name}/{path.relative_to(dataset_dir).as_posix()}"
             tar.add(path, arcname=name_in_archive, recursive=False,
@@ -100,7 +100,7 @@ def packed_dataset_name(archive: Path) -> str:
         first = tar.next()
     name = first.name.split("/", 1)[0] if first else ""
     if name in NOT_A_DIRECTORY_NAME:
-        raise ArchiveError(f"{archive} 不是 llk --pack 生成的数据集压缩包")
+        raise ArchiveError(f"{archive} is not a valid loralake dataset archive")
     return name
 
 
@@ -109,14 +109,14 @@ def _extract(archive: Path, dataset_name: str, target: Path) -> None:
 
     def only_inside_dataset(member: tarfile.TarInfo, destination: str) -> tarfile.TarInfo | None:
         if not member.name.startswith(f"{dataset_name}/"):
-            raise ArchiveError(f"{archive} 里有数据集目录之外的文件：{member.name}")
+            raise ArchiveError(f"unexpected path outside dataset in {archive}: {member.name}")
         checked = tarfile.data_filter(member, destination)
         if checked.isreg() and (mtime := checked.pax_headers.get(EXACT_MTIME_HEADER, "")).isdecimal():
             exact_mtime_of[checked.name] = int(mtime)
         return checked
 
     with (_reporting_corruption(), byte_progress() as progress,
-          progress.wrap_file(archive.open("rb"), total=archive.stat().st_size, description="解压") as compressed,
+          progress.wrap_file(archive.open("rb"), total=archive.stat().st_size, description="unpack") as compressed,
           tarfile.open(fileobj=compressed, mode="r|zst") as tar):
         tar.extractall(target, filter=only_inside_dataset)
     for name, mtime in exact_mtime_of.items():
@@ -132,7 +132,7 @@ def unpack_dataset(archive: Path, dataset_name: str, datasets_dir: Path) -> Path
         _extract(archive, dataset_name, staging)
         extracted = staging / dataset_name
         if not (extracted / METADATA_FILE).exists():
-            raise ArchiveError(f"{archive} 里没有 {METADATA_FILE}，不是数据集压缩包")
+            raise ArchiveError(f"{archive} is missing {METADATA_FILE}")
         replace_dir_on_same_filesystem(extracted, target)
     finally:
         shutil.rmtree(staging, ignore_errors=True)

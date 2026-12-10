@@ -8,7 +8,8 @@ import pytest
 from PIL import Image
 
 from loralake.core.dataset import METADATA_FILE, Record, available_records
-from loralake.preprocess.aesthetic import (
+from loralake.preprocess.fingerprint import file_signature
+from loralake.preprocess.passes.aesthetic import (
     MODEL_FILES,
     WEIGHTS_FILE,
     AestheticError,
@@ -19,15 +20,14 @@ from loralake.preprocess.aesthetic import (
     quality_tag_for,
     score_new_images,
 )
-from loralake.preprocess.anima import (
+from loralake.preprocess.passes.materialize import PREFIXES_FILE
+from loralake.preprocess.state import Curation
+from loralake.preprocess.strategies.anima import (
     AnimaCaptionOptions,
     anima_caption,
     anima_prefix_count,
     materialize_anima_view,
 )
-from loralake.preprocess.curation import Curation
-from loralake.preprocess.fingerprint import file_signature
-from loralake.preprocess.views import PREFIXES_FILE
 
 
 def _record(**tags: list[str]) -> Record:
@@ -105,10 +105,11 @@ def test_quality_tags_are_only_written_when_enabled_and_scored(tmp_path: Path) -
 def test_manual_quality_edits_in_review_override_or_clear_model_scores_in_captions(tmp_path: Path) -> None:
     dataset_dir = _dataset(tmp_path, (1, 2, 3))
     _scored(dataset_dir, {1: 0.85, 2: 0.82})
-    curation = Curation.load(dataset_dir)
-    curation.edit_quality("danbooru_1", 3, default_tier=1, default_quality="very aesthetic")
-    curation.edit_quality("danbooru_2", 0, default_tier=1, default_quality="very aesthetic")
-    curation.edit_quality("danbooru_3", 1, default_tier=None, default_quality=None)
+    curation = Curation(actions=[
+        "set-quality 3 --keys danbooru_1",
+        "set-quality 0 --keys danbooru_2",
+        "set-quality 1 --keys danbooru_3",
+    ])
     curation.save(dataset_dir)
 
     view_dir = tmp_path / "view"
@@ -128,7 +129,7 @@ def test_manual_quality_edits_in_review_override_or_clear_model_scores_in_captio
 
 
 def _scorer_that_sees(scores: npt.NDArray[np.float32], monkeypatch: pytest.MonkeyPatch) -> list[list[Path]]:
-    aesthetic_model = pytest.importorskip("loralake.preprocess.aesthetic_model")
+    aesthetic_model = pytest.importorskip("loralake.preprocess.passes.aesthetic_model")
     calls: list[list[Path]] = []
 
     def hq_probabilities(paths: list[Path], weights: Path) -> Iterator[npt.NDArray[np.float32]]:
@@ -171,7 +172,7 @@ def test_scores_computed_before_oom_are_saved(tmp_path: Path, monkeypatch: pytes
     dataset_dir = _dataset(tmp_path, (1, 2, 3))
     _scorer_that_sees(np.array([0.9, 0.6], dtype=np.float32), monkeypatch)
     paths = {record.key: dataset_dir / record.file for record in available_records(dataset_dir)}
-    with pytest.raises(AestheticError, match="显存"):
+    with pytest.raises(AestheticError, match="out of VRAM"):
         score_new_images(dataset_dir, paths, tmp_path / "cache", lambda done, total: None)
     assert images_without_aesthetic_score(dataset_dir, paths) == ["danbooru_3"]
 
@@ -185,7 +186,7 @@ def test_only_missing_aesthetic_weights_are_downloaded(tmp_path: Path) -> None:
 
 def test_classifier_parameter_names_and_shapes_match_huggingface_vit(tmp_path: Path) -> None:
     torch = pytest.importorskip("torch")
-    aesthetic_model = pytest.importorskip("loralake.preprocess.aesthetic_model")
+    aesthetic_model = pytest.importorskip("loralake.preprocess.passes.aesthetic_model")
 
     with torch.device("meta"):
         model = aesthetic_model.AestheticClassifier()

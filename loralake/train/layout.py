@@ -5,6 +5,7 @@ from . import guard
 
 LORA_SUFFIX = ".safetensors"
 MANIFEST_FILE = "run.json"
+BASELINE_STEP = 0
 
 
 @dataclass(frozen=True)
@@ -73,8 +74,9 @@ class RunLayout:
     def loras(self) -> list[Path]:
         return sorted(self.root.glob(f"*{LORA_SUFFIX}"))
 
-    def sample_image(self, lora: Path, number: int) -> Path:
-        return self.samples / f"{lora.stem}-{number}.png"
+    def sample_image(self, lora: Path | None, number: int) -> Path:
+        stem = self.intermediate_lora(BASELINE_STEP).stem if lora is None else lora.stem
+        return self.samples / f"{stem}-{number}.png"
 
     def resolved(self) -> "RunLayout":
         return RunLayout(self.root.resolve())

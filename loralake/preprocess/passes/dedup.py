@@ -1,54 +1,25 @@
 from collections import defaultdict
-from dataclasses import dataclass
-from enum import Enum
+from dataclasses import dataclass, replace
 from itertools import combinations
 from pathlib import Path
 
 import numpy as np
 
-from ..core.dataset import Record, record_key
-from .curation import KeyPair, ordered_pair
-from .fingerprint import Fingerprints, hash_words
-from .lookalike import cached_embeddings, lookalike_pairs
+from ...core.dataset import Record, record_key, record_parents
+from ...core.errors import LoralakeError
+from ...core.net import RequestError
+from ..fingerprint import Fingerprints, KeyPair, hash_words
+from ..pipeline import DatasetState, DedupResult, PassRuntime, Relation, ReviewGroup
+from ..state import ordered_pair
+from .lookalike import MODEL, cached_embeddings, embed_new_images, images_without_embedding, lookalike_pairs, model_path
 
-# 256 位里无关图片的距离几乎都在 90 以上（集中在 110～140），同一张图的各种版本和小改动基本在 80 以内
+# 256 位里无关图片距离几乎在 90 以上，同图变体基本在 80 以内
 MAX_HASH_DISTANCE = 80
 SAME_IMAGE_ASPECT_TOLERANCE = 0.02
 SAME_IMAGE_MAX_BLOCK_DIFF = 10.0
 DEGRADED_TAGS = frozenset({"md5_mismatch", "downscaled", "resized", "jpeg_artifacts"})
 
-
-class Relation(Enum):
-    SAME_PIXELS = "same_pixels"
-    SIMILAR_HASH = "similar_hash"
-    SIMILAR_FEATURES = "similar_features"
-    SAME_PARENT_POST = "same_parent_post"
-
-
 type RelatedPairs = dict[KeyPair, frozenset[Relation]]
-
-
-@dataclass(frozen=True)
-class ReviewGroup:
-    keys: list[str]
-    pairs: list[KeyPair]
-    relations: frozenset[Relation]
-    settled: bool
-
-
-@dataclass(frozen=True)
-class DedupResult:
-    records: list[Record]
-    kept_instead_of: dict[str, str]
-    groups: list[ReviewGroup]
-
-    @property
-    def auto_dropped(self) -> frozenset[str]:
-        return frozenset(self.kept_instead_of)
-
-    @property
-    def pending(self) -> list[ReviewGroup]:
-        return [group for group in self.groups if not group.settled]
 
 
 class _UnionFind:
@@ -116,7 +87,6 @@ def find_related_pairs(dataset_dir: Path, records: list[Record]) -> RelatedPairs
         joined = {family_of.get(key) for key in pair}
         return len(joined) == 2 and None not in joined
 
-    # 各自已有父子帖亲属的两张图如果只是画面相似，基本是同一套模板（表情差分表、立绘卡片、线稿），不是同一张图
     similar_features = [pair for pair in lookalike_pairs(cached_embeddings(dataset_dir, fingerprints.signatures))
                         if not joins_two_families(pair)]
 
@@ -168,13 +138,66 @@ def _review_groups(related: RelatedPairs, keeper_of: dict[str, str], by_key: dic
 
 
 def deduplicate(dataset_dir: Path, records: list[Record], confirmed_pairs: set[KeyPair],
-                dropped_keys: set[str]) -> DedupResult:
+                excluded_keys: set[str], related: RelatedPairs | None = None) -> DedupResult:
     by_key = {record.key: record for record in records}
-    related = find_related_pairs(dataset_dir, records)
-    keeper_of = _keepers_of_same_images(related, by_key)
+    pairs = find_related_pairs(dataset_dir, records) if related is None else related
+    keeper_of = _keepers_of_same_images(pairs, by_key)
     kept_instead_of = {key: keeper for key, keeper in keeper_of.items() if key != keeper}
     return DedupResult(
         records=[record for record in records if record.key not in kept_instead_of],
         kept_instead_of=kept_instead_of,
-        groups=_review_groups(related, keeper_of, by_key, confirmed_pairs, dropped_keys),
+        groups=_review_groups(pairs, keeper_of, by_key, confirmed_pairs, excluded_keys),
     )
+
+
+def _with_parent_ids(records: tuple[Record, ...], parent_of: dict[str, int | None]) -> tuple[Record, ...]:
+    return tuple(
+        replace(record, parent_id=parent_of[record.key], parent_is_recorded=True)
+        if record.key in parent_of else record
+        for record in records
+    )
+
+
+@dataclass(frozen=True)
+class DedupPass:
+    related: RelatedPairs | None = None
+    name: str = "dedup"
+
+    def _compute_missing(self, state: DatasetState, runtime: PassRuntime) -> DatasetState:
+        current = state
+        if runtime.resolve_parent_posts is not None and not all(r.parent_is_recorded for r in state.raw_records):
+            try:
+                parent_of = runtime.resolve_parent_posts(list(state.raw_records))
+                record_parents(state.dataset_dir, parent_of)
+                current = replace(
+                    current,
+                    raw_records=_with_parent_ids(current.raw_records, parent_of),
+                    records=_with_parent_ids(current.records, parent_of),
+                )
+            except (LoralakeError, RequestError) as e:
+                if runtime.on_warning is not None:
+                    runtime.on_warning(f"parent-post lookup failed ({e}); skipping parent grouping")
+        paths = current.image_paths
+        if runtime.cache_dir is not None and images_without_embedding(current.dataset_dir, paths):
+            model_file = model_path(runtime.cache_dir)
+            try:
+                if not model_file.exists() and runtime.ensure_files is not None:
+                    runtime.ensure_files("dedup model", {model_file: MODEL})
+                embed_new_images(current.dataset_dir, paths, model_file, runtime.progress_callback("dedup"))
+            except (LoralakeError, RequestError) as e:
+                if runtime.on_warning is not None:
+                    runtime.on_warning(f"visual similarity skipped: {e}")
+        return current
+
+    def run(self, state: DatasetState, runtime: PassRuntime = PassRuntime()) -> DatasetState:
+        current = self._compute_missing(state, runtime) if runtime.compute_missing else state
+        if not current.records:
+            return current
+        dedup = deduplicate(
+            current.dataset_dir,
+            list(current.records),
+            current.curation.confirmed_pairs,
+            set(current.excluded_keys),
+            related=self.related,
+        )
+        return replace(current, dedup=dedup)

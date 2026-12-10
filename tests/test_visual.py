@@ -84,10 +84,10 @@ def test_more_steps_are_averaged_the_longer_the_training_has_run_unless_set_othe
 
 
 @pytest.mark.parametrize(("settings", "complaint"), [
-    (VisualSettings(charts=("loss", "lr")), "charts 里的 lr 不是训练时记录的指标（可用: loss, grad_norm, prodigy_d）"),
-    (VisualSettings(average_fraction=1.5), "average_fraction 应在 0～1 之间（现在是 1.5）"),
-    (VisualSettings(average_fraction=-0.1), "average_fraction 应在 0～1 之间（现在是 -0.1）"),
-    (VisualSettings(average_min_steps=0), "average_min_steps 不能小于 1（现在是 0）"),
+    (VisualSettings(charts=("loss", "lr")), r"unknown metric in charts: lr \(available: loss, grad_norm, prodigy_d\)"),
+    (VisualSettings(average_fraction=1.5), r"average_fraction must be within 0\.\.1 \(got 1\.5\)"),
+    (VisualSettings(average_fraction=-0.1), r"average_fraction must be within 0\.\.1 \(got -0\.1\)"),
+    (VisualSettings(average_min_steps=0), r"average_min_steps must be >= 1 \(got 0\)"),
 ])
 def test_visual_settings_that_make_no_sense_are_rejected(settings: VisualSettings, complaint: str) -> None:
     with pytest.raises(VisualSettingsError, match=complaint):

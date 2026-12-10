@@ -217,24 +217,22 @@ datasets/<tag>/
 
 ```bash
 llk --review hatsune_miku
-llk --review hatsune_miku -c style --include-images solo --exclude-images lowres,sketch
+llk --review hatsune_miku -c style
 ```
 
 在本机启动一个页面（默认 <http://localhost:8765/>，端口被占用时自动顺延，也可用 `--port` 指定），WSL 下直接用 Windows 的浏览器打开。修改实时保存到 `datasets/<tag>/review.json`，完成后在终端按 Ctrl+C 退出。
 
-**页面上留下的图片就是 `-t` 训练用的图片。** 决定选图的选项在这一步生效，并和整理结果一起记在 `review.json` 里；之后的 `-p` 和 `-t` 沿用它们，不再看预设和命令行里的这几项（不一样时会提示一句）。没 `--review` 过的数据集，`-p` 和 `-t` 仍按预设选图。
+**页面上留下的图片就是 `-t` 训练用的图片。** 决定选图的选项在这一步生效，并和整理结果一起记在 `review.json` 里；之后的 `-p` 和 `-t` 沿用它们，不再看预设里的这几项（不一样时会提示一句）。没 `--review` 过的数据集，`-p` 和 `-t` 仍按预设选图。
 
-选图的两个条件（只包含 / 排除）可以直接在页面上改。预设里的 `include_images` 和 `exclude_images` 只是第一次 `--review` 时的初始值；之后再运行 `--review`，用的是上次页面上留下的条件，预设里的不再生效（不一样时会提示一句）。命令行的 `--include-images` / `--exclude-images` 会替换页面上的那一项。去重和补标的开关每次 `--review` 都按预设和命令行来。
+选图的两个条件（只包含 / 排除）可以直接在页面上改。预设里的 `include_images` 和 `exclude_images` 只是第一次 `--review` 时的初始值；之后再运行 `--review`，用的是上次页面上留下的条件，预设里的不再生效（不一样时会提示一句）。去重、补标和美学打分的开关每次 `--review` 都按预设来。
 
 | 选项 | 说明 | 预设里的键 | 内置默认 |
 |---|---|---|---|
 | `-c` / `--config PRESET` | 使用 `presets/` 下的预设或指定 YAML 文件 | | `presets/default.yaml` |
-| `--include-images TAGS` | 只有同时带有这些 tag 的图片参与训练，逗号分隔，可用 `*` 通配 | `preprocess.include_images` | 无 |
-| `--exclude-images TAGS` | 带有其中任何一个 tag 的图片不参与训练，逗号分隔，可用 `*` 通配 | `preprocess.exclude_images` | 无 |
-| `--dedup` / `--no-dedup` | 开启 / 关闭去重 | `preprocess.dedup` | 开 |
-| | 用不用模型补的 tag（见下文「补标」） | `preprocess.add_missing_tags` | 开 |
-| `--micro-batch-size-per-gpu N` | batch 大小，只用来算分桶，不记进 `review.json` | `train.micro_batch_size_per_gpu` | 4 |
-| | 每个 epoch 每张图用几次、有哪几个分辨率，同样只用来算分桶（见下文「[分桶和重复](#分桶和重复)」） | `train.dataset.num_repeats`、`train.dataset.cache_shuffle_num`、`train.dataset.resolutions` | `auto`、0、1024 |
+| `--port N` | 页面端口，被占用时自动顺延 | | `8765` |
+| | 只包含 / 排除的图片条件（可在页面上实时修改） | `preprocess.include_images` / `preprocess.exclude_images` | 无 |
+| | 开启 / 关闭去重、补标与最小尺寸过滤 | `preprocess.dedup` / `preprocess.add_missing_tags` / `preprocess.min_size` | 开、开、0 |
+| | batch 大小、重复次数与分辨率（只用来算分桶） | `train.micro_batch_size_per_gpu`、`train.dataset.*` | 4、`auto`、1024 |
 
 页面顶部按处理的顺序排着四个步骤，点一下切换。步骤名后面的红色数字是还要处理的数量（待确认的重复组、凑不满 batch 的零头），「图片」后面的数字是现在保留的张数；预设里关掉的步骤是灰的。第一次打开时停在有红色数字的那一步，之后记住上次看的步骤。快捷键标在对应的按钮上。
 
@@ -308,7 +306,7 @@ Danbooru 的 tag 经常漏标，漏掉的内容训练时会被当成画风学进
 
 ```bash
 llk -p hatsune_miku                                   # 随机预览 5 条 caption
-llk -p hatsune_miku --limit 10                        # 预览 10 条
+llk -p hatsune_miku --limit 10 --trace                # 预览 10 条并打印各算子变更轨迹
 llk -p hatsune_miku --output derived/hatsune_miku/anima   # 生成训练视图
 ```
 
@@ -317,34 +315,28 @@ llk -p hatsune_miku --output derived/hatsune_miku/anima   # 生成训练视图
 | 选项 | 说明 |
 |---|---|
 | `-c` / `--config PRESET` | 使用 `presets/` 下的预设或指定 YAML 文件，默认 `presets/default.yaml` |
-| `--trigger TEXT` | 触发词，放在 caption 最前面 |
-| `--remove-tags TAGS` | 从 caption 中去掉的 tag，逗号分隔 |
-| `--include-images TAGS`、`--exclude-images TAGS`、`--dedup` / `--no-dedup` | 选图的选项，只对没 `--review` 过的数据集生效（见上文「[整理数据集](#整理数据集--review)」） |
+| `--limit N` | 预览的条数（默认 5） |
+| `--trace` | 打印每张图经过各 caption 算子的增删变化 |
+| `--output DIR` | 生成训练视图到指定目录 |
 
 ## 训练：`-t` / `--train`
 
 ```bash
 llk -t hatsune_miku
-llk -t hatsune_miku --trigger miku --max-steps 1500 --name miku_v1
+llk -t hatsune_miku -c style --name miku_v1
 ```
 
-自动生成训练视图和 diffusion-pipe 配置，然后开始训练。开始前会显示图片数、训练量、分桶等，确认后才开始。
+自动生成训练视图和 diffusion-pipe 配置，然后开始训练。开始前会显示图片数、训练量、分桶等，确认后才开始。所有预处理与训练超参由预设 YAML（`-c`）及 `--review` 页面决定，命令行只保留运行态选项：
 
 | 选项 | 说明 | 预设里的键 | 内置默认 |
 |---|---|---|---|
+| `-c` / `--config PRESET` | 使用 `presets/` 下的预设或指定 YAML 文件 | | `presets/default.yaml` |
 | `--name NAME` | 输出目录名 | | `<数据集>_<时间>` |
-| `--rank N` | LoRA rank | `adapter.rank` | 32 |
-| `--lr X` | 学习率；优化器是 Prodigy 时不能用（见「[自动估计学习率](#自动估计学习率prodigy)」） | `optimizer.lr` | 2e-5 |
-| `--max-steps N` | 训练的总步数（一步是一个 batch 的一次权重更新） | `max_steps` | 2000 |
-| `--micro-batch-size-per-gpu N` | batch 大小 | `micro_batch_size_per_gpu` | 4 |
-| `--resolutions N[,N...]` | 训练分辨率，逗号分隔（如 `768,1024`）；写几个，每个 epoch 就按每个分辨率把所有图各过一遍（见下文「[分桶和重复](#分桶和重复)」） | `dataset.resolutions` | 1024 |
-| `--save-every-n-steps N` | 每 N 步保存一次 LoRA 和训练状态 | `save_every_n_steps` | 200 |
-| `--activation-checkpointing` / `--no-activation-checkpointing` | 激活检查点 | `activation_checkpointing` | 开 |
 | `--attention-backend NAME` | 注意力后端：`flash`、`cudnn` 或 `fa4`（见下文） | `attention_backend` | `flash` |
 | `--auto-upload` / `--no-auto-upload` | 每次保存后自动上传训练输出（见下文） | `auto_upload` | 关 |
 | `-y` / `--yes` | 跳过确认 | | |
 
-优先级：命令行参数 > [预设](#预设)（默认 `presets/default.yaml`）> 内置默认。预处理的选项（`-c`、`--trigger`、`--remove-tags`）同样适用于训练；选图的选项（`--include-images`、`--exclude-images`、`--dedup`/`--no-dedup`）在 `--review` 时定下，训练沿用，只有没 `--review` 过的数据集才按训练时给的选图。
+优先级：`--review` 页面保存的选图与分桶 > [预设](#预设)（默认 `presets/default.yaml`）> 内置默认（运行态的 `--attention-backend` / `--auto-upload` 可临时覆盖预设）。
 
 ### 训练输出
 
@@ -389,7 +381,7 @@ diffusion-pipe 按宽高比分桶，同一个桶里的图片才能组成 batch�
 llk --resume miku_v1
 ```
 
-训练中每次保存的 LoRA 会马上放到 `output/<name>/`，不用等训练结束就能拿去试；可以随时按 Ctrl+C 中断。训练状态（优化器、数据进度）和 LoRA 一起每 `save_every_n_steps` 步保存一次，只保留最新一份；中断后用 `--resume <name>` 从最近一次保存的状态继续，最多重练这么多步。续训沿用 `run.json` 里的全部设置，不能再改 `--max-steps`、`--lr` 等选项；数据集、筛选结果或底模和开始时不同则拒绝续训。训练成功结束后会删掉训练状态。
+训练中每次保存的 LoRA 会马上放到 `output/<name>/`，不用等训练结束就能拿去试；可以随时按 Ctrl+C 中断。训练状态（优化器、数据进度）和 LoRA 一起每 `save_every_n_steps` 步保存一次，只保留最新一份；中断后用 `--resume <name>` 从最近一次保存的状态继续，最多重练这么多步。续训沿用 `run.json` 里的全部设置，不能再指定 `-c` 或 `--name`；数据集、筛选结果或底模和开始时不同则拒绝续训。训练成功结束后会删掉训练状态。
 
 ### 训练统计和曲线：`visual`
 
@@ -436,6 +428,8 @@ llk --resume miku_v1
 - 正向提示词写在 `sample_prompts` 里，轮流使用；不写就从训练集的 caption 里固定挑几条。`sample_positive` 是加在每条正向提示词前面的共用部分，用来放质量词。负向提示词写在 `sample_negative` 里，所有图共用，默认是 Anima 模型卡推荐的那一条。这两项留空就是不用。
 - 每张图的种子写在 `sample_seeds` 里（如 `[1, 2, 3, 4]`，个数要和 `sample_count` 一样），不写就是 1, 2, 3, ...。提示词和种子在各次保存之间不变，可以直接对比不同步数的效果。
 - 图的宽高取训练集里图片最多的那个宽高比，面积和训练分辨率一样；写了多个分辨率时按最大的那个。
+- `sample_start_step`（默认 `0`）：从第几步起开始出预览图（含该步）。之前的保存仍会正常保存和上传 LoRA，但跳过出图，也不会触发 `sample_pause` 暂停；若大于 `max_steps` 则全程跳过出图（包括最终 LoRA）。
+- `sample_baseline`（默认开）：训练启动前先用底模（不挂 LoRA）出一组基线预览图（`<名称>-000000-<序号>.png`），方便直接对比底模与后续步数的变化；出完后释放显存再开始训练，`--resume` 续训时不会重复出。
 - `sample_pause`（默认开）：出图时训练停在两步之间等着，并把缓存的显存让出来，这次保存的图出完再继续，出图和训练不抢显存。关掉就是两边同时进行，会多占一份底模的显存、互相拖慢。
 - 显存不够等原因出图失败时只提示，不影响训练，日志在 `samples/sample.log`；训练最多等「120 秒 + 每张图 60 秒」，超时就自己继续。
 - `sample_preload`（默认开）：训练一开始就把出图用的底模、文本编码器和 VAE 加载好并一直留着，每次保存不用重新加载（实测每次省下约 20 秒）。模型常驻内存（约 6 GB），只在出图的那一会儿占显存，出完就退回内存，把显存让给训练。内存紧张（比如 Colab）时可以关掉，改成每次出图临时加载、出完释放。
@@ -465,7 +459,7 @@ llk --resume miku_v1
 
 预设里把 `optimizer.type` 写成 `Prodigy`、`adapter.dtype` 写成 `float32`，学习率就不用自己试了：它从一个很小的步长（1e-6）起步，在训练中估计合适的步长 d。用的是 diffusion-pipe 从 [pytorch_optimizer](https://github.com/kozistr/pytorch_optimizer) 里取的实现，估计步长和更新权重的公式与[官方的 Prodigy](https://github.com/konstmish/prodigy) 一致。
 
-- `optimizer.lr` 不起作用，llk 传给它的学习率固定是 1（作者的建议），命令行也不能再加 `--lr`。觉得学得太猛或太慢，改 `optimizer.d_coef`：估计出来的步长乘上它，比如 0.5 或 2。
+- `optimizer.lr` 不起作用，llk 传给它的学习率固定是 1（作者的建议）。觉得学得太猛或太慢，改 `optimizer.d_coef`：估计出来的步长乘上它，比如 0.5 或 2。
 - `warmup_steps` 可以设 0，留着也行：llk 总是打开 `safeguard_warmup`，预热不会让它把步长估大。同时打开的还有 `bias_correction`，这两项加上 `weight_decay: 0.01` 是作者对训练扩散模型的建议。
 - `model.llm_adapter_lr` 必须是 0：它对所有参数用同一个步长，不能给 LLM adapter 单独设学习率。
 - `adapter.dtype` 必须是 `float32`，写 `bfloat16` 会报错。别的几个优化器带 Kahan 补偿，bf16 权重上很小的更新不会被舍入掉；Prodigy 没有。
@@ -521,7 +515,7 @@ train:
   ema_decay: 0            # LoRA 权重的 CPU fp32 指数滑动平均衰减率（如 0.99），0 是关闭
   huber_delta: 0          # 大于 0 时改用 Huber loss 抑制离群梯度尖峰，0 是标准 MSE
   save_every_n_steps: 200 # 每隔多少步保存 LoRA，llk 同时保存训练状态（用于 --resume）；结束时总会保存
-  activation_checkpointing: true   # 激活检查点，省显存
+  activation_checkpointing: true   # 激活检查点：true（全量重算最省显存）、false（不重算）、selective（完整 SAC）、selective:1..6（仅保留性价比前 N 项）
   uncond_fraction: 0      # 以空 caption 训练的比例
   compile: false          # 用 torch.compile 编译模型：第一步要多等半分钟左右，之后每步更快；结果和不编译不是逐位相同
   dataset:
@@ -552,6 +546,8 @@ train:
     cache_text_embeddings: true # 预先缓存文本编码；设为 false 改为每步在线编码（配合 shuffle_tags / tag_dropout）
   attention_backend: flash   # 注意力后端：flash、cudnn 或 fa4（见「注意力后端」）
   sample_count: 0         # 每次保存 LoRA 后用它出几张预览图，0 是不出图（见「训练中出预览图」）
+  sample_start_step: 0    # 从第几步起开始出预览图（含该步），0 表示每次保存都出；大于 max_steps 时全程跳过出图
+  sample_baseline: true   # 训练启动前先用底模出一组基线预览图（<名称>-000000-<序号>.png），用于对比基模表现
   sample_prompts: []      # 预览图的正向提示词（列表），轮流使用；不写就从训练集的 caption 里固定挑几条
   sample_positive: "masterpiece, best quality, score_7"
                           # 加在每条正向提示词前面的共用部分，放质量词；留空就是不加

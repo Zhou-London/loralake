@@ -6,9 +6,9 @@ import pytest
 from loralake.core.buckets import BucketPlan
 from loralake.train import guard
 from loralake.train.models import AnimaModels
-from loralake.train.settings import (AdapterSettings, DatasetSettings, ModelSettings, OptimizerSettings, Repeats,
-                                     SettingsError, TrainSettings, check_settings, dataset_config,
-                                     plan_dataset_buckets, training_config)
+from loralake.train.settings import (SELECTIVE_CHECKPOINT_LEVELS, AdapterSettings, DatasetSettings, ModelSettings,
+                                     OptimizerSettings, Repeats, SettingsError, TrainSettings, check_settings,
+                                     dataset_config, plan_dataset_buckets, training_config)
 
 MODELS = AnimaModels(dit=Path("dit.safetensors"), qwen3=Path("qwen3.safetensors"), vae=Path("vae.safetensors"))
 BUCKETS = BucketPlan(aspect_ratios=(1.0,), images=(8,), batch_size=4, dropped=0, mean_crop=0.0)
@@ -32,7 +32,7 @@ def test_the_attention_backend_is_passed_on_to_the_guard(backend: str) -> None:
 
 
 def test_an_unknown_attention_backend_is_rejected_before_training_starts() -> None:
-    with pytest.raises(SettingsError, match="不支持的 attention_backend fa3（可用: flash, cudnn, fa4）"):
+    with pytest.raises(SettingsError, match=r"unsupported attention_backend: fa3 \(valid: flash, cudnn, fa4\)"):
         check_settings(replace(TrainSettings(), attention_backend="fa3"))
 
 
@@ -69,8 +69,8 @@ def test_repeats_are_written_to_the_dataset_config() -> None:
 
 
 @pytest.mark.parametrize(("dataset", "complaint"), [
-    (DatasetSettings(num_repeats=0), "dataset.num_repeats 不能小于 1"),
-    (DatasetSettings(cache_shuffle_num=-1), "dataset.cache_shuffle_num 不能小于 0"),
+    (DatasetSettings(num_repeats=0), r"dataset\.num_repeats must be >= 1"),
+    (DatasetSettings(cache_shuffle_num=-1), r"dataset\.cache_shuffle_num must be >= 0"),
 ])
 def test_repeats_that_make_no_sense_are_rejected(dataset: DatasetSettings, complaint: str) -> None:
     with pytest.raises(SettingsError, match=complaint):
@@ -84,11 +84,11 @@ def test_every_resolution_is_written_to_the_dataset_config() -> None:
 
 
 @pytest.mark.parametrize(("resolutions", "complaint"), [
-    ((), "dataset.resolutions 要写 1～3 个分辨率"),
-    ((512, 640, 768, 1024), "dataset.resolutions 要写 1～3 个分辨率"),
-    ((128, 1024), "dataset.resolutions 不能小于 256（现在有 128）"),
-    ((1024, 1024), "dataset.resolutions 里的分辨率至少要相差 16（现在有 1024 和 1024）"),
-    ((1024, 512, 1030), "dataset.resolutions 里的分辨率至少要相差 16（现在有 1024 和 1030）"),
+    ((), r"dataset\.resolutions expects 1\.\.3 values"),
+    ((512, 640, 768, 1024), r"dataset\.resolutions expects 1\.\.3 values"),
+    ((128, 1024), r"dataset\.resolutions must be >= 256 \(got 128\)"),
+    ((1024, 1024), r"dataset\.resolutions values must differ by at least 16 \(got 1024 and 1024\)"),
+    ((1024, 512, 1030), r"dataset\.resolutions values must differ by at least 16 \(got 1024 and 1030\)"),
 ])
 def test_resolutions_diffusion_pipe_would_refuse_or_merge_are_rejected(
         resolutions: tuple[int, ...], complaint: str) -> None:
@@ -152,17 +152,17 @@ def test_the_options_given_to_prodigy_are_ones_it_has() -> None:
 
 @pytest.mark.parametrize(("settings", "complaint"), [
     (replace(PRODIGY, model=ModelSettings(llm_adapter_lr=1e-6)),
-     "Prodigy 对所有参数用同一个步长，不能给 LLM adapter 单独设学习率；请把 model.llm_adapter_lr 设成 0（现在是 1e-06）"),
-    (replace(PRODIGY, optimizer=OptimizerSettings(type="Prodigy", d_coef=0)), "optimizer.d_coef 应大于 0（现在是 0）"),
+     "Prodigy shares one step size across all parameters; set model.llm_adapter_lr: 0 (got 1e-06) or choose another optimizer"),
+    (replace(PRODIGY, optimizer=OptimizerSettings(type="Prodigy", d_coef=0)), "optimizer.d_coef must be > 0 (got 0)"),
     (replace(PRODIGY, adapter=AdapterSettings()),
-     "Prodigy 没有 Kahan 补偿，不能训练 bfloat16 的 LoRA 权重；请把 adapter.dtype 设成 float32，或者换一个优化器"),
-    (replace(TrainSettings(), optimizer=OptimizerSettings(type="prodigy")), "不能训练 bfloat16 的 LoRA 权重"),
+     "Prodigy lacks Kahan summation and cannot train bfloat16 LoRA weights; set adapter.dtype: float32 or choose another optimizer"),
+    (replace(TrainSettings(), optimizer=OptimizerSettings(type="prodigy")), "cannot train bfloat16 LoRA weights"),
     (replace(TrainSettings(), adapter=AdapterSettings(dtype="float16")),
-     "不支持的 adapter.dtype float16（可用: bfloat16, float32）"),
-    (replace(TrainSettings(), adapter=AdapterSettings(dtype="bf16")), "不支持的 adapter.dtype bf16"),
-    (replace(TrainSettings(), optimizer=OptimizerSettings(d_coef=float("nan"))), "optimizer.d_coef 应大于 0"),
+     "unsupported adapter.dtype: float16 (valid: bfloat16, float32)"),
+    (replace(TrainSettings(), adapter=AdapterSettings(dtype="bf16")), "unsupported adapter.dtype: bf16"),
+    (replace(TrainSettings(), optimizer=OptimizerSettings(d_coef=float("nan"))), "optimizer.d_coef must be > 0"),
     (replace(TrainSettings(), optimizer=OptimizerSettings(type="ProdigyPlus")),
-     "不支持的 optimizer.type ProdigyPlus（可用: adamw_optimi, StableAdamW, AdamW8bitKahan, Prodigy）"),
+     "unsupported optimizer.type: ProdigyPlus (valid: adamw_optimi, StableAdamW, AdamW8bitKahan, Prodigy)"),
 ])
 def test_optimizer_settings_that_would_not_do_what_they_say_are_rejected(settings: TrainSettings,
                                                                         complaint: str) -> None:
@@ -204,7 +204,7 @@ def test_new_dit_training_optimizations_are_validated_and_serialized() -> None:
     assert model_cfg["flux_shift"] is True and "shift" not in model_cfg
     assert model_cfg["cache_text_embeddings"] is False
 
-    with pytest.raises(SettingsError, match="cache_text_embeddings 设成 false"):
+    with pytest.raises(SettingsError, match="model.cache_text_embeddings: false"):
         check_settings(TrainSettings(dataset=DatasetSettings(tag_dropout=0.1)))
     folded = TrainSettings(micro_batch_size_per_gpu=4,
                            dataset=DatasetSettings(num_repeats=1, cache_shuffle_num="auto"),
@@ -219,7 +219,7 @@ def test_new_dit_training_optimizations_are_validated_and_serialized() -> None:
         check_settings(TrainSettings(dataset=DatasetSettings(max_buckets=0)))
     with pytest.raises(SettingsError, match="dataset.ar_buckets"):
         check_settings(TrainSettings(dataset=DatasetSettings(ar_buckets=(-0.5,))))
-    with pytest.raises(SettingsError, match="不支持的 lr_scheduler"):
+    with pytest.raises(SettingsError, match="unsupported lr_scheduler"):
         check_settings(TrainSettings(lr_scheduler="polynomial"))
     with pytest.raises(SettingsError, match="ema_decay"):
         check_settings(TrainSettings(ema_decay=1.0))
@@ -242,7 +242,75 @@ def test_performance_optimization_settings_are_validated_and_serialized() -> Non
     model_cfg = dict(train_cfg["model"])  # type: ignore[arg-type]
     assert model_cfg["fp8_matmul"] is True
 
-    with pytest.raises(SettingsError, match="activation_checkpoint_interval 不能小于 1"):
+    with pytest.raises(SettingsError, match="activation_checkpoint_interval must be >= 1"):
         check_settings(TrainSettings(activation_checkpoint_interval=0))
-    with pytest.raises(SettingsError, match="不支持的 activation_checkpointing"):
+    with pytest.raises(SettingsError, match="unsupported activation_checkpointing"):
         check_settings(TrainSettings(activation_checkpointing="invalid"))  # type: ignore[arg-type]
+
+    for level_mode in SELECTIVE_CHECKPOINT_LEVELS:
+        leveled = TrainSettings(activation_checkpointing=level_mode)
+        check_settings(leveled)
+        assert training_config(MODELS, leveled, BUCKETS, Path("dataset.toml"),
+                               Path("checkpoints"))["activation_checkpointing"] == level_mode
+    for bad_mode in ("selective:0", "selective:7", "selective:foo"):
+        with pytest.raises(SettingsError, match="unsupported activation_checkpointing"):
+            check_settings(TrainSettings(activation_checkpointing=bad_mode))  # type: ignore[arg-type]
+
+
+def test_sample_start_step_gates_previews_and_guard_pause() -> None:
+    immediate = TrainSettings(max_steps=1000, sample_count=2, sample_start_step=0)
+    check_settings(immediate)
+    assert immediate.renders_previews
+    assert immediate.pauses_training_for_previews
+    assert immediate.renders_previews_at(200)
+    assert _guard_options(immediate) == {
+        guard.CHECKPOINT_EVERY_N_STEPS: immediate.save_every_n_steps,
+        guard.ATTENTION_BACKEND: immediate.attention_backend,
+        guard.PAUSE_AFTER_SAVE_SECONDS: 240,
+    }
+
+    delayed = TrainSettings(max_steps=1000, sample_count=2, sample_start_step=600)
+    check_settings(delayed)
+    assert delayed.renders_previews
+    assert delayed.pauses_training_for_previews
+    assert not delayed.renders_previews_at(400)
+    assert delayed.renders_previews_at(600)
+    assert delayed.renders_previews_at(1000)
+    assert _guard_options(delayed) == {
+        guard.CHECKPOINT_EVERY_N_STEPS: delayed.save_every_n_steps,
+        guard.ATTENTION_BACKEND: delayed.attention_backend,
+        guard.PAUSE_AFTER_SAVE_SECONDS: 240,
+        guard.SAMPLE_START_STEP: 600,
+    }
+
+    final_only = TrainSettings(max_steps=1000, sample_count=2, sample_start_step=1000)
+    check_settings(final_only)
+    assert final_only.renders_previews
+    assert not final_only.pauses_training_for_previews
+    assert not final_only.renders_previews_at(800)
+    assert final_only.renders_previews_at(1000)
+    assert _guard_options(final_only) == {
+        guard.CHECKPOINT_EVERY_N_STEPS: final_only.save_every_n_steps,
+        guard.ATTENTION_BACKEND: final_only.attention_backend,
+    }
+
+    skipped = TrainSettings(max_steps=1000, sample_count=2, sample_start_step=1200)
+    check_settings(skipped)
+    assert not skipped.renders_previews
+    assert not skipped.pauses_training_for_previews
+    assert not skipped.renders_previews_at(1000)
+    assert _guard_options(skipped) == {
+        guard.CHECKPOINT_EVERY_N_STEPS: skipped.save_every_n_steps,
+        guard.ATTENTION_BACKEND: skipped.attention_backend,
+    }
+
+    with pytest.raises(SettingsError, match=r"sample_start_step must be >= 0 \(got -1\)"):
+        check_settings(TrainSettings(sample_count=2, sample_start_step=-1))
+
+
+def test_sample_baseline_requires_active_previews() -> None:
+    assert not TrainSettings().renders_baseline_previews
+    assert TrainSettings(max_steps=1000, sample_count=2, sample_start_step=600).renders_baseline_previews
+    assert TrainSettings(max_steps=1000, sample_count=2, sample_start_step=1000).renders_baseline_previews
+    assert not TrainSettings(max_steps=1000, sample_count=2, sample_start_step=1200).renders_baseline_previews
+    assert not TrainSettings(max_steps=1000, sample_count=2, sample_baseline=False).renders_baseline_previews

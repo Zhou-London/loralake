@@ -134,5 +134,5 @@ def find_dataset(name_or_path: str, dataset_dir: Path) -> Path | None:
 def require_dataset(name_or_path: str, dataset_dir: Path) -> Path:
     path = find_dataset(name_or_path, dataset_dir)
     if path is None:
-        raise DatasetNotFoundError(f"找不到数据集 {name_or_path}（需要包含 {METADATA_FILE}）")
+        raise DatasetNotFoundError(f"dataset not found: {name_or_path} (missing {METADATA_FILE})")
     return path

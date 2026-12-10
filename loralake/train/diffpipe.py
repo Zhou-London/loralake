@@ -58,10 +58,12 @@ class DiffusionPipeError(LoralakeError):
 
 def ensure_installed() -> None:
     if not (DIFFUSION_PIPE_DIR / TRAIN_SCRIPT).is_file():
-        raise DiffusionPipeError(f"找不到 diffusion-pipe（{DIFFUSION_PIPE_DIR}），请运行 ./install.sh")
+        raise DiffusionPipeError(f"diffusion-pipe not found at {DIFFUSION_PIPE_DIR}", hint="run ./install.sh")
     if importlib.util.find_spec("deepspeed") is None:
-        raise DiffusionPipeError(f"当前 Python（{sys.executable}）中没有 deepspeed，请先运行 ./install.sh；"
-                                 "用 conda 安装的需先激活环境: conda activate loralake")
+        raise DiffusionPipeError(
+            f"deepspeed not found in {sys.executable}",
+            hint="run ./install.sh or activate conda environment: conda activate loralake",
+        )
 
 
 def installed_commit() -> str:
@@ -128,7 +130,7 @@ def nan_event_files(layout: RunLayout) -> set[Path]:
 def _save_label(adapter_dir_name: str) -> str:
     match = ADAPTER_DIR.match(adapter_dir_name)
     if match and match[1] == STEP_ADAPTER_DIR_PREFIX:
-        return f"第 {int(match[2]):,} 步"
+        return f"step {int(match[2]):,}"
     return adapter_dir_name
 
 
@@ -234,7 +236,7 @@ class SaveWatcher:
             case SavingLora(directory):
                 self.unannounced_save = _save_label(directory)
             case SavingState():
-                self.unannounced_save = self.unannounced_save or "训练状态"
+                self.unannounced_save = self.unannounced_save or "checkpoint"
             # diffusion-pipe 保存完 LoRA 和训练状态才开始下一步（或者被 guard.py 暂停），所以这些输出说明保存完了
             case StepFinished() | GuardStepLogged() | PausedForPreviews():
                 prune_superseded_training_states(self.layout)
@@ -252,7 +254,7 @@ def run_training(layout: RunLayout, resume_from: TrainingState | None, keep_exis
         process = subprocess.Popen(command, cwd=DIFFUSION_PIPE_DIR, stdout=subprocess.PIPE,
                                    stderr=subprocess.STDOUT, env=subprocess_environment())
         if process.stdout is None:
-            raise DiffusionPipeError("读不到训练进程的输出")
+            raise DiffusionPipeError("failed to capture training process stdout")
         unfinished_line = b""
         try:
             while chunk := os.read(process.stdout.fileno(), READ_CHUNK):
@@ -268,17 +270,24 @@ def run_training(layout: RunLayout, resume_from: TrainingState | None, keep_exis
             raise
 
 
-def collect_adapters(layout: RunLayout, final_step: int) -> list[Path]:
-    collected = []
+@dataclass(frozen=True)
+class CollectedAdapter:
+    path: Path
+    step: int | None
+
+
+def collect_adapters(layout: RunLayout, final_step: int) -> list[CollectedAdapter]:
+    collected: list[CollectedAdapter] = []
     for adapter in sorted(layout.checkpoints.glob(f"*/*/{ADAPTER_FILE}")):
         match = ADAPTER_DIR.match(adapter.parent.name)
         if match is None or (adapter.parent / ADAPTER_BEING_WRITTEN_MARKER).exists():
             continue
         saved_at = int(match[2])
-        is_final = match[1] == STEP_ADAPTER_DIR_PREFIX and saved_at == final_step
+        is_step = match[1] == STEP_ADAPTER_DIR_PREFIX
+        is_final = is_step and saved_at == final_step
         target = layout.final_lora if is_final else layout.intermediate_lora(saved_at)
         shutil.move(adapter, target)
-        collected.append(target)
+        collected.append(CollectedAdapter(target, saved_at if is_step else None))
     return collected
 
 

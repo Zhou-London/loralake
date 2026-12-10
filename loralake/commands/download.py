@@ -9,7 +9,7 @@ from rich.table import Table
 from rich.text import Text
 
 from ..core.config import Config
-from ..core.console import confirm_or_cancel, console, print_error
+from ..core.console import confirm_or_cancel, console, hint, info, kv_table, ok, print_error, print_usage_error, status, warn
 from ..core.dataset import available_records, dataset_name
 from ..core.errors import ExitCode
 from ..core.files import human_size
@@ -23,10 +23,10 @@ MIRROR_MIN_IMAGES = 200
 MIRROR_SHARE_ASSUMED_WHEN_COVERAGE_IS_UNKNOWN = 0.5
 FAILURES_SHOWN = 20
 CATEGORY_LABEL_AND_STYLE = {
-    "artist": ("作者", "red"),
-    "character": ("角色", "green"),
-    "copyright": ("作品", "magenta"),
-    "general": ("通用", "blue"),
+    "artist": ("artist", "red"),
+    "character": ("character", "green"),
+    "copyright": ("copyright", "magenta"),
+    "general": ("general", "blue"),
     "meta": ("meta", "yellow"),
 }
 
@@ -55,31 +55,33 @@ def _run_until_interrupted(command: Coroutine[None, None, ExitCode]) -> ExitCode
     try:
         return asyncio.run(command)
     except KeyboardInterrupt:
-        console.print("\n[yellow]已中断，重新运行同一命令可继续下载")
+        console.print()
+        warn("interrupted; rerun the same command to resume")
         return ExitCode.INTERRUPTED
 
 
 def _estimate_cells(estimate: Estimate) -> list[str]:
-    approximately = "" if estimate.exact else "≈"
+    approximately = "" if estimate.exact else "~"
     return [f"{estimate.post_count:,}", f"{approximately}{estimate.image_count:,}",
             f"{approximately}{human_size(estimate.total_bytes)}"]
 
 
 def _print_search_results(text: str, tags: list[TagInfo], estimates: dict[str, Estimate | None]) -> None:
-    table = Table(title=Text(text, style="bold"))
+    table = Table(title=Text(text, style="bold"), title_justify="left", box=None,
+                  header_style="dim", padding=(0, 2, 0, 0))
     table.add_column("#", justify="right", style="dim")
     table.add_column("tag", overflow="fold")
-    table.add_column("类别")
-    table.add_column("帖子数", justify="right")
-    table.add_column("可下载图片", justify="right")
-    table.add_column("预估大小", justify="right")
+    table.add_column("category")
+    table.add_column("posts", justify="right")
+    table.add_column("images", justify="right")
+    table.add_column("size", justify="right")
     for rank, tag in enumerate(tags, 1):
         label, style = CATEGORY_LABEL_AND_STYLE.get(tag.category, (tag.category, "white"))
         estimate = estimates.get(tag.name)
         cells = _estimate_cells(estimate) if estimate else [f"{tag.post_count:,}", "-", "-"]
         table.add_row(str(rank), Text(tag.name, style=style), Text(label, style=style), *cells)
     console.print(table)
-    console.print("[dim]下载: llk --download <tag>")
+    hint("download with: llk -d <tag>")
 
 
 async def _estimates_by_tag(booru: Booru, tags: list[TagInfo]) -> dict[str, Estimate | None]:
@@ -99,12 +101,12 @@ async def _search(text: str, limit: int, config: Config) -> ExitCode:
     text = "_".join(text.split())
     async with make_client(config) as client:
         booru = Danbooru(client, config)
-        with console.status("正在搜索 ..."):
+        with status("searching tags..."):
             tags = await booru.search_tags(text, limit)
         if not tags:
-            console.print(f"[yellow]没有找到与 {text} 匹配的 tag")
+            warn(f"no tags matched {text}")
             return ExitCode.FAILED
-        with console.status(f"正在估算 {len(tags)} 个 tag 的数据量 ..."):
+        with status(f"estimating {len(tags)} tags..."):
             estimates = await _estimates_by_tag(booru, tags)
     _print_search_results(text, tags, estimates)
     return ExitCode.OK
@@ -120,74 +122,63 @@ async def _choose_mirror(client: httpx.AsyncClient, booru: Booru, query: Query, 
         return NO_MIRROR
     if not config.hf_token:
         if use_mirror:
-            console.print("[red]使用镜像需要在 config 中填写 HF_API_KEY")
+            print_usage_error("mirror requires HF_API_KEY in config")
         return NO_MIRROR
     if use_mirror is None and planned_images < MIRROR_MIN_IMAGES:
         return NO_MIRROR
 
-    with console.status("正在检查 HF 镜像 (首次使用需下载约 80MB 索引) ..."):
+    with status("checking HF mirror (first run downloads ~80MB index)..."):
         try:
             mirror = await Mirror.open(client, config.hf_token, config.cache_dir)
         except (MirrorError, RequestError) as e:
-            console.print(f"[yellow]{e}，本次只从 Danbooru 下载")
+            warn(f"{e}; falling back to Danbooru CDN")
             return NO_MIRROR
         try:
             covered_posts = await booru.count(f"{query.server_tags} id:<={mirror.max_id}")
         except (BooruError, RequestError):
-            console.print(f"HF 镜像 ({REPO}) 已启用，镜像中有的图片优先从镜像下载")
+            info(f"mirror: {REPO} enabled (coverage unknown)")
             return MirrorUse(mirror, MIRROR_SHARE_ASSUMED_WHEN_COVERAGE_IS_UNKNOWN)
 
     share = covered_posts / estimate.post_count if estimate.post_count else 0
     if share == 0:
-        console.print("[dim]HF 镜像中没有该 tag 的图片，全部从 Danbooru 下载")
+        info("mirror: no matching images; using Danbooru CDN")
         return NO_MIRROR
-    console.print(f"HF 镜像 ({REPO}) 约覆盖 {round(estimate.image_count * share):,} 张 ({share:.0%})，"
-                  "这部分优先从镜像下载")
+    info(f"mirror: {REPO} covers ~{round(estimate.image_count * share):,} images ({share:.0%})")
     return MirrorUse(mirror, share)
 
 
-def _print_estimate(tags: str, estimate: Estimate) -> None:
-    table = Table(title=Text(tags, style="bold"))
-    table.add_column("帖子数", justify="right")
-    table.add_column("可下载图片", justify="right")
-    table.add_column("预估大小", justify="right")
-    table.add_row(*_estimate_cells(estimate))
-    console.print(table)
-
-
-def _print_query(query: Query) -> None:
-    console.print(f"服务端搜索: {query.server_tags}")
-    local = [f"包含 {', '.join(sorted(query.local_include))}"] if query.local_include else []
-    local += [f"排除 {', '.join(sorted(query.local_exclude))}"] if query.local_exclude else []
-    if local:
-        console.print(f"本地过滤 (超出账号 tag 数量限制的部分): {' · '.join(local)}")
+def _format_local_filter(query: Query) -> str | None:
+    parts: list[str] = []
+    if query.local_include:
+        parts.append(f"include {', '.join(sorted(query.local_include))}")
+    if query.local_exclude:
+        parts.append(f"exclude {', '.join(sorted(query.local_exclude))}")
+    return " · ".join(parts) if parts else None
 
 
 def _print_result(result: DownloadResult) -> None:
-    sources = f"，镜像 {result.from_mirror:,} / CDN {result.from_cdn:,}" if result.from_mirror else ""
-    console.print(f"[green]完成: 新下载 {result.downloaded:,} 张 ({human_size(result.total_bytes)}{sources})，"
-                  f"跳过 {result.skipped:,} 张")
+    sources = f", {result.from_mirror:,} mirror / {result.from_cdn:,} cdn" if result.from_mirror else ""
+    ok(f"downloaded {result.downloaded:,} images ({human_size(result.total_bytes)}{sources}), skipped {result.skipped:,}")
     if pauses := total_pauses():
-        console.print(f"[yellow]期间被站点限流 {pauses} 次，每次暂停 {RATE_LIMIT_PAUSE:.0f} 秒")
+        warn(f"rate-limited {pauses} time(s) ({RATE_LIMIT_PAUSE:.0f}s pause each)")
     if result.failed:
-        console.print(f"[red]失败 {len(result.failed)} 张:")
+        print_usage_error(f"{len(result.failed)} download(s) failed")
         for post, reason in result.failed[:FAILURES_SHOWN]:
             console.print(f"  {post.key} {post.file_url} - {reason}")
         if len(result.failed) > FAILURES_SHOWN:
-            console.print(f"  ... 另有 {len(result.failed) - FAILURES_SHOWN} 张")
-        console.print("重新运行同一命令即可重试失败项")
+            info(f"  ... {len(result.failed) - FAILURES_SHOWN} more")
+        hint("rerun the same command to retry failed items")
 
 
-def _count_already_downloaded(booru: Booru, query: Query, out_dir: Path) -> int:
+def _describe_local_dir(booru: Booru, query: Query, out_dir: Path) -> tuple[int, str]:
     local_records = available_records(out_dir)
     belongs_to_this_query = booru.local_filter(query)
     already_downloaded = sum(map(belongs_to_this_query, local_records)) if belongs_to_this_query else 0
-    console.print(f"保存目录: {out_dir}")
     if already_downloaded:
-        console.print(f"本地已有本次查询的 {already_downloaded:,} 张，将跳过")
-    elif local_records:
-        console.print(f"目录中已有 {len(local_records):,} 张，与本次查询重复的会跳过")
-    return already_downloaded
+        return already_downloaded, f"{out_dir} ({already_downloaded:,} already local, skipping)"
+    if local_records:
+        return 0, f"{out_dir} ({len(local_records):,} existing, duplicates skipped)"
+    return 0, str(out_dir)
 
 
 async def _download(request: DownloadRequest, config: Config) -> ExitCode:
@@ -195,27 +186,35 @@ async def _download(request: DownloadRequest, config: Config) -> ExitCode:
     filters_locally = bool(request.include or request.exclude)
     async with make_client(config) as client:
         booru = Danbooru(client, config)
-        with console.status("正在查询 ..."):
+        with status("querying Danbooru..."):
             query = (await booru.plan_query(request.tags, request.include, request.exclude)
                      if filters_locally else Query(request.tags))
             estimate, prefetched = await booru.estimate(query)
-        if filters_locally:
-            _print_query(query)
-        _print_estimate(query.server_tags, estimate)
+
+        posts, images, size = _estimate_cells(estimate)
+        rows: list[tuple[str, str]] = [("query", query.server_tags)]
+        if filters_locally and (local_filter := _format_local_filter(query)):
+            rows.append(("filter", local_filter))
+        rows.append(("estimate", f"{posts} posts · {images} images · {size}"))
         if estimate.image_count == 0:
-            console.print("[yellow]没有可下载的图片")
+            kv_table(rows)
+            warn("no downloadable images")
             return ExitCode.OK
 
-        expected_images = max(estimate.image_count - _count_already_downloaded(booru, query, out_dir), 0)
+        already_downloaded, output_desc = _describe_local_dir(booru, query, out_dir)
+        rows.append(("output", output_desc))
         if request.limit:
-            console.print(f"本次最多下载 {request.limit:,} 张")
+            rows.append(("limit", f"{request.limit:,} images"))
+        kv_table(rows)
+
+        expected_images = max(estimate.image_count - already_downloaded, 0)
         planned_images = min(expected_images, request.limit) if request.limit else expected_images
         mirror, mirror_share = await _choose_mirror(client, booru, query, estimate, planned_images,
                                                     request.use_mirror, config)
         cdn_expected = planned_images - round(planned_images * mirror_share)
         if cdn_expected >= CDN_BURST_MAX:
-            console.print(f"约 {cdn_expected:,} 张需从 Danbooru CDN 下载，按每秒 {CDN_PACED_RATE} 个请求限速")
-        confirm_or_cancel("是否开始下载?", request.assume_yes)
+            info(f"cdn: ~{cdn_expected:,} images paced at {CDN_PACED_RATE} req/s")
+        confirm_or_cancel("Start download?", request.assume_yes)
 
         plan = DownloadPlan(query, prefetched, expected_images, request.limit, mirror_share, cdn_expected)
         downloader = Downloader(client, booru, out_dir, console, plan, request.cdn_workers or config.cdn_workers,

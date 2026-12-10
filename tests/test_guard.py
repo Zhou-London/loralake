@@ -11,7 +11,7 @@ import torch
 from PIL import Image
 
 from loralake.core.dataset import Record
-from loralake.preprocess.anima import AnimaCaptionOptions, anima_caption, materialize_anima_view
+from loralake.preprocess.strategies.anima import AnimaCaptionOptions, anima_caption, materialize_anima_view
 from loralake.train import guard
 
 DIFFUSION_PIPE_DIR = Path(__file__).resolve().parents[1] / "third_party" / "diffusion-pipe"
@@ -248,6 +248,62 @@ def test_caption_shuffling_and_tag_dropout_keep_trigger_and_structured_prefix_in
     assert any(len(text.split(", ")) < len(caption.split(", ")) for text in dropped_variants)
 
 
+def test_protected_anchors_flow_through_anima_view_metadata_into_dynamic_tag_dropout(tmp_path: Path) -> None:
+    dataset_dir = tmp_path / "dataset"
+    dataset_dir.mkdir()
+    (dataset_dir / "danbooru_1.webp").write_bytes(b"img")
+    anchors_raw = ["simple_background", "white_background", "upper_body", "monochrome", "character_name", "english_text"]
+    details_raw = [f"detail_tag_{i}" for i in range(40)]
+    record = Record(
+        "danbooru", 1, "danbooru_1.webp", rating="general", created_at="2025-01-01",
+        tags={
+            "character": ["elaina_(majo_no_tabitabi)"],
+            "general": ["1girl", *anchors_raw, *details_raw],
+        },
+    )
+    options = AnimaCaptionOptions(include_rating=False, include_year=False, include_artist=False)
+    view_dir = tmp_path / "view"
+    materialize_anima_view(dataset_dir, [record], view_dir, options)
+
+    caption = (view_dir / "danbooru_1.txt").read_text(encoding="utf-8")
+    prefix_counts = shuffling.load_caption_prefixes(view_dir)
+    protected_by_caption = shuffling.load_caption_protected_tags(view_dir)
+
+    head = ["1girl", "elaina (majo no tabitabi)"]
+    anchors = [tag.replace("_", " ") for tag in anchors_raw]
+    assert prefix_counts[caption] == len(head)
+    assert protected_by_caption[caption] == frozenset(anchors)
+
+    rng = random.Random(123)
+    variants = [
+        shuffling.transform_caption(
+            caption,
+            prefix_count=prefix_counts[caption],
+            shuffle=True,
+            tag_dropout=0.05,
+            rng=rng,
+            protected_tags=protected_by_caption[caption],
+        )
+        for _ in range(300)
+    ]
+    anchor_positions: set[tuple[int, ...]] = set()
+    kept_detail_counts: list[int] = []
+    for variant in variants:
+        parts = variant.split(", ")
+        assert parts[:len(head)] == head
+        tail = parts[len(head):]
+        for anchor in anchors:
+            assert anchor in tail
+        anchor_positions.add(tuple(tail.index(anchor) for anchor in anchors))
+        kept_detail_counts.append(len(tail) - len(anchors))
+
+    # 锚点词通过视图元数据传入后 0% 丢弃且照常洗牌，动态密度采样同时覆盖高密度细节与短提示词区间
+    assert len(anchor_positions) > 10
+    assert max(kept_detail_counts) >= 37
+    assert min(kept_detail_counts) <= 20
+    assert shuffling.transform_caption(caption, prefix_count=len(head), shuffle=False, tag_dropout=0.0) == caption
+
+
 class _DummySizeBucketDataset:
     def __init__(self, images: int, captions_per_image: int, num_repeats: int) -> None:
         self.num_repeats = num_repeats
@@ -339,6 +395,19 @@ def test_seed_is_saved_once_and_reused_when_resuming(tmp_path: Path, monkeypatch
     assert guard._choose_seed(tmp_path) == first
     monkeypatch.setenv(guard.SEED_ENV, "12345")
     assert guard._choose_seed(tmp_path) == 12345
+
+
+def test_preview_pause_only_holds_from_sample_start_step_before_max_steps(tmp_path: Path) -> None:
+    immediate = guard.PreviewPause(tmp_path / guard.HOLD_FILE, timeout_seconds=60.0)
+    assert immediate.should_pause(step=200, max_steps=1000)
+    assert not immediate.should_pause(step=1000, max_steps=1000)
+
+    delayed = guard.PreviewPause(tmp_path / guard.HOLD_FILE, timeout_seconds=60.0, sample_start_step=600)
+    assert not delayed.should_pause(step=200, max_steps=1000)
+    assert not delayed.should_pause(step=599, max_steps=1000)
+    assert delayed.should_pause(step=600, max_steps=1000)
+    assert delayed.should_pause(step=800, max_steps=1000)
+    assert not delayed.should_pause(step=1000, max_steps=1000)
 
 
 def test_empty_qwen_prompts_and_portrait_crop_and_ema_work_in_diffusion_pipe(
@@ -568,3 +637,209 @@ def test_dit_performance_optimizations_preserve_exact_outputs_and_lora_gradients
     odd_out_state = compiled_fp8_block(odd_state)
     odd_out_state[0].square().mean().backward()
     assert any(p.grad is not None and torch.isfinite(p.grad).all() for p in dit_fp8.blocks[0].parameters() if p.requires_grad)
+
+
+def test_tag_boundary_safe_tokenization_and_preview_parentheses_alignment(
+        monkeypatch: pytest.MonkeyPatch) -> None:
+    import sys
+
+    from loralake.presets import load_preset
+    from loralake.train import preview
+    from loralake.train.settings import TrainSettings
+
+    monkeypatch.syspath_prepend(str(DIFFUSION_PIPE_DIR))
+    monkeypatch.syspath_prepend(str(DIFFUSION_PIPE_DIR / "submodules" / "ComfyUI"))
+    monkeypatch.delitem(sys.modules, "utils", raising=False)
+    import models.cosmos_predict2 as cosmos_model
+    from comfy.text_encoders.anima import AnimaTokenizer
+
+    transformers = pytest.importorskip("transformers")
+    qwen_tok = transformers.AutoTokenizer.from_pretrained(
+        str(DIFFUSION_PIPE_DIR / "configs" / "qwen3_06b"), local_files_only=True
+    )
+    t5_tok = transformers.T5TokenizerFast(
+        vocab_file=str(DIFFUSION_PIPE_DIR / "configs" / "t5_old" / "spiece.model"),
+        tokenizer_file=str(DIFFUSION_PIPE_DIR / "configs" / "t5_old" / "tokenizer.json"),
+    )
+
+    # 1. 超出 512 T5 token（即使 Qwen3 尚未超 512）时按完整 tag 边界同步裁剪，绝不从半个 tag 中间劈断
+    many_tags = ["1girl", "elaina (majo no tabitabi)", *(f"vertical-striped ornament {i}" for i in range(130))]
+    overflow_caption = ", ".join(many_tags)
+    assert len(t5_tok.encode(overflow_caption)) > 512
+    short_caption = "1girl, elaina (majo no tabitabi), witch hat, smile"
+
+    q_enc, t5_enc = cosmos_model._tokenize_aligned_pair(
+        qwen_tok,
+        t5_tok,
+        ["", short_caption, overflow_caption],
+        max_length=512,
+        primary_pad_to_multiple_of=32,
+        secondary_pad_to_multiple_of=128,
+    )
+    trimmed = cosmos_model._trim_caption_to_tag_boundary(overflow_caption, qwen_tok, t5_tok, max_length=512)
+    trimmed_tags = trimmed.split(", ")
+    assert trimmed_tags == many_tags[:len(trimmed_tags)]
+    assert len(qwen_tok.encode(trimmed)) <= 512 and len(t5_tok.encode(trimmed)) <= 512
+    q_active = int(q_enc.attention_mask[2].sum().item())
+    t5_active = int(t5_enc.attention_mask[2].sum().item())
+    assert q_enc.input_ids[2, :q_active].tolist() == qwen_tok.encode(trimmed)
+    assert t5_enc.input_ids[2, :t5_active].tolist() == t5_tok.encode(trimmed)
+    # 同批次中未超限与空提示词逐位不变
+    assert q_enc.attention_mask[0, :4].tolist() == [1, 0, 0, 0]
+    short_q_active = int(q_enc.attention_mask[1].sum().item())
+    assert q_enc.input_ids[1, :short_q_active].tolist() == qwen_tok.encode(short_caption)
+
+    # 2. ComfyUI 预览括号转义：字面括号/颜文字转义后与训练侧 Qwen3+T5 逐位一致，显式权重语法原样保留
+    assert preview.escape_comfy_parentheses(
+        "1girl, elaina (majo no tabitabi), (o)_(o), :), :(, fate \\(series\\), (chibi:1.4), ((masterpiece)), (solo)"
+    ) == (
+        "1girl, elaina \\(majo no tabitabi\\), \\(o\\)_\\(o\\), :\\), :\\(, fate \\(series\\), "
+        "(chibi:1.4), ((masterpiece)), (solo)"
+    )
+    assert preview.escape_comfy_parentheses("1girl, (solo), elaina (majo no tabitabi)", allow_weights=False) == (
+        "1girl, \\(solo\\), elaina \\(majo no tabitabi\\)"
+    )
+
+    comfy_tok = AnimaTokenizer()
+    default_preset = load_preset("default")
+    picked = preview.pick_prompts(default_preset.train, [])
+    assert len(picked) == default_preset.train.sample_count
+    for escaped_prompt in picked:
+        raw_equivalent = escaped_prompt.replace("\\(", "(").replace("\\)", ")")
+        comfy_out = comfy_tok.tokenize_with_weights(escaped_prompt)
+        comfy_qwen_ids = [tok for tok, _ in comfy_out["qwen3_06b"][0]]
+        comfy_t5_ids = [tok for tok, _ in comfy_out["t5xxl"][0]]
+        comfy_t5_weights = [w for _, w in comfy_out["t5xxl"][0]]
+        assert comfy_qwen_ids == qwen_tok.encode(raw_equivalent)
+        assert comfy_t5_ids == t5_tok.encode(raw_equivalent)
+        assert all(w == 1.0 for w in comfy_t5_weights)
+
+    fallback_settings = TrainSettings(sample_count=1, sample_positive="very aesthetic, masterpiece, best quality")
+    [fallback_picked] = preview.pick_prompts(fallback_settings, ["1girl, ame (uten cancel), :)"])
+    assert fallback_picked == "very aesthetic, masterpiece, best quality, 1girl, ame \\(uten cancel\\), :\\)"
+
+
+def test_ranked_selective_checkpoint_levels_save_top_n_ops_and_preserve_gradients(
+        monkeypatch: pytest.MonkeyPatch) -> None:
+    import sys
+
+    import torch.utils.checkpoint as cp
+
+    monkeypatch.syspath_prepend(str(DIFFUSION_PIPE_DIR))
+    monkeypatch.delitem(sys.modules, "utils", raising=False)
+    import utils.fused_lora as fused_lora_util
+    import utils.sac as sac_util
+    import models.base as base_model
+    import models.cosmos_predict2 as cosmos_model
+    import models.cosmos_predict2_modeling as cosmos_modeling
+
+    assert sac_util.is_selective_checkpointing("selective")
+    assert sac_util.parse_selective_checkpoint_level("selective") is None
+    for level in range(1, 7):
+        mode = f"selective:{level}"
+        assert sac_util.is_selective_checkpointing(mode)
+        assert sac_util.parse_selective_checkpoint_level(mode) == level
+    for invalid in (False, True, "unsloth", "selective:0", "selective:7", "selective:abc"):
+        assert not sac_util.is_selective_checkpointing(invalid)
+
+    # Verify exact save decisions across the canonical Anima DiT block op sequence (D=2048, ctx=1024, d_ff=8192)
+    mm = torch.ops.aten.mm.default
+    sdpa = next(iter(sac_util._SDPA_OPS))
+    dummy_m = 4
+    block_ops: list[tuple[str, object, tuple[object, ...]]] = [
+        ("adaln_stage1", mm, (torch.empty(dummy_m, 2048), torch.empty(2048, 768))),
+        ("self_qkv", mm, (torch.empty(dummy_m, 2048), torch.empty(2048, 6144))),
+        ("lora_qkv", mm, (torch.empty(dummy_m, 2048), torch.empty(2048, 96))),
+        ("self_sdpa", sdpa, ()),
+        ("self_out", mm, (torch.empty(dummy_m, 2048), torch.empty(2048, 2048))),
+        ("cross_q", mm, (torch.empty(dummy_m, 2048), torch.empty(2048, 2048))),
+        ("cross_kv", mm, (torch.empty(dummy_m, 1024), torch.empty(1024, 4096))),
+        ("cross_sdpa", sdpa, ()),
+        ("cross_out", mm, (torch.empty(dummy_m, 2048), torch.empty(2048, 2048))),
+        ("mlp_l1", mm, (torch.empty(dummy_m, 2048), torch.empty(2048, 8192))),
+        ("mlp_l2", mm, (torch.empty(dummy_m, 8192), torch.empty(8192, 2048))),
+    ]
+    expected_by_level: dict[int, set[str]] = {
+        1: {"self_sdpa"},
+        2: {"self_sdpa", "mlp_l2"},
+        3: {"self_sdpa", "mlp_l2", "self_out"},
+        4: {"self_sdpa", "mlp_l2", "self_out", "cross_kv", "cross_out"},
+        5: {"self_sdpa", "mlp_l2", "self_out", "cross_kv", "cross_out", "cross_q"},
+        6: {"self_sdpa", "mlp_l2", "self_out", "cross_kv", "cross_out", "cross_q", "self_qkv"},
+    }
+    for level, expected in expected_by_level.items():
+        policy = sac_util._make_ranked_policy(level)
+        saved = {
+            name
+            for name, op, args in block_ops
+            if policy(None, op, *args) == cp.CheckpointPolicy.MUST_SAVE
+        }
+        assert saved == expected, f"level={level}"
+
+    # Verify numerical gradient equivalence on a fused MiniTrainDIT block under ranked SAC
+    torch.manual_seed(11)
+    dit_ref = cosmos_modeling.MiniTrainDIT(
+        max_img_h=64, max_img_w=64, max_frames=4, in_channels=16, out_channels=16,
+        patch_spatial=2, patch_temporal=1, concat_padding_mask=True,
+        model_channels=64, num_blocks=1, num_heads=4, mlp_ratio=4.0,
+        crossattn_emb_channels=64, pos_emb_cls="rope3d", use_adaln_lora=True, adaln_lora_dim=16,
+        rope_enable_fps_modulation=False, use_llm_adapter=False,
+    )
+
+    class _BlockPipeline(base_model.CommonPipeline):  # type: ignore[misc]
+        adapter_target_modules = ["Block"]
+
+        def __init__(self) -> None:
+            pass
+
+    _BlockPipeline().configure_adapter(
+        dit_ref,
+        {"type": "lora", "rank": 4, "alpha": 4, "dropout": 0.0, "dtype": torch.float32},
+    )
+    with torch.no_grad():
+        for name, param in dit_ref.named_parameters():
+            if "lora_B" in name:
+                param.normal_(0.0, 0.05)
+    fused_lora_util.fuse_cosmos_blocks(dit_ref, fp8_matmul=False)
+
+    x = torch.randn(2, 16, 1, 8, 8)
+    t = torch.tensor([0.3, 0.7])
+    ctx = torch.randn(2, 16, 64)
+    pad_mask = torch.zeros(2, 1, 8, 8)
+    x_emb, rope_raw, _ = dit_ref.prepare_embedded_sequence(x, fps=None, padding_mask=pad_mask)
+    assert rope_raw is not None
+    rope_5d = cosmos_modeling.precompute_rope_cos_sin(rope_raw, x_emb.dtype)
+    t_emb, adaln_lora = dit_ref.t_embedder(t.unsqueeze(1))
+    t_emb = dit_ref.t_embedding_norm(t_emb)
+
+    noop_offloader = SimpleNamespace(wait_for_block=lambda _i: None, submit_move_blocks_forward=lambda _i: None)
+    ref_layer = cosmos_model.TransformerLayer(dit_ref.blocks[0], 0, noop_offloader)
+    final_layer = cosmos_model.FinalLayer(dit_ref)
+    dit_ref.zero_grad(set_to_none=True)
+    ref_out = final_layer(ref_layer((x_emb.detach().requires_grad_(True), t_emb, ctx, rope_5d, adaln_lora, t.unsqueeze(1))))
+    ref_out.square().mean().backward()
+    ref_grads = {name: param.grad.detach().clone() for name, param in dit_ref.named_parameters()
+                 if param.requires_grad and param.grad is not None}
+
+    sac_layer = cosmos_model.TransformerLayer(dit_ref.blocks[0], 0, noop_offloader)
+    sac_util.wrap_layers_with_checkpointing(
+        [sac_layer], ["TransformerLayer"], sac_util.make_selective_checkpoint(level=4, min_dim=32), interval=1
+    )
+    dit_ref.zero_grad(set_to_none=True)
+    sac_out = final_layer(sac_layer((x_emb.detach().requires_grad_(True), t_emb, ctx, rope_5d, adaln_lora, t.unsqueeze(1))))
+    sac_out.square().mean().backward()
+    assert torch.allclose(ref_out, sac_out, atol=1e-5, rtol=1e-5)
+    for name, ref_grad in ref_grads.items():
+        actual_grad = dict(dit_ref.named_parameters())[name].grad
+        assert actual_grad is not None and torch.allclose(ref_grad, actual_grad, atol=1e-5, rtol=1e-5), name
+
+    # Regression: default production context_fn must compile with zero graph breaks under dynamic=True
+    compiled_layer = cosmos_model.TransformerLayer(dit_ref.blocks[0], 0, noop_offloader)
+    sac_util.wrap_layers_with_checkpointing(
+        [compiled_layer], ["TransformerLayer"], sac_util.make_selective_checkpoint(level=4), interval=1
+    )
+    compiled_sac = torch.compile(compiled_layer, backend="aot_eager", fullgraph=True, dynamic=True)
+    dit_ref.zero_grad(set_to_none=True)
+    compiled_out = final_layer(compiled_sac((x_emb.detach().requires_grad_(True), t_emb, ctx, rope_5d, adaln_lora, t.unsqueeze(1))))
+    compiled_out.square().mean().backward()
+    assert torch.allclose(ref_out, compiled_out, atol=1e-5, rtol=1e-5)

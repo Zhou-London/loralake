@@ -177,7 +177,7 @@ class Booru(ABC):
         try:
             return parse_json(response.content, shape)
         except ValueError as e:
-            raise BooruError(f"{self.name} 返回了无法解析的内容: {response.text[:ERROR_EXCERPT_LENGTH]}") from e
+            raise BooruError(f"{self.name} returned unparseable response: {response.text[:ERROR_EXCERPT_LENGTH]}") from e
 
     def describe_error(self, response: httpx.Response) -> str:
         excerpt = response.text[:ERROR_EXCERPT_LENGTH]

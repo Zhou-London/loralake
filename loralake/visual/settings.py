@@ -21,8 +21,10 @@ class VisualSettings:
 
 def check_visual_settings(settings: VisualSettings, recorded_metrics: Collection[str]) -> None:
     if unknown := [chart for chart in settings.charts if chart not in recorded_metrics]:
-        raise VisualSettingsError(f"charts 里的 {unknown[0]} 不是训练时记录的指标（可用: {', '.join(recorded_metrics)}）")
+        raise VisualSettingsError(
+            f"unknown metric in charts: {unknown[0]} (available: {', '.join(recorded_metrics)})"
+        )
     if not 0 <= settings.average_fraction <= 1:
-        raise VisualSettingsError(f"average_fraction 应在 0～1 之间（现在是 {settings.average_fraction:g}）")
+        raise VisualSettingsError(f"average_fraction must be within 0..1 (got {settings.average_fraction:g})")
     if settings.average_min_steps < 1:
-        raise VisualSettingsError(f"average_min_steps 不能小于 1（现在是 {settings.average_min_steps}）")
+        raise VisualSettingsError(f"average_min_steps must be >= 1 (got {settings.average_min_steps})")
