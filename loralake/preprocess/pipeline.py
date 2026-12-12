@@ -5,7 +5,7 @@ from enum import Enum
 from pathlib import Path
 from typing import Protocol, Self
 
-from ..core.dataset import Record
+from ..core.dataset import CropBox, Record
 from ..core.net import Progress, RemoteFile
 from .fingerprint import KeyPair
 from .state import Curation, SelectOptions
@@ -48,6 +48,7 @@ class DedupResult:
     records: list[Record]
     kept_instead_of: dict[str, str]
     groups: list[ReviewGroup]
+    auto_resolved_kept: Mapping[str, str] = field(default_factory=dict)
 
     @property
     def auto_dropped(self) -> frozenset[str]:
@@ -74,6 +75,8 @@ class CompiledSample:
     shufflable: tuple[str, ...] = ()
     protected_tags: tuple[str, ...] = ()
     mask_path: Path | None = None
+    source_path: Path | None = None
+    crop_box: CropBox | None = None
 
     @property
     def caption_text(self) -> str:
@@ -137,6 +140,8 @@ class DatasetState:
     detected_mask_paths: Mapping[str, Path] = field(default_factory=dict)
     white_bg_override: Mapping[str, bool] = field(default_factory=dict)
     mask_paths: Mapping[str, Path] = field(default_factory=dict)
+    cleaned_image_paths: Mapping[str, Path] = field(default_factory=dict)
+    logo_mask_paths: Mapping[str, Path] = field(default_factory=dict)
     excluded_reasons: Mapping[str, frozenset[ExclusionReason]] = field(default_factory=dict)
     removed_tags_by_key: Mapping[str, frozenset[str]] = field(default_factory=dict)
     added_tags_by_key: Mapping[str, Mapping[str, tuple[str, ...]]] = field(default_factory=dict)
@@ -182,6 +187,10 @@ class DatasetState:
     def kept_records(self) -> tuple[Record, ...]:
         excluded = self.excluded_keys
         return tuple(record for record in self.active_records if record.key not in excluded)
+
+    def source_image_path(self, record: Record) -> Path:
+        lookup_key = record.parent_key or record.key
+        return self.cleaned_image_paths.get(lookup_key) or (self.dataset_dir / record.file)
 
     def is_white_bg(self, key: str) -> bool:
         if key in self.white_bg_override:

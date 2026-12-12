@@ -236,7 +236,7 @@ The two image conditions (include only / exclude) can be edited on the page. `in
 | `--dedup` / `--no-dedup` | Turn duplicate removal on / off | `preprocess.dedup` | on |
 | | Whether tags added by the model are used (see "Adding missing tags" below) | `preprocess.add_missing_tags` | on |
 | `--micro-batch-size-per-gpu N` | Batch size, only used to plan the buckets, not recorded in `review.json` | `train.micro_batch_size_per_gpu` | 4 |
-| | How many times each image is used per epoch and which resolutions there are, also only used to plan the buckets (see "[Buckets and repeats](#buckets-and-repeats)" below) | `train.dataset.num_repeats`, `train.dataset.cache_shuffle_num`, `train.dataset.resolutions` | `auto`, 0, 1024 |
+| | How many times each image is used per epoch and which resolutions there are, also only used to plan the buckets (see "[Buckets and repeats](#buckets-and-repeats)" below) | `train.dataset.num_repeats`, `train.dataset.shuffle_tags`, `train.dataset.resolutions` | `auto`, `false`, 1024 |
 
 At the top of the page are four steps in the order they are handled; click one to switch. The red number after a step name is how much is left to handle (duplicate groups to confirm, leftovers that do not fill a batch), and the number after 「图片」 (Images) is how many images are kept now; steps turned off in the preset are grey. The first time, the page opens at the step with a red number; later it remembers the step last viewed. Shortcut keys are shown on their buttons.
 
@@ -368,18 +368,17 @@ Latents and text embeddings are cached under `cache/` in the training view direc
 
 diffusion-pipe groups images into buckets by aspect ratio, and only images of one bucket can form a batch. llk reads the actual size of every image, simulates diffusion-pipe's bucketing rule (the nearest aspect ratio in log space) and writes up to 9 aspect ratios to `ar_buckets` in `dataset.toml`, chosen so that the cropped area plus the badly used images (see below) is smallest.
 
-The length of each bucket is "images × `num_repeats` × `cache_shuffle_num`"; diffusion-pipe cuts it to a multiple of the batch size, and what is cut off are images left out. Both keys are under `train.dataset` in the preset and are written to `dataset.toml` as they are:
+The length of each bucket is "images × uses per epoch"; diffusion-pipe cuts it to a multiple of the batch size, and what is cut off are images left out. The related keys are under `train.dataset` in the preset:
 
 | Key | Effect | Values | Built-in default |
 |---|---|---|---|
-| `num_repeats` | Use every image this many times per epoch | an integer, or `auto` | `auto` |
-| `cache_shuffle_num` | Create this many versions of each image's caption with the tags in shuffled order, each used once per epoch; 0 means no shuffling | an integer, or `auto` (equal to the batch size) | 0 |
+| `num_repeats` | Repeat every image this many times per epoch | an integer, or `auto` | `auto` |
+| `shuffle_tags` | Prefix-preserving general tag shuffling: dynamic per-step shuffle when `cache_text_embeddings: false`; automatically caches `batch` shuffled caption permutations per image (`cache_shuffle_num = batch`) when `cache_text_embeddings: true` | `true` / `false` | `false` |
 
-- **The two multiply**: `cache_shuffle_num: 4` with `num_repeats: 4` is 16 uses of every image per epoch. When the product is a multiple of the batch size, no bucket has leftovers.
-- **`num_repeats: auto`** takes the smallest value that achieves just that: the batch size without shuffling; 1 when `cache_shuffle_num` is already a multiple of the batch size, without going through everything once more.
-- **When the product is 1** (`num_repeats: 1`, no shuffling), the leftovers are always the same images and are never used in the whole training; when the product is above 1 but not a multiple of the batch size, the leftovers are a few images used a few times less per epoch.
+- **`num_repeats: auto`** takes the smallest value that leaves no leftovers in any bucket: `1` when `cache_text_embeddings: true` and `shuffle_tags: true` (since `batch` cached permutations already fill every batch), and the batch size otherwise.
+- **When uses per image is 1** (`num_repeats: 1`, without cached shuffles), the leftovers are always the same images and are never used in the whole training; when above 1 but not a multiple of the batch size, the leftovers are a few images used a few times less per epoch.
 - **A bucket smaller than one batch**, when no image is dropped, puts the same image into one batch several times, so bucketing counts such a bucket as the same cost as dropping images and merges it into a neighbouring bucket where possible.
-- **`cache_shuffle_num` shuffles the whole caption**; the trigger word, artist and character no longer stay at the front. Each order is encoded once, so changing it regenerates the latent and text caches. `num_repeats` does not affect the caches.
+- **Cached shuffling and cache invalidation**: with `cache_text_embeddings: true` and `shuffle_tags: true`, each permutation is encoded once into the text cache, so toggling it regenerates the text cache. `num_repeats` does not affect the caches.
 - **Several resolutions**: with several in `resolutions`, every bucket exists once per resolution, each copy holds all images of the bucket and is cut to a multiple of the batch size on its own, and the images of one batch have the same resolution. The uses of every image per epoch are multiplied by the number of resolutions, and so are the steps of an epoch; the value of `num_repeats: auto` stays the same. At most 3 (diffusion-pipe's limit), at least 16 apart. The width and height of each copy have "an area equal to the square of the resolution, both sides multiples of 16", for example a 2:3 bucket is 832×1248 at 1024 and 416×624 at 512.
 - **Epochs get longer**: an epoch of diffusion-pipe uses every image the number of times above, and has correspondingly more steps. llk trains by `max_steps`, and the "about how many times each image is used" shown before starting already accounts for this.
 
@@ -494,7 +493,7 @@ All of Anima's attention goes through PyTorch's `scaled_dot_product_attention`; 
 
 ## Presets
 
-A preset is a YAML file under `presets/` in the data directory, with the three sections `preprocess`, `train` and `visual`; only the keys to change need to be written, the rest use the built-in defaults. In `train`, apart from `attention_backend`, `sample_*` and `auto_upload`, the key names and the tables they are in (`model`, `adapter`, `optimizer`) are the same as in diffusion-pipe's configuration file, with the same meaning; `dataset` corresponds to its dataset configuration file, where `num_repeats` and `cache_shuffle_num` have the additional value `auto`. Command line options take precedence over the preset. Choose one with `-c name`, for example `presets/style.yaml` is `-c style`; without `-c`, `presets/default.yaml` is used.
+A preset is a YAML file under `presets/` in the data directory, with the three sections `preprocess`, `train` and `visual`; only the keys to change need to be written, the rest use the built-in defaults. In `train`, apart from `attention_backend`, `sample_*` and `auto_upload`, the key names and the tables they are in (`model`, `adapter`, `optimizer`) are the same as in diffusion-pipe's configuration file, with the same meaning; `dataset` corresponds to its dataset configuration file, where `num_repeats` has the additional value `auto` and `shuffle_tags` unifies online and cached prefix-preserving shuffling. Command line options take precedence over the preset. Choose one with `-c name`, for example `presets/style.yaml` is `-c style`; without `-c`, `presets/default.yaml` is used.
 
 All keys and their built-in defaults:
 
@@ -533,8 +532,7 @@ train:
   dataset:
     resolutions: [1024]   # training resolutions, 1 to 3 of them (such as [768, 1024]); every epoch goes through all images once per resolution
     num_repeats: auto     # how many times each image is used per epoch; auto takes the value that fills every bucket's batches (see "Buckets and repeats")
-    cache_shuffle_num: 0  # cached caption permutations per image keeping the structured prefix fixed; 0 is none, auto equals the batch size
-    shuffle_tags: false   # shuffle general tags on every step keeping the structured prefix fixed (requires cache_text_embeddings: false)
+    shuffle_tags: false   # prefix-preserving tag shuffling: dynamic per-step when cache_text_embeddings=false, auto cached shuffles when true
     tag_dropout: 0        # probability of dropping each general tag per step (requires cache_text_embeddings: false)
     max_buckets: 9        # maximum number of buckets allowed in automatic planning (1 to 16)
     min_bucket_size: 0    # minimum images per bucket; smaller buckets merge into adjacent ones (0 uses smart regularization)

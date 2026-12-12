@@ -2,7 +2,7 @@ from collections.abc import Iterable, Sequence
 from dataclasses import dataclass, replace
 from pathlib import Path
 
-from ...core.dataset import Record
+from ...core.dataset import CropBox, Record
 from ..passes.action import action_passes_for, migrate_legacy_curation
 from ..passes.aesthetic import (
     DEFAULT_QUALITY_TAGS,
@@ -15,7 +15,9 @@ from ..passes.aesthetic import (
 )
 from ..passes.anchors import AnchorProtectionPass
 from ..passes.dedup import DedupPass, RelatedPairs
+from ..passes.logo_clean import LogoCleanPass
 from ..passes.materialize import MaterializeViewPass
+from ..passes.subject_crop import SubjectCropPass
 from ..passes.tagger import TaggerPass
 from ..passes.white_background import (
     WhiteBackgroundPass,
@@ -31,7 +33,7 @@ from ..pipeline import (
     ViewSummary,
     run_passes,
 )
-from ..state import Curation, SelectOptions
+from ..state import LOGO_CLEAN_OFF, Curation, SelectOptions
 from ..tags import TAGGER_CATEGORY, TagSet, is_count_tag, readable_tag, split_quality_parts
 
 ANIMA_RATINGS = {"general": "safe", "sensitive": "sensitive", "questionable": "nsfw", "explicit": "explicit"}
@@ -50,6 +52,7 @@ class AnimaCaptionOptions:
     include_year: bool = True
     include_artist: bool = True
     include_quality: bool = False
+    shuffle_characters: bool = False
     quality_thresholds: tuple[float, ...] = QUALITY_THRESHOLDS
     quality_tags: QualityTiers = DEFAULT_QUALITY_TAGS
 
@@ -62,6 +65,8 @@ def _compile_anima_sample(
     quality_raw: str | None = None,
     has_transparent_background: bool = False,
     mask_path: Path | None = None,
+    source_path: Path | None = None,
+    crop_box: CropBox | None = None,
 ) -> CompiledSample:
     def pick(category: str) -> list[str]:
         return [tag for tag in record.tags.get(category, []) if tag not in blocked_tags]
@@ -81,17 +86,24 @@ def _compile_anima_sample(
     if options.include_rating and record.rating in ANIMA_RATINGS:
         leading.append(ANIMA_RATINGS[record.rating])
 
+    characters = [readable_tag(tag) for tag in pick("character")]
     fixed_candidates = (
         *([options.trigger] if options.trigger else ()),
         *leading,
         *(readable_tag(tag) for tag in general if is_count_tag(tag)),
-        *(readable_tag(tag) for tag in pick("character")),
+        *(characters if not options.shuffle_characters else ()),
         *(readable_tag(tag) for tag in pick("copyright")),
         *(f"@{readable_tag(tag)}" for tag in pick("artist") if options.include_artist),
     )
     fixed = tuple(dict.fromkeys(tag for tag in fixed_candidates if tag))
     seen = set(fixed)
     shufflable: list[str] = []
+    if options.shuffle_characters:
+        for text in characters:
+            if not text or text in seen:
+                continue
+            seen.add(text)
+            shufflable.append(text)
     for tag in general:
         if is_count_tag(tag):
             continue
@@ -100,7 +112,13 @@ def _compile_anima_sample(
             continue
         seen.add(text)
         shufflable.append(text)
-    return CompiledSample(fixed=fixed, shufflable=tuple(shufflable), mask_path=mask_path)
+    return CompiledSample(
+        fixed=fixed,
+        shufflable=tuple(shufflable),
+        mask_path=mask_path,
+        source_path=source_path,
+        crop_box=crop_box,
+    )
 
 
 @dataclass(frozen=True)
@@ -125,6 +143,8 @@ class AnimaCaptionPass:
                 quality_raw=quality_raw,
                 has_transparent_background=has_transparent_background,
                 mask_path=state.mask_paths.get(record.key),
+                source_path=state.source_image_path(record),
+                crop_box=record.crop_box,
             )
         return replace(state, compiled=compiled)
 
@@ -157,6 +177,20 @@ def anima_action_passes(
     )
 
 
+def _post_dedup_passes(options: SelectOptions) -> list[DatasetPass]:
+    passes: list[DatasetPass] = []
+    if options.logo_clean != LOGO_CLEAN_OFF:
+        passes.append(LogoCleanPass(mode=options.logo_clean))
+    if options.subject_crop:
+        passes.append(SubjectCropPass(
+            min_aspect=options.subject_crop_min_aspect,
+            min_size=options.subject_crop_min_size,
+            max_per_image=options.subject_crop_max_per_image,
+            keep_original=options.subject_crop_keep_original,
+        ))
+    return passes
+
+
 def anima_curation_passes(
     options: SelectOptions,
     caption_options: AnimaCaptionOptions | None = None,
@@ -181,7 +215,8 @@ def anima_curation_passes(
         *anima_action_passes(options.actions, review_actions),
     ]
     if options.dedup:
-        passes.append(DedupPass(related=related))
+        passes.append(DedupPass(mode=options.dedup, related=related))
+    passes.extend(_post_dedup_passes(options))
     return tuple(passes)
 
 
@@ -351,8 +386,9 @@ def materialize_anima_view(dataset_dir: Path, records: Iterable[Record], view_di
             white_bg_loss_weight=white_bg_loss_weight,
         ),
         *anima_action_passes(active_select.actions, curation.actions),
-        *anima_compile_passes(options, view_dir=view_dir, masks_dir_name=masks_dir_name),
     ]
+    passes.extend(_post_dedup_passes(active_select))
+    passes.extend(anima_compile_passes(options, view_dir=view_dir, masks_dir_name=masks_dir_name))
     final = run_passes(initial, passes, PassRuntime(white_bg_loss_weight=white_bg_loss_weight))
     assert final.view_summary is not None
     return final.view_summary

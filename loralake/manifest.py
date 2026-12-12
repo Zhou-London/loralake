@@ -8,13 +8,25 @@ from .core.buckets import BucketPlan
 from .core.errors import LoralakeError
 from .core.jsonio import parse_json
 from .preprocess.passes.action import legacy_preset_actions
-from .preprocess.state import SelectOptions
+from .preprocess.state import (
+    DEDUP_AUTO,
+    LOGO_CLEAN_MODES,
+    LOGO_CLEAN_OFF,
+    DedupMode,
+    LogoCleanMode,
+    SelectOptions,
+)
 from .preprocess.strategies.anima import AnimaCaptionOptions
 from .presets import Preset, PresetError, apply_options
 from .train import diffpipe
 from .train.layout import RunLayout
-from .train.legacy import (with_diffusion_pipe_keys, with_epochs_converted_to_steps, with_one_repeat_unless_recorded,
-                           without_removed_settings)
+from .train.legacy import (
+    with_diffusion_pipe_keys,
+    with_epochs_converted_to_steps,
+    with_one_repeat_unless_recorded,
+    with_unified_shuffle_tags,
+    without_removed_settings,
+)
 from .train.models import AnimaModels
 from .train.settings import TrainSettings
 from .visual.settings import VisualSettings
@@ -46,8 +58,14 @@ class ManifestJson(TypedDict, total=False):
     include_images: list[str]
     exclude_images: list[str]
     min_size: int
-    dedup: int | bool | None
+    dedup: int | bool | str | None
     add_missing_tags: bool
+    logo_clean: str
+    subject_crop: bool
+    subject_crop_min_aspect: float
+    subject_crop_min_size: int
+    subject_crop_max_per_image: int
+    subject_crop_keep_original: bool
     caption: Required[dict[str, object]]
     settings: Required[dict[str, object]]
     visual: dict[str, object]
@@ -78,6 +96,12 @@ def write_manifest(layout: RunLayout, dataset_dir: Path, images: int, preset: Pr
         "actions": list(preset.select.actions),
         "dedup": preset.select.dedup,
         "add_missing_tags": preset.select.add_missing_tags,
+        "logo_clean": preset.select.logo_clean,
+        "subject_crop": preset.select.subject_crop,
+        "subject_crop_min_aspect": preset.select.subject_crop_min_aspect,
+        "subject_crop_min_size": preset.select.subject_crop_min_size,
+        "subject_crop_max_per_image": preset.select.subject_crop_max_per_image,
+        "subject_crop_keep_original": preset.select.subject_crop_keep_original,
         "caption": _as_json(preset.caption, dict[str, object]),
         "settings": _as_json(preset.train, dict[str, object]),
         "visual": _as_json(preset.visual, dict[str, object]),
@@ -111,12 +135,26 @@ def _legacy_remove_tags(caption: dict[str, object]) -> tuple[str, ...]:
     return ()
 
 
-def _recorded_select(manifest: ManifestJson, caption: dict[str, object]) -> SelectOptions:
-    dedup = manifest.get("dedup")
-    if dedup is not None and not isinstance(dedup, int):
-        raise TypeError(f"invalid dedup value: {dedup!r}")
+def _recorded_dedup_mode(raw: int | bool | str | None) -> DedupMode:
+    if raw == DEDUP_AUTO:
+        return DEDUP_AUTO
+    if raw is not None and not isinstance(raw, int):
+        raise TypeError(f"invalid dedup value: {raw!r}")
     # 以前开启去重时记的是 pHash 距离上限（可以是 0），关闭时记 null
-    was_on = dedup is not None and dedup is not False
+    return raw is not None and raw is not False
+
+
+def _recorded_logo_clean_mode(raw: str | None) -> LogoCleanMode:
+    if raw is None:
+        return LOGO_CLEAN_OFF
+    for mode in LOGO_CLEAN_MODES:
+        if raw == mode:
+            return mode
+    raise TypeError(f"invalid logo_clean value: {raw!r}")
+
+
+def _recorded_select(manifest: ManifestJson, caption: dict[str, object]) -> SelectOptions:
+    dedup_mode = _recorded_dedup_mode(manifest.get("dedup"))
     if "actions" in manifest:
         actions = tuple(manifest["actions"])
     else:
@@ -126,19 +164,30 @@ def _recorded_select(manifest: ManifestJson, caption: dict[str, object]) -> Sele
             min_size=int(manifest.get("min_size", 0)),
             remove_tags=_legacy_remove_tags(caption),
         )
+    defaults = SelectOptions()
     return SelectOptions(
         actions=actions,
-        dedup=was_on,
+        dedup=dedup_mode,
         add_missing_tags=manifest.get("add_missing_tags", False),
+        logo_clean=_recorded_logo_clean_mode(manifest.get("logo_clean")),
+        subject_crop=manifest.get("subject_crop", defaults.subject_crop),
+        subject_crop_min_aspect=manifest.get("subject_crop_min_aspect", defaults.subject_crop_min_aspect),
+        subject_crop_min_size=manifest.get("subject_crop_min_size", defaults.subject_crop_min_size),
+        subject_crop_max_per_image=manifest.get("subject_crop_max_per_image", defaults.subject_crop_max_per_image),
+        subject_crop_keep_original=manifest.get("subject_crop_keep_original", defaults.subject_crop_keep_original),
     )
 
 
 def _recorded_settings(manifest: ManifestJson) -> TrainSettings:
     buckets = manifest["buckets"]
     steps_per_epoch_when_recorded = sum(count // buckets["batch_size"] for count in buckets["images"])
-    settings = with_epochs_converted_to_steps(
-        with_one_repeat_unless_recorded(with_diffusion_pipe_keys(without_removed_settings(manifest["settings"]))),
-        steps_per_epoch_when_recorded)
+    settings = with_unified_shuffle_tags(
+        with_epochs_converted_to_steps(
+            with_one_repeat_unless_recorded(with_diffusion_pipe_keys(without_removed_settings(manifest["settings"]))),
+            steps_per_epoch_when_recorded,
+        ),
+        buckets["batch_size"],
+    )
     return apply_options(TrainSettings(), settings, "settings")
 
 

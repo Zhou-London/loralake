@@ -2,7 +2,7 @@ from dataclasses import dataclass, replace
 from datetime import datetime
 from pathlib import Path
 
-from ..core.buckets import BucketPlan, image_aspect_ratio
+from ..core.buckets import BucketPlan, record_aspect_ratio
 from ..core.config import Config
 from ..core.console import confirm_or_cancel, info, kv_table, ok, status, warn
 from ..core.dataset import METADATA_FILE, dataset_name, find_dataset, require_dataset
@@ -114,7 +114,7 @@ class TrainingJob:
             warn(f"{buckets.dropped:,} image(s) cannot fill a batch and will be unused; "
                  f"adjust in 'llk --review {self.dataset_dir.name}' or set dataset.num_repeats: auto")
         elif buckets.dropped:
-            warn("num_repeats * cache_shuffle_num is not a multiple of batch size; "
+            warn("dataset.num_repeats is not a multiple of batch size; "
                  "partial buckets will be truncated (set dataset.num_repeats: auto to avoid)")
         if small := buckets.buckets_smaller_than_a_batch:
             info(f"{small} bucket(s) smaller than batch size (images will repeat within a batch)")
@@ -163,7 +163,7 @@ def _locate_models(config: Config) -> AnimaModels:
     return locate_anima_models(config)
 
 
-def _select_and_bucket(dataset_dir: Path, preset: Preset) -> tuple[DatasetState, Selection, BucketPlan]:
+def _select_and_bucket(dataset_dir: Path, preset: Preset, config: Config) -> tuple[DatasetState, Selection, BucketPlan]:
     quality_tags = QualityTags.of(
         dataset_dir, preset.caption.quality_tags, preset.caption.include_quality,
         thresholds=preset.caption.quality_thresholds,
@@ -174,8 +174,9 @@ def _select_and_bucket(dataset_dir: Path, preset: Preset) -> tuple[DatasetState,
         preset.caption,
         quality_tags=quality_tags,
         white_bg_loss_weight=preset.train.dataset.white_bg_loss_weight,
+        config=config,
     )
-    buckets = plan_dataset_buckets((image_aspect_ratio(dataset_dir / record.file) for record in selection.records),
+    buckets = plan_dataset_buckets((record_aspect_ratio(dataset_dir, record) for record in selection.records),
                                    preset.train)
     if buckets.steps_per_epoch == 0:
         raise CommandError(f"fewer images than batch size {preset.train.batch_size}; "
@@ -224,7 +225,7 @@ def train(dataset: str, preset: Preset, name: str | None, assume_yes: bool, conf
         raise CommandError(f"output directory already exists: {layout.root}",
                            hint=f"pass --name <name>, or resume with 'llk -r {layout.name}'")
     preset = with_options_of_the_last_review(dataset_dir, preset)
-    state, selection, buckets = _select_and_bucket(dataset_dir, preset)
+    state, selection, buckets = _select_and_bucket(dataset_dir, preset, config)
     job = _job(layout, dataset_dir, preset, state, selection, buckets, models, config)
     job.print_plan()
     confirm_or_cancel("Start training?", assume_yes)
@@ -269,7 +270,7 @@ def resume(run: str, changed_since_started: PresetOverrides, assume_yes: bool, c
         raise CommandError(f"base model changed ({recorded.dit_name} -> {models.dit.name}); cannot resume")
     dataset_dir = _dataset_of_recorded_run(recorded.dataset, config)
 
-    curated_state, selection, buckets = _select_and_bucket(dataset_dir, recorded.preset)
+    curated_state, selection, buckets = _select_and_bucket(dataset_dir, recorded.preset, config)
     if not recorded.same_buckets(buckets):
         images_when_recorded = UNKNOWN_IMAGE_COUNT if recorded.images is None else recorded.images
         raise CommandError(f"dataset changed ({images_when_recorded} -> {len(selection.records):,} images); cannot resume")

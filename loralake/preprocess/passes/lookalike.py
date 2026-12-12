@@ -135,16 +135,23 @@ def _usual_similarity(vectors: Embedding) -> Embedding:
                            for _, similarities in _similarity_chunks(vectors)])
 
 
-def lookalike_pairs(embeddings: Mapping[str, Embedding]) -> list[KeyPair]:
+def lookalike_above_usual(
+    embeddings: Mapping[str, Embedding],
+    min_above_usual: float = MIN_SIMILARITY_ABOVE_USUAL,
+) -> dict[KeyPair, float]:
     keys = sorted(embeddings)
     if len(keys) < 2:
-        return []
+        return {}
     vectors = np.stack([embeddings[key] for key in keys]).astype(np.float32)
     usual = _usual_similarity(vectors)
-    pairs: list[KeyPair] = []
+    scores: dict[KeyPair, float] = {}
     for start, similarities in _similarity_chunks(vectors):
         above_usual = similarities - (usual[start:start + len(similarities), None] + usual[None, :]) / 2
-        for row, column in zip(*np.nonzero(above_usual >= MIN_SIMILARITY_ABOVE_USUAL)):
+        for row, column in zip(*np.nonzero(above_usual >= min_above_usual)):
             if start + row < column:
-                pairs.append((keys[start + row], keys[column]))
-    return pairs
+                scores[(keys[start + row], keys[column])] = float(above_usual[row, column])
+    return scores
+
+
+def lookalike_pairs(embeddings: Mapping[str, Embedding]) -> list[KeyPair]:
+    return list(lookalike_above_usual(embeddings))

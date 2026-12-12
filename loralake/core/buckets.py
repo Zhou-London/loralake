@@ -8,6 +8,7 @@ from typing import NamedTuple
 import numpy as np
 import numpy.typing as npt
 
+from .dataset import Record
 from .images import ImageSize, image_size
 
 MAX_BUCKETS = 9
@@ -51,7 +52,7 @@ class BucketPlan:
     # 只有一个分辨率、每张图只用一次时就是用不上的张数
     dropped: int
     mean_crop: float
-    # 每个 epoch 每张图在一个分辨率下用几次：num_repeats × cache_shuffle_num
+    # 每个 epoch 每张图在一个分辨率下用几次
     uses_of_each_image: int = 1
     # diffusion-pipe 在每个分辨率下把所有图各过一遍，每个分辨率的每个桶单独截到 batch 的整数倍
     resolutions: tuple[int, ...] = DEFAULT_RESOLUTIONS
@@ -96,6 +97,13 @@ def _nearest_in_log_space(log_ratios: npt.NDArray[np.float64],
 def image_aspect_ratio(path: Path) -> float:
     width, height = image_size(path)
     return width / height
+
+
+def record_aspect_ratio(dataset_dir: Path, record: Record) -> float:
+    if record.crop_box is not None:
+        x1, y1, x2, y2 = record.crop_box
+        return (x2 - x1) / max(1, y2 - y1)
+    return image_aspect_ratio(dataset_dir / record.file)
 
 
 class _Assignment(NamedTuple):

@@ -1,4 +1,6 @@
+import math
 from collections import defaultdict
+from collections.abc import Mapping
 from dataclasses import dataclass, replace
 from itertools import combinations
 from pathlib import Path
@@ -9,15 +11,57 @@ from ...core.dataset import Record, record_key, record_parents
 from ...core.errors import LoralakeError
 from ...core.net import RequestError
 from ..fingerprint import Fingerprints, KeyPair, hash_words
-from ..pipeline import DatasetState, DedupResult, PassRuntime, Relation, ReviewGroup
-from ..state import ordered_pair
-from .lookalike import MODEL, cached_embeddings, embed_new_images, images_without_embedding, lookalike_pairs, model_path
+from ..pipeline import DatasetState, DedupResult, ExclusionReason, PassRuntime, Relation, ReviewGroup
+from ..state import DEDUP_AUTO, DedupMode, ordered_pair
+from .lookalike import (
+    MODEL,
+    cached_embeddings,
+    embed_new_images,
+    images_without_embedding,
+    lookalike_above_usual,
+    lookalike_pairs,
+    model_path,
+)
 
 # 256 位里无关图片距离几乎在 90 以上，同图变体基本在 80 以内
 MAX_HASH_DISTANCE = 80
+AUTO_DEDUP_PARENT_MAX_HASH_DISTANCE = 96
+AUTO_DEDUP_PARENT_MIN_SSCD_ABOVE_USUAL = 0.10
 SAME_IMAGE_ASPECT_TOLERANCE = 0.02
 SAME_IMAGE_MAX_BLOCK_DIFF = 10.0
-DEGRADED_TAGS = frozenset({"md5_mismatch", "downscaled", "resized", "jpeg_artifacts"})
+
+AUTO_DUPLICATE_EXCLUDE_DETAIL = "auto_duplicate"
+AUTO_DEDUP_SOURCE_PREFIX = "dedup:auto"
+
+DEGRADED_TAGS = frozenset({
+    "md5_mismatch", "downscaled", "resized", "jpeg_artifacts",
+    "bad_source", "lossy-lossless", "lowres", "scan", "photo_(medium)", "blurry",
+})
+HEAVY_OVERLAY_TAGS = frozenset({
+    "english_text", "chinese_text", "japanese_text", "korean_text", "text_focus",
+    "speech_bubble", "thought_bubble", "watermark", "sample_watermark", "dated",
+    "character_name", "border", "white_border", "black_border", "letterboxed",
+    "pillarboxed", "framed", "magazine_cover", "censored", "mosaic_censoring", "bar_censor",
+})
+LIGHT_OVERLAY_TAGS = frozenset({"logo", "copyright_notice", "company_name", "signature"})
+TEXTLESS_BONUS_TAGS = frozenset({"textless_version", "no_text"})
+CROPPED_TAGS = frozenset({"cropped"})
+
+DEGRADED_PENALTY = -2.5
+HEAVY_OVERLAY_BASE_PENALTY = 1.5
+HEAVY_OVERLAY_EXTRA_PENALTY = 0.5
+HEAVY_OVERLAY_MAX_PENALTY = 2.5
+LIGHT_OVERLAY_PENALTY = -0.5
+TEXTLESS_BONUS = 0.4
+CROPPED_PENALTY = -0.6
+WHITE_BG_SIBLING_PENALTY = -0.5
+RESOLUTION_BASELINE_SIDE = 512.0
+RESOLUTION_MIN_LOG = -1.0
+RESOLUTION_MAX_LOG = 2.0
+RESOLUTION_WEIGHT = 0.8
+AESTHETIC_SCORE_WEIGHT = 1.5
+TAG_RICHNESS_CAP = 40.0
+TAG_RICHNESS_WEIGHT = 0.15
 
 type RelatedPairs = dict[KeyPair, frozenset[Relation]]
 
@@ -53,6 +97,16 @@ def _pairs_with_similar_hash(fingerprints: Fingerprints) -> list[KeyPair]:
         distances = np.bitwise_count(hashes[i] ^ hashes[i + 1:]).sum(axis=1)
         similar += [(keys[i], keys[i + 1 + j]) for j in np.nonzero(distances <= MAX_HASH_DISTANCE)[0]]
     return similar
+
+
+def _hash_distance(fingerprints: Fingerprints, a: str, b: str) -> int | None:
+    entry_a = fingerprints.of_image.get(a)
+    entry_b = fingerprints.of_image.get(b)
+    if entry_a is None or entry_b is None:
+        return None
+    words_a = hash_words(entry_a["phash"])
+    words_b = hash_words(entry_b["phash"])
+    return int(np.bitwise_count(words_a ^ words_b).sum())
 
 
 def _pairs_with_same_pixels(similar_hash: list[KeyPair], fingerprints: Fingerprints) -> set[KeyPair]:
@@ -104,6 +158,44 @@ def _preference_as_keeper(record: Record) -> tuple[int, bool, int]:
     return (-record.width * record.height, bool(record.all_tags & DEGRADED_TAGS), record.id)
 
 
+def auto_keep_score(
+    record: Record,
+    *,
+    quality_score: float | None = None,
+    is_white_bg: bool = False,
+    group_has_non_white_bg: bool = False,
+) -> float:
+    tags = record.all_tags
+    score = 0.0
+    if tags & DEGRADED_TAGS:
+        score += DEGRADED_PENALTY
+    if heavy_hits := len(tags & HEAVY_OVERLAY_TAGS):
+        score -= min(
+            HEAVY_OVERLAY_MAX_PENALTY,
+            HEAVY_OVERLAY_BASE_PENALTY + HEAVY_OVERLAY_EXTRA_PENALTY * (heavy_hits - 1),
+        )
+    if tags & LIGHT_OVERLAY_TAGS:
+        score += LIGHT_OVERLAY_PENALTY
+    if tags & TEXTLESS_BONUS_TAGS:
+        score += TEXTLESS_BONUS
+    if tags & CROPPED_TAGS:
+        score += CROPPED_PENALTY
+    if is_white_bg and group_has_non_white_bg:
+        score += WHITE_BG_SIBLING_PENALTY
+
+    area = max(1, record.width * record.height)
+    effective_side = math.sqrt(area)
+    log_scale = min(max(math.log2(effective_side / RESOLUTION_BASELINE_SIDE), RESOLUTION_MIN_LOG), RESOLUTION_MAX_LOG)
+    score += log_scale * RESOLUTION_WEIGHT
+
+    if quality_score is not None:
+        score += quality_score * AESTHETIC_SCORE_WEIGHT
+
+    general_count = len(record.tags.get("general", ()))
+    score += min(general_count / TAG_RICHNESS_CAP, 1.0) * TAG_RICHNESS_WEIGHT
+    return score
+
+
 def _keepers_of_same_images(related: RelatedPairs, by_key: dict[str, Record]) -> dict[str, str]:
     same = _UnionFind()
     for (a, b), relations in related.items():
@@ -113,18 +205,29 @@ def _keepers_of_same_images(related: RelatedPairs, by_key: dict[str, Record]) ->
             for members in same.groups() for key in members}
 
 
-def _review_groups(related: RelatedPairs, keeper_of: dict[str, str], by_key: dict[str, Record],
-                   confirmed_pairs: set[KeyPair], dropped_keys: set[str]) -> list[ReviewGroup]:
-    connected = _UnionFind()
+def _collapsed_relations(related: RelatedPairs, keeper_of: Mapping[str, str]) -> dict[KeyPair, frozenset[Relation]]:
     relations_of: defaultdict[KeyPair, set[Relation]] = defaultdict(set)
     for (a, b), relations in related.items():
         kept_a, kept_b = keeper_of.get(a, a), keeper_of.get(b, b)
         if Relation.SAME_PIXELS in relations or kept_a == kept_b:
             continue
-        connected.union(kept_a, kept_b)
         relations_of[ordered_pair(kept_a, kept_b)] |= relations
+    return {pair: frozenset(rels) for pair, rels in relations_of.items()}
+
+
+def _review_groups(
+    collapsed: Mapping[KeyPair, frozenset[Relation]],
+    by_key: dict[str, Record],
+    confirmed_pairs: set[KeyPair],
+    dropped_keys: set[str],
+    *,
+    auto_settled: bool = False,
+) -> list[ReviewGroup]:
+    connected = _UnionFind()
+    for a, b in collapsed:
+        connected.union(a, b)
     pairs_by_root: dict[str, list[KeyPair]] = {}
-    for pair in sorted(relations_of):
+    for pair in sorted(collapsed):
         pairs_by_root.setdefault(connected.find(pair[0]), []).append(pair)
 
     groups = []
@@ -132,21 +235,114 @@ def _review_groups(related: RelatedPairs, keeper_of: dict[str, str], by_key: dic
         keys = sorted({key for pair in pairs for key in pair}, key=lambda key: by_key[key].id)
         at_most_one_kept = sum(key not in dropped_keys for key in keys) <= 1
         all_confirmed = all(pair in confirmed_pairs for pair in pairs)
-        relations = frozenset().union(*(relations_of[pair] for pair in pairs))
-        groups.append(ReviewGroup(keys, pairs, relations, settled=at_most_one_kept or all_confirmed))
+        relations = frozenset().union(*(collapsed[pair] for pair in pairs))
+        groups.append(ReviewGroup(keys, pairs, relations, settled=auto_settled or at_most_one_kept or all_confirmed))
     return sorted(groups, key=lambda group: by_key[group.keys[0]].id)
 
 
-def deduplicate(dataset_dir: Path, records: list[Record], confirmed_pairs: set[KeyPair],
-                excluded_keys: set[str], related: RelatedPairs | None = None) -> DedupResult:
+def _parent_visual_evidence(
+    dataset_dir: Path,
+    records: list[Record],
+    parent_only_pairs: list[KeyPair],
+) -> tuple[Fingerprints | None, dict[KeyPair, float]]:
+    if not parent_only_pairs:
+        return None, {}
+    involved = {key for pair in parent_only_pairs for key in pair}
+    paths = {
+        record.key: dataset_dir / record.file
+        for record in records
+        if record.key in involved and (dataset_dir / record.file).is_file()
+    }
+    if len(paths) < 2:
+        return None, {}
+    fingerprints = Fingerprints(dataset_dir, paths)
+    embeddings = cached_embeddings(dataset_dir, fingerprints.signatures)
+    sscd_scores = lookalike_above_usual(embeddings, min_above_usual=AUTO_DEDUP_PARENT_MIN_SSCD_ABOVE_USUAL)
+    return fingerprints, sscd_scores
+
+
+def _resolve_auto_duplicates(
+    state: DatasetState,
+    active_records: list[Record],
+    collapsed: Mapping[KeyPair, frozenset[Relation]],
+) -> tuple[dict[str, str], dict[str, frozenset[ExclusionReason]]]:
+    by_key = {record.key: record for record in active_records}
+    kept_keys = {key for key in by_key if key not in state.excluded_keys}
+    confirmed = state.curation.confirmed_pairs
+
+    candidate_pairs = [
+        (pair, rels)
+        for pair, rels in collapsed.items()
+        if pair[0] in kept_keys and pair[1] in kept_keys and pair not in confirmed
+    ]
+    parent_only_pairs = [
+        pair
+        for pair, rels in candidate_pairs
+        if Relation.SIMILAR_HASH not in rels
+        and Relation.SIMILAR_FEATURES not in rels
+        and Relation.SAME_PARENT_POST in rels
+    ]
+    fingerprints, sscd_scores = _parent_visual_evidence(state.dataset_dir, active_records, parent_only_pairs)
+
+    visual_clusters = _UnionFind()
+    for pair, rels in candidate_pairs:
+        has_direct_visual = Relation.SIMILAR_HASH in rels or Relation.SIMILAR_FEATURES in rels
+        if not has_direct_visual and Relation.SAME_PARENT_POST in rels:
+            distance = _hash_distance(fingerprints, *pair) if fingerprints is not None else None
+            has_direct_visual = (
+                (distance is not None and distance <= AUTO_DEDUP_PARENT_MAX_HASH_DISTANCE)
+                or sscd_scores.get(pair, -1.0) >= AUTO_DEDUP_PARENT_MIN_SSCD_ABOVE_USUAL
+            )
+        if has_direct_visual:
+            visual_clusters.union(pair[0], pair[1])
+
+    auto_resolved_kept: dict[str, str] = {}
+    excluded_reasons = dict(state.excluded_reasons)
+    for members in visual_clusters.groups():
+        if len(members) < 2:
+            continue
+        group_has_non_white_bg = any(not state.is_white_bg(key) for key in members)
+        winner = max(
+            members,
+            key=lambda key: (
+                auto_keep_score(
+                    by_key[key],
+                    quality_score=state.quality_scores.get(key),
+                    is_white_bg=state.is_white_bg(key),
+                    group_has_non_white_bg=group_has_non_white_bg,
+                ),
+                -by_key[key].id,
+            ),
+        )
+        reason = ExclusionReason(source=f"{AUTO_DEDUP_SOURCE_PREFIX} (kept {winner})", detail=AUTO_DUPLICATE_EXCLUDE_DETAIL)
+        for member in members:
+            if member == winner:
+                continue
+            auto_resolved_kept[member] = winner
+            excluded_reasons[member] = excluded_reasons.get(member, frozenset()) | {reason}
+    return auto_resolved_kept, excluded_reasons
+
+
+def _exact_dedup(
+    dataset_dir: Path,
+    records: list[Record],
+    related: RelatedPairs | None,
+) -> tuple[dict[str, Record], list[Record], dict[str, str], dict[KeyPair, frozenset[Relation]]]:
     by_key = {record.key: record for record in records}
     pairs = find_related_pairs(dataset_dir, records) if related is None else related
     keeper_of = _keepers_of_same_images(pairs, by_key)
     kept_instead_of = {key: keeper for key, keeper in keeper_of.items() if key != keeper}
+    active_records = [record for record in records if record.key not in kept_instead_of]
+    return by_key, active_records, kept_instead_of, _collapsed_relations(pairs, keeper_of)
+
+
+def deduplicate(dataset_dir: Path, records: list[Record], confirmed_pairs: set[KeyPair],
+                excluded_keys: set[str], related: RelatedPairs | None = None) -> DedupResult:
+    by_key, active_records, kept_instead_of, collapsed = _exact_dedup(dataset_dir, records, related)
     return DedupResult(
-        records=[record for record in records if record.key not in kept_instead_of],
+        records=active_records,
         kept_instead_of=kept_instead_of,
-        groups=_review_groups(pairs, keeper_of, by_key, confirmed_pairs, excluded_keys),
+        groups=_review_groups(collapsed, by_key, confirmed_pairs, excluded_keys),
     )
 
 
@@ -160,6 +356,7 @@ def _with_parent_ids(records: tuple[Record, ...], parent_of: dict[str, int | Non
 
 @dataclass(frozen=True)
 class DedupPass:
+    mode: DedupMode = True
     related: RelatedPairs | None = None
     name: str = "dedup"
 
@@ -193,11 +390,25 @@ class DedupPass:
         current = self._compute_missing(state, runtime) if runtime.compute_missing else state
         if not current.records:
             return current
-        dedup = deduplicate(
-            current.dataset_dir,
-            list(current.records),
-            current.curation.confirmed_pairs,
-            set(current.excluded_keys),
-            related=self.related,
+        by_key, active_records, kept_instead_of, collapsed = _exact_dedup(
+            current.dataset_dir, list(current.records), self.related,
+        )
+        auto_resolved_kept: dict[str, str] = {}
+        is_auto = self.mode == DEDUP_AUTO
+        if is_auto:
+            auto_resolved_kept, excluded_reasons = _resolve_auto_duplicates(current, active_records, collapsed)
+            current = replace(current, excluded_reasons=excluded_reasons)
+
+        dedup = DedupResult(
+            records=active_records,
+            kept_instead_of=kept_instead_of,
+            groups=_review_groups(
+                collapsed,
+                by_key,
+                current.curation.confirmed_pairs,
+                set(current.excluded_keys),
+                auto_settled=is_auto,
+            ),
+            auto_resolved_kept=auto_resolved_kept,
         )
         return replace(current, dedup=dedup)

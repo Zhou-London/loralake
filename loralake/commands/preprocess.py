@@ -1,4 +1,6 @@
 import random
+from collections.abc import Iterator
+from contextlib import contextmanager
 from dataclasses import replace
 from pathlib import Path
 
@@ -22,6 +24,7 @@ from ..preprocess.strategies.anima import (
 )
 from ..presets import Preset
 from ..train import diffpipe
+from .runtime import PassProgressTracker, build_pass_runtime
 
 VIEW_NAME = "anima"
 
@@ -31,8 +34,10 @@ def training_view_dir(dataset_dir: Path, config: Config) -> Path:
 
 
 def _print_selection(dataset_dir: Path, available: int, selection: Selection) -> None:
+    cropped_count = sum(record.is_crop for record in selection.records)
+    crop_suffix = f" (incl. {cropped_count:,} crop(s))" if cropped_count else ""
     rows: list[tuple[str, str]] = [
-        ("dataset", f"{dataset_dir} ({len(selection.records):,} / {available:,} kept)"),
+        ("dataset", f"{dataset_dir} ({len(selection.records):,} / {available:,} kept{crop_suffix})"),
     ]
     if selection.excluded_count:
         details = ", ".join(f"{detail} {count:,}" for detail, count in selection.excluded_by_detail.most_common())
@@ -40,8 +45,13 @@ def _print_selection(dataset_dir: Path, available: int, selection: Selection) ->
         rows.append(("excluded", f"{selection.excluded_count:,}{suffix}"))
     if selection.edited_count:
         rows.append(("edited", f"{selection.edited_count:,} (tags / quality / white-bg)"))
-    if selection.dedup is not None and selection.dedup.auto_dropped:
-        rows.append(("dedup", f"{len(selection.dedup.auto_dropped):,} exact duplicate(s) auto-dropped"))
+    if selection.dedup is not None and (selection.dedup.auto_dropped or selection.dedup.auto_resolved_kept):
+        dedup_parts: list[str] = []
+        if selection.dedup.auto_dropped:
+            dedup_parts.append(f"{len(selection.dedup.auto_dropped):,} exact duplicate(s) auto-dropped")
+        if selection.dedup.auto_resolved_kept:
+            dedup_parts.append(f"{len(selection.dedup.auto_resolved_kept):,} visual variant(s) auto-resolved")
+        rows.append(("dedup", " · ".join(dedup_parts)))
     kv_table(rows)
     if selection.images_without_predicted_tags:
         warn(f"{selection.images_without_predicted_tags:,} image(s) missing predicted tags "
@@ -76,6 +86,29 @@ def with_options_of_the_last_review(dataset_dir: Path, preset: Preset) -> Preset
     return preset
 
 
+@contextmanager
+def _curation_runtime(
+    config: Config | None,
+    white_bg_loss_weight: float,
+    *,
+    compute_missing: bool,
+) -> Iterator[PassRuntime]:
+    if config is not None and compute_missing:
+        tracker = PassProgressTracker()
+        try:
+            yield build_pass_runtime(config, white_bg_loss_weight, compute_missing=True, tracker=tracker)
+        finally:
+            tracker.close()
+        return
+    runtime = (
+        build_pass_runtime(config, white_bg_loss_weight, compute_missing=False)
+        if config is not None
+        else PassRuntime(white_bg_loss_weight=white_bg_loss_weight)
+    )
+    with status("curating dataset..."):
+        yield runtime
+
+
 def curate_dataset(
     dataset_dir: Path,
     options: SelectOptions,
@@ -83,9 +116,10 @@ def curate_dataset(
     *,
     quality_tags: QualityTags | None = None,
     white_bg_loss_weight: float = 1.0,
+    config: Config | None = None,
 ) -> tuple[DatasetState, Selection]:
     available = available_records(dataset_dir)
-    with status("curating dataset..."):
+    with _curation_runtime(config, white_bg_loss_weight, compute_missing=options.needs_headless_compute) as runtime:
         state = run_anima_curation(
             dataset_dir,
             available,
@@ -93,6 +127,7 @@ def curate_dataset(
             caption_options,
             quality_tags=quality_tags,
             white_bg_loss_weight=white_bg_loss_weight,
+            runtime=runtime,
         )
         selection = state.to_selection()
     _print_selection(dataset_dir, len(available), selection)
@@ -116,11 +151,15 @@ def select_images(dataset_dir: Path, options: SelectOptions,
 
 
 def _format_pass_trace_for_key(trace: PassTrace, key: str) -> str | None:
-    before_tags = next((record.all_tags for record in trace.before.records if record.key == key), set())
-    after_tags = next((record.all_tags for record in trace.after.records if record.key == key), set())
+    before_record = next((record for record in trace.before.records if record.key == key), None)
+    after_record = next((record for record in trace.after.records if record.key == key), None)
+    before_tags = before_record.all_tags if before_record is not None else set()
+    after_tags = after_record.all_tags if after_record is not None else set()
     added = sorted(after_tags - before_tags)
     removed = sorted(before_tags - after_tags)
     parts: list[str] = []
+    if before_record is None and after_record is not None and after_record.is_crop:
+        parts.append(f"cropped({after_record.width}x{after_record.height})")
     if removed:
         parts.append("-" + ", -".join(removed))
     if added:
@@ -136,10 +175,20 @@ def _format_pass_trace_for_key(trace: PassTrace, key: str) -> str | None:
     if after_quality != before_quality:
         parts.append(f"quality=[{after_quality or 'none'}]")
 
+    before_cleaned = trace.before.cleaned_image_paths.get(key)
+    after_cleaned = trace.after.cleaned_image_paths.get(key)
+    if after_cleaned != before_cleaned and after_cleaned is not None:
+        parts.append("logo_inpainted")
+
+    before_logo_mask = trace.before.logo_mask_paths.get(key)
+    after_logo_mask = trace.after.logo_mask_paths.get(key)
     before_mask = trace.before.mask_paths.get(key)
     after_mask = trace.after.mask_paths.get(key)
-    if after_mask != before_mask:
-        parts.append("white_bg=on" if after_mask is not None else "white_bg=off")
+    if after_logo_mask != before_logo_mask and after_logo_mask is not None:
+        parts.append("logo_mask=on")
+    elif after_mask != before_mask:
+        prefix = "mask" if trace.name in ("logo_clean", "subject_crop") else "white_bg"
+        parts.append(f"{prefix}={'on' if after_mask is not None else 'off'}")
 
     before_sample = trace.before.compiled.get(key)
     after_sample = trace.after.compiled.get(key)
@@ -164,20 +213,18 @@ def preprocess(dataset: str, preset: Preset, preview_count: int, output: Path | 
         thresholds=preset.caption.quality_thresholds,
     )
     white_bg_loss_weight = preset.train.dataset.white_bg_loss_weight
-    with status("curating dataset..."):
-        initial = DatasetState.from_records(dataset_dir, available, curation, preset.select)
-        passes = (
-            *anima_curation_passes(
-                preset.select, preset.caption, curation=curation, raw_records=available,
-                quality_tags=quality_tags,
-                white_bg_loss_weight=white_bg_loss_weight,
-            ),
-            *anima_compile_passes(preset.caption),
-        )
-        final_state, traces = trace_passes(
-            initial, passes, PassRuntime(cache_dir=config.cache_dir, white_bg_loss_weight=white_bg_loss_weight),
-        )
-        selection = final_state.to_selection()
+    initial = DatasetState.from_records(dataset_dir, available, curation, preset.select)
+    passes = (
+        *anima_curation_passes(
+            preset.select, preset.caption, curation=curation, raw_records=available,
+            quality_tags=quality_tags,
+            white_bg_loss_weight=white_bg_loss_weight,
+        ),
+        *anima_compile_passes(preset.caption),
+    )
+    with _curation_runtime(config, white_bg_loss_weight, compute_missing=preset.select.needs_headless_compute) as runtime:
+        final_state, traces = trace_passes(initial, passes, runtime)
+    selection = final_state.to_selection()
     _print_selection(dataset_dir, len(available), selection)
     if trace and final_state.action_outcomes:
         section("Actions")
@@ -190,7 +237,8 @@ def preprocess(dataset: str, preset: Preset, preview_count: int, output: Path | 
     console.print()
     for record in random.sample(selection.records, min(preview_count, len(selection.records))):
         sample = final_state.compiled[record.key]
-        console.print(Text(record.file, style="bold"))
+        label = f"{record.key} ({record.width}x{record.height} crop)" if record.is_crop else record.file
+        console.print(Text(label, style="bold"))
         console.print(Text(sample.caption_text))
         if trace:
             for step in traces:

@@ -57,11 +57,9 @@ class Repeats:
 class DatasetSettings:
     # 写几个，每个 epoch 就把所有图过几遍，每个分辨率各一遍
     resolutions: tuple[int, ...] = DEFAULT_RESOLUTIONS
-    # diffusion-pipe 把每个桶的「图片数 × num_repeats × cache_shuffle_num」截到 batch 的整数倍，
-    # 两者的乘积是 batch 的倍数时不丢图。auto 就取刚好做到这一点的值
+    # diffusion-pipe 把每个桶截到 batch 的整数倍；auto 取刚好让每个桶都不丢图的重复次数
     num_repeats: CountOrAuto = AUTO
-    cache_shuffle_num: CountOrAuto = 0
-    # 在线编码文本（model.cache_text_embeddings = false）时每一步动态随机打乱普通 tag、随机丢弃普通 tag
+    # true 时在在线编码下每步动态保前缀打乱普通 tag；在离线缓存文本编码下自动预缓存 batch_size 份保前缀打乱
     shuffle_tags: bool = False
     tag_dropout: float = 0.0
     white_bg_loss_weight: float = 1.0
@@ -70,10 +68,8 @@ class DatasetSettings:
     min_bucket_size: int = 0
     ar_buckets: tuple[float, ...] = ()
 
-    def repeats_with(self, batch_size: int) -> Repeats:
-        cache_shuffle_num = batch_size if self.cache_shuffle_num == AUTO else self.cache_shuffle_num
-        if cache_shuffle_num < 0:
-            raise SettingsError(f"dataset.cache_shuffle_num must be >= 0 (got {cache_shuffle_num})")
+    def repeats_with(self, batch_size: int, *, cache_text_embeddings: bool = True) -> Repeats:
+        cache_shuffle_num = batch_size if cache_text_embeddings and self.shuffle_tags else 0
         captions = max(cache_shuffle_num, 1)
         num_repeats = batch_size // math.gcd(captions, batch_size) if self.num_repeats == AUTO else self.num_repeats
         if num_repeats < 1:
@@ -161,11 +157,10 @@ class TrainSettings:
 
     @property
     def repeats(self) -> Repeats:
-        raw = self.dataset.repeats_with(self.batch_size)
-        if not self.model.cache_text_embeddings and raw.cache_shuffle_num > 0:
-            # 在线编码文本时不预先生成多份静态 caption 缓存，直接把总重复次数折算进 num_repeats
-            return Repeats(num_repeats=raw.uses_of_each_image, cache_shuffle_num=0)
-        return raw
+        return self.dataset.repeats_with(
+            self.batch_size,
+            cache_text_embeddings=self.model.cache_text_embeddings,
+        )
 
     @property
     def renders_previews(self) -> bool:
@@ -270,9 +265,9 @@ def check_settings(settings: TrainSettings) -> None:
         raise SettingsError(
             f"dataset.white_bg_loss_weight must be in (0, 1] (got {settings.dataset.white_bg_loss_weight:g})"
         )
-    if settings.model.cache_text_embeddings and (settings.dataset.shuffle_tags or settings.dataset.tag_dropout > 0):
+    if settings.model.cache_text_embeddings and settings.dataset.tag_dropout > 0:
         raise SettingsError(
-            "dataset.shuffle_tags and dataset.tag_dropout require online text encoding; "
+            "dataset.tag_dropout requires online text encoding; "
             "set model.cache_text_embeddings: false"
         )
     if not _is_finite_and(settings.optimizer.lr, 0, exclusive=True):
@@ -362,15 +357,17 @@ def dataset_config(view_dir: Path, settings: TrainSettings, buckets: BucketPlan)
         "num_repeats": repeats.num_repeats,
         "cache_shuffle_num": repeats.cache_shuffle_num,
     }
-    if settings.dataset.shuffle_tags:
+    if not settings.model.cache_text_embeddings and settings.dataset.shuffle_tags:
         general["shuffle_tags"] = True
     if settings.dataset.tag_dropout > 0:
         general["tag_dropout"] = settings.dataset.tag_dropout
     directory: dict[str, TomlValue] = {"path": view_dir.as_posix()}
     if settings.dataset.white_bg_loss_weight < 1.0:
         masks_dir = view_dir / f".masks_w{int(round(settings.dataset.white_bg_loss_weight * 100)):03d}"
-        if masks_dir.is_dir() and any(masks_dir.iterdir()):
-            directory["mask_path"] = masks_dir.as_posix()
+    else:
+        masks_dir = view_dir / ".masks"
+    if masks_dir.is_dir() and any(masks_dir.iterdir()):
+        directory["mask_path"] = masks_dir.as_posix()
     return to_toml(general) + "\n[[directory]]\n" + to_toml(directory)
 
 

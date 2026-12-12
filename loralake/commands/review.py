@@ -1,94 +1,36 @@
-import asyncio
 from dataclasses import replace
 from pathlib import Path
 
-from rich.progress import Progress, TaskID
-
 from ..core.config import Config
-from ..core.console import byte_progress, console, count_progress, hint, kv_table, ok, status, warn
-from ..core.dataset import Record, available_records, require_dataset
+from ..core.console import console, hint, kv_table, ok
+from ..core.dataset import available_records, require_dataset
 from ..core.errors import CommandError, ExitCode
-from ..core.net import RemoteFile, download_verified, make_client
-from ..download.booru import Danbooru
 from ..preprocess.passes.dedup import DedupPass, RelatedPairs, find_related_pairs
-from ..preprocess.pipeline import DatasetState, PassRuntime, run_passes
+from ..preprocess.pipeline import DatasetState, run_passes
 from ..preprocess.review import ReviewSession, bind_to_first_free_port
-from ..preprocess.state import REVIEW_FILE, BucketOptions, Curation, SelectOptions
+from ..preprocess.state import DEDUP_AUTO, REVIEW_FILE, BucketOptions, Curation, DedupMode, SelectOptions
 from ..preprocess.strategies.anima import anima_compile_passes, anima_signal_passes
 from ..presets import Preset
 from .preprocess import what_does_not_fill_a_batch
+from .runtime import PassProgressTracker, build_pass_runtime
 
 THUMBNAIL_DIR = ".thumbs"
-
-
-async def _download(what: str, files: dict[Path, RemoteFile], config: Config) -> None:
-    with byte_progress() as progress:
-        async with make_client(config) as client:
-            for target, remote in files.items():
-                download = progress.add_task(f"download {what}", total=None)
-                await download_verified(
-                    client, remote, target,
-                    lambda received, total: progress.update(download, completed=received, total=total or None),
-                )
-
-
-def _ensure_files(what: str, files: dict[Path, RemoteFile], config: Config) -> None:
-    asyncio.run(_download(what, files, config))
-
-
-def _resolve_parent_posts(records: list[Record], config: Config) -> dict[str, int | None]:
-    async def fetch() -> dict[str, int | None]:
-        async with make_client(config) as client:
-            return await Danbooru(client, config).parents_not_yet_recorded(records)
-
-    with status("querying Danbooru parent posts..."):
-        return asyncio.run(fetch())
-
-
-def _resolve_current_tag_names(tags: list[str], config: Config) -> dict[str, str | None]:
-    async def fetch() -> dict[str, str | None]:
-        async with make_client(config) as client:
-            return await Danbooru(client, config).current_tag_names(tags)
-
-    with status("resolving renamed Danbooru tags..."):
-        return asyncio.run(fetch())
-
-
-class _PassProgressTracker:
-    def __init__(self) -> None:
-        self._progress: Progress | None = None
-        self._label: str | None = None
-        self._task: TaskID | None = None
-
-    def update(self, label: str, done: int, total: int) -> None:
-        if self._progress is None or self._label != label:
-            self.close()
-            self._progress = count_progress()
-            self._progress.start()
-            self._label = label
-            self._task = self._progress.add_task(label, total=total)
-        assert self._task is not None
-        self._progress.update(self._task, completed=done, total=total)
-        if done >= total:
-            self.close()
-
-    def close(self) -> None:
-        if self._progress is not None:
-            self._progress.stop()
-            self._progress = None
-            self._label = None
-            self._task = None
 
 
 def _on_or_off(on: bool) -> str:
     return "on" if on else "off"
 
 
+def _dedup_label(mode: DedupMode) -> str:
+    return DEDUP_AUTO if mode == DEDUP_AUTO else _on_or_off(bool(mode))
+
+
 def _pipeline_summary(options: SelectOptions, include_quality: bool, white_bg_loss_weight: float) -> str:
     return (
-        f"{len(options.actions)} preset action(s) · dedup {_on_or_off(options.dedup)} · "
+        f"{len(options.actions)} preset action(s) · dedup {_dedup_label(options.dedup)} · "
         f"tagger {_on_or_off(options.add_missing_tags)} · aesthetic {_on_or_off(include_quality)} · "
-        f"white-bg {white_bg_loss_weight:g}"
+        f"white-bg {white_bg_loss_weight:g} · logo-clean {options.logo_clean} · "
+        f"subject-crop {_on_or_off(options.subject_crop)}"
     )
 
 
@@ -106,16 +48,12 @@ def _start_session(dataset_dir: Path, preset: Preset, config: Config) -> ReviewS
     options, settings = preset.select, preset.train
     records = available_records(dataset_dir)
     curation = Curation.load(dataset_dir)
-    tracker = _PassProgressTracker()
-    runtime = PassRuntime(
-        cache_dir=config.cache_dir,
+    tracker = PassProgressTracker()
+    runtime = build_pass_runtime(
+        config,
+        settings.dataset.white_bg_loss_weight,
         compute_missing=True,
-        white_bg_loss_weight=settings.dataset.white_bg_loss_weight,
-        ensure_files=lambda label, files: _ensure_files(label, files, config),
-        on_progress=tracker.update,
-        on_warning=warn,
-        resolve_parent_posts=lambda recs: _resolve_parent_posts(recs, config),
-        resolve_current_tag_names=lambda tags: _resolve_current_tag_names(tags, config),
+        tracker=tracker,
     )
     related_pairs: RelatedPairs | None = None
     try:
@@ -129,7 +67,7 @@ def _start_session(dataset_dir: Path, preset: Preset, config: Config) -> ReviewS
             runtime,
         )
         if options.dedup:
-            pre_dedup = DedupPass().run(base_state, runtime)
+            pre_dedup = DedupPass(mode=True).run(base_state, runtime)
             base_state = replace(base_state, raw_records=pre_dedup.raw_records, records=pre_dedup.records)
             related_pairs = find_related_pairs(dataset_dir, list(base_state.records))
     finally:

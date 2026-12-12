@@ -14,6 +14,8 @@ dependencies = [
     "pillow>=10",
     "matplotlib>=3.9",
     "numpy>=2.0",
+    "onnxruntime-gpu>=1.19; sys_platform == 'linux'",
+    "onnxruntime>=1.19; sys_platform != 'linux'",
     "polars>=1.0",
     "pyyaml>=6",
     "backports.zstd>=1.0; python_version < '3.14'",
@@ -41,7 +43,7 @@ disallow_any_explicit = true
 packages = ["loralake"]
 
 [[tool.mypy.overrides]]
-module = ["comfy.*", "deepspeed.*", "folder_paths", "nodes", "utils.*"]
+module = ["comfy.*", "deepspeed.*", "folder_paths", "nodes", "onnxruntime", "onnxruntime.*", "scipy", "scipy.*", "utils.*"]
 ignore_missing_imports = true
 
 [tool.pytest.ini_options]

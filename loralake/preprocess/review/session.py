@@ -138,7 +138,7 @@ class ReviewSession:
         current = replace(self._after_preset_state, curation=self.curation)
         passes: list[DatasetPass] = list(action_passes_for(self.curation.actions, source="review"))
         if self.base_state.options.dedup:
-            passes.append(DedupPass(related=self.related_pairs))
+            passes.append(DedupPass(mode=self.base_state.options.dedup, related=self.related_pairs))
         passes.extend(self.compile_passes)
         return run_passes(current, passes, self.runtime)
 
@@ -194,7 +194,7 @@ class ReviewSession:
 
     def _options_json(self) -> OptionsJson:
         return {
-            "dedup": self.base_state.options.dedup,
+            "dedup": bool(self.base_state.options.dedup),
             "addMissingTags": self.base_state.options.add_missing_tags,
             "includeQuality": bool(self.state.quality_tiers),
             "whiteBgLossWeight": self.runtime.white_bg_loss_weight,

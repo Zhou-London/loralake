@@ -8,16 +8,16 @@ from pathlib import Path
 
 from PIL import Image
 
-from ...core.dataset import RECORD_KEY_PATTERN, Record
+from ...core.dataset import RECORD_KEY_PATTERN, CropBox, Record
 from ...core.files import replaced_atomically, write_text_atomically
-from ...core.images import WEBP_METHOD, file_needs_exif_transpose, to_rgb_or_rgba
+from ...core.images import WEBP_METHOD, file_needs_exif_transpose, image_size, to_rgb_or_rgba
 from ..pipeline import DatasetState, PassRuntime, ViewSummary
 
 CAPTION_SUFFIX = ".txt"
 PREFIXES_FILE = ".caption_prefixes.json"
 PROTECTED_FILE = ".caption_protected.json"
+CROP_BOXES_FILE = ".crop_boxes.json"
 MASKS_DIR = ".masks"
-MASKS_DIR_PREFIX = ".masks"
 FILE_OF_A_RECORD = re.compile(rf"^({RECORD_KEY_PATTERN})[._]")
 WEBP_QUALITY = 95
 JPEG_QUALITY = 95
@@ -48,11 +48,13 @@ def _save_format_for(raw: Image.Image, dst: Path) -> str:
     return found or raw.format or "PNG"
 
 
-def _write_transposed_copy(src: Path, dst: Path) -> None:
+def _write_image_copy(src: Path, dst: Path, crop_box: CropBox | None = None) -> None:
     src_stat = src.stat()
     with Image.open(src) as raw, replaced_atomically(dst) as partial:
         save_format = _save_format_for(raw, dst)
         converted = to_rgb_or_rgba(raw, allow_alpha=save_format != "JPEG")
+        if crop_box is not None:
+            converted = converted.crop(crop_box)
         if save_format == "WEBP":
             converted.save(partial, "WEBP", quality=WEBP_QUALITY, method=WEBP_METHOD)
         elif save_format == "JPEG":
@@ -82,36 +84,89 @@ def _sync_mask_file(src: Path, dst: Path) -> None:
         shutil.copy2(src, dst)
 
 
+def _load_crop_boxes(path: Path) -> dict[str, CropBox]:
+    if not path.is_file():
+        return {}
+    try:
+        raw = json.loads(path.read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        return {}
+    if not isinstance(raw, dict):
+        return {}
+    boxes: dict[str, CropBox] = {}
+    for key, value in raw.items():
+        if isinstance(key, str) and isinstance(value, list) and len(value) == 4 and all(isinstance(v, int) for v in value):
+            boxes[key] = (value[0], value[1], value[2], value[3])
+    return boxes
+
+
+def _is_crop_up_to_date(src: Path, dst: Path, crop_box: CropBox, previous_box: CropBox | None) -> bool:
+    if previous_box != crop_box:
+        return False
+    try:
+        src_stat, dst_stat = src.stat(), dst.stat()
+        if dst_stat.st_mtime_ns != src_stat.st_mtime_ns:
+            return False
+        x1, y1, x2, y2 = crop_box
+        return image_size(dst) == (x2 - x1, y2 - y1)
+    except OSError:
+        return False
+
+
+def _view_file_for(view_dir: Path, record: Record, source: Path) -> Path:
+    if record.is_crop:
+        return view_dir / f"{record.key}{source.suffix}"
+    original = Path(record.file)
+    if source.suffix.lower() != original.suffix.lower():
+        return view_dir / original.with_suffix(source.suffix).name
+    return view_dir / record.file
+
+
 def materialize_view(dataset_dir: Path, records: Iterable[Record], view_dir: Path,
                      caption: Callable[[Record], str],
                      prefix_count: Callable[[Record], int] | None = None,
                      protected_tags: Callable[[Record], Sequence[str]] | None = None,
                      mask_source: Callable[[Record], Path | None] | None = None,
-                     masks_dir_name: str = MASKS_DIR) -> ViewSummary:
+                     masks_dir_name: str = MASKS_DIR,
+                     image_source: Callable[[Record], Path | None] | None = None,
+                     crop_box_of: Callable[[Record], CropBox | None] | None = None) -> ViewSummary:
     view_dir.mkdir(parents=True, exist_ok=True)
     summary = ViewSummary(view_dir)
-    expected_stems: set[str] = set()
+    expected_files: set[str] = set()
     prefixes: dict[str, int] = {}
     protected_by_caption: dict[str, list[str]] = {}
+    crop_boxes_file = view_dir / CROP_BOXES_FILE
+    previous_crop_boxes = _load_crop_boxes(crop_boxes_file)
+    active_crop_boxes: dict[str, list[int]] = {}
     expected_masks: set[str] = set()
     masks_dir = view_dir / masks_dir_name
     for record in records:
-        source = dataset_dir / record.file
-        image = view_dir / record.file
-        expected_stems.add(image.stem)
-        transposed = file_needs_exif_transpose(source)
-        if not _is_up_to_date(source, image, transposed):
-            image.unlink(missing_ok=True)
-            if transposed:
-                _write_transposed_copy(source, image)
+        source = (image_source(record) if image_source is not None else None) or (dataset_dir / record.file)
+        image = _view_file_for(view_dir, record, source)
+        caption_file = image.with_suffix(CAPTION_SUFFIX)
+        expected_files.add(image.name)
+        expected_files.add(caption_file.name)
+        crop_box = crop_box_of(record) if crop_box_of is not None else record.crop_box
+        if crop_box is not None:
+            active_crop_boxes[record.key] = list(crop_box)
+            if not _is_crop_up_to_date(source, image, crop_box, previous_crop_boxes.get(record.key)):
+                image.unlink(missing_ok=True)
+                _write_image_copy(source, image, crop_box)
                 summary.copied += 1
-            elif _try_hard_link(source, image):
-                summary.linked += 1
-            else:
-                shutil.copy2(source, image)
-                summary.copied += 1
+        else:
+            transposed = file_needs_exif_transpose(source)
+            if not _is_up_to_date(source, image, transposed):
+                image.unlink(missing_ok=True)
+                if transposed:
+                    _write_image_copy(source, image)
+                    summary.copied += 1
+                elif _try_hard_link(source, image):
+                    summary.linked += 1
+                else:
+                    shutil.copy2(source, image)
+                    summary.copied += 1
         text = caption(record)
-        summary.captions_written += _write_if_changed(image.with_suffix(CAPTION_SUFFIX), text)
+        summary.captions_written += _write_if_changed(caption_file, text)
         if prefix_count is not None and (keep := prefix_count(record)) > 0:
             prefixes[text] = keep
         if protected_tags is not None and (anchors := list(protected_tags(record))):
@@ -127,13 +182,17 @@ def materialize_view(dataset_dir: Path, records: Iterable[Record], view_dir: Pat
     if protected_tags is not None:
         _write_if_changed(view_dir / PROTECTED_FILE,
                           json.dumps(protected_by_caption, ensure_ascii=False, separators=(",", ":")))
+    if active_crop_boxes:
+        _write_if_changed(crop_boxes_file, json.dumps(active_crop_boxes, ensure_ascii=False, separators=(",", ":")))
+    else:
+        crop_boxes_file.unlink(missing_ok=True)
     for file in view_dir.iterdir():
         key = _record_key_of(file)
-        if file.is_file() and key is not None and key not in expected_stems:
+        if file.is_file() and key is not None and file.name not in expected_files:
             file.unlink()
             summary.removed += 1
     for entry in view_dir.iterdir():
-        if entry.is_dir() and entry.name.startswith(MASKS_DIR_PREFIX) and entry != masks_dir:
+        if entry.is_dir() and entry.name.startswith(MASKS_DIR) and entry != masks_dir:
             shutil.rmtree(entry, ignore_errors=True)
     if masks_dir.is_dir():
         for file in masks_dir.iterdir():
@@ -162,5 +221,7 @@ class MaterializeViewPass:
             lambda record: state.compiled[record.key].protected_tags,
             lambda record: state.compiled[record.key].mask_path,
             masks_dir_name=self.masks_dir_name,
+            image_source=lambda record: state.compiled[record.key].source_path,
+            crop_box_of=lambda record: state.compiled[record.key].crop_box,
         )
         return replace(state, view_summary=summary)

@@ -12,7 +12,7 @@ from loralake.core.dataset import METADATA_FILE, Record, available_records, reco
 from loralake.download.booru import Danbooru
 from loralake.preprocess.fingerprint import KeyPair
 from loralake.preprocess.passes import dedup
-from loralake.preprocess.passes.dedup import deduplicate
+from loralake.preprocess.passes.dedup import DedupPass, auto_keep_score, deduplicate
 from loralake.preprocess.passes.lookalike import (
     MIN_SIMILARITY_ABOVE_USUAL,
     Embedding,
@@ -21,7 +21,8 @@ from loralake.preprocess.passes.lookalike import (
     images_without_embedding,
     lookalike_pairs,
 )
-from loralake.preprocess.pipeline import DedupResult, Relation
+from loralake.preprocess.pipeline import DatasetState, DedupResult, ExclusionReason, Relation
+from loralake.preprocess.state import DEDUP_AUTO, Curation, SelectOptions
 
 NO_PARENT_RECORDED = "unrecorded"
 EMBEDDING_SIZE = 1024
@@ -171,3 +172,91 @@ def test_only_posts_without_a_recorded_parent_are_looked_up(tmp_path: Path) -> N
     assert asked == ["id:1,2,3 status:any"]
     assert asyncio.run(look_up(records[3:])) == {}
     assert len(asked) == 1
+
+
+def test_auto_keep_score_prefers_clean_full_scene_high_aesthetic_over_watermarked_or_cropped() -> None:
+    clean_1440p = Record(
+        "danbooru", 1, "danbooru_1.png", width=2560, height=1440,
+        tags={"general": ["1girl", "scenery", "outdoors"]},
+    )
+    watermarked_4k = Record(
+        "danbooru", 2, "danbooru_2.png", width=3840, height=2160,
+        tags={"general": ["1girl", "scenery", "watermark", "logo", "copyright_notice"]},
+    )
+    cropped_white_bg = Record(
+        "danbooru", 3, "danbooru_3.png", width=1024, height=1024,
+        tags={"general": ["1girl", "cropped", "white_background"]},
+    )
+    clean_score = auto_keep_score(clean_1440p, quality_score=0.80, is_white_bg=False, group_has_non_white_bg=True)
+    clean_lower_aes = auto_keep_score(clean_1440p, quality_score=0.40, is_white_bg=False, group_has_non_white_bg=True)
+    watermarked_score = auto_keep_score(watermarked_4k, quality_score=0.80, is_white_bg=False, group_has_non_white_bg=True)
+    cropped_score = auto_keep_score(cropped_white_bg, quality_score=0.80, is_white_bg=True, group_has_non_white_bg=True)
+    full_1024 = Record("danbooru", 4, "danbooru_4.png", width=1024, height=1024, tags={"general": ["1girl", "scenery"]})
+    full_1024_score = auto_keep_score(full_1024, quality_score=0.80, is_white_bg=False, group_has_non_white_bg=True)
+    assert clean_score > watermarked_score
+    assert clean_score > cropped_score
+    assert clean_score > clean_lower_aes
+    assert full_1024_score > cropped_score
+
+
+def test_auto_dedup_resolves_visual_variants_but_keeps_unrelated_same_parent_posts(tmp_path: Path) -> None:
+    base = _noise(1, 16, 24).resize((256, 384), Image.Resampling.BICUBIC)
+    with_logo = base.copy()
+    with_logo.paste((255, 255, 255), (150, 280, 250, 360))
+    sibling_a = _noise(10, 256, 384)
+    sibling_b = _noise(20, 256, 384)
+
+    dataset_dir = tmp_path / "auto_dedup"
+    dataset_dir.mkdir()
+    entries = [
+        (1, base, {"general": ["1girl", "outdoors"]}, None),
+        (2, with_logo, {"general": ["1girl", "outdoors", "logo", "watermark"]}, None),
+        (3, sibling_a, {"general": ["1girl"]}, None),
+        (4, sibling_b, {"general": ["1girl"]}, 3),
+    ]
+    with (dataset_dir / METADATA_FILE).open("w", encoding="utf-8") as metadata:
+        for post_id, image, tags, parent_id in entries:
+            image.save(dataset_dir / f"danbooru_{post_id}.png")
+            metadata.write(json.dumps({
+                "site": "danbooru", "id": post_id, "file": f"danbooru_{post_id}.png",
+                "width": image.width, "height": image.height, "tags": tags, "parent_id": parent_id,
+            }) + "\n")
+
+    records = available_records(dataset_dir)
+    initial = DatasetState.from_records(
+        dataset_dir, records, Curation(), SelectOptions(dedup=DEDUP_AUTO),
+    )
+    after = DedupPass(mode=DEDUP_AUTO).run(initial)
+    assert after.dedup is not None
+    assert after.dedup.auto_resolved_kept == {"danbooru_2": "danbooru_1"}
+    assert [record.key for record in after.kept_records] == ["danbooru_1", "danbooru_3", "danbooru_4"]
+    assert after.dedup.pending == []
+
+
+def test_auto_dedup_respects_confirmed_pairs_and_skips_already_excluded_siblings(tmp_path: Path) -> None:
+    base = _noise(1, 16, 24).resize((256, 384), Image.Resampling.BICUBIC)
+    variant = base.copy()
+    variant.paste((255, 255, 255), (150, 280, 250, 360))
+    dataset_dir = _dataset(tmp_path, {1: base, 2: variant}, {})
+    records = available_records(dataset_dir)
+
+    confirmed = Curation(confirmed_pairs={("danbooru_1", "danbooru_2")})
+    after_confirmed = DedupPass(mode=DEDUP_AUTO).run(
+        DatasetState.from_records(dataset_dir, records, confirmed, SelectOptions(dedup=DEDUP_AUTO)),
+    )
+    assert after_confirmed.dedup is not None
+    assert after_confirmed.dedup.auto_resolved_kept == {}
+    assert [record.key for record in after_confirmed.kept_records] == ["danbooru_1", "danbooru_2"]
+
+    state_with_excluded = DatasetState(
+        dataset_dir=dataset_dir,
+        raw_records=tuple(records),
+        records=tuple(records),
+        curation=Curation(),
+        options=SelectOptions(dedup=DEDUP_AUTO),
+        excluded_reasons={"danbooru_1": frozenset({ExclusionReason("preset", "bad_hands")})},
+    )
+    after_excluded = DedupPass(mode=DEDUP_AUTO).run(state_with_excluded)
+    assert after_excluded.dedup is not None
+    assert after_excluded.dedup.auto_resolved_kept == {}
+    assert [record.key for record in after_excluded.kept_records] == ["danbooru_2"]

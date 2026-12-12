@@ -358,18 +358,17 @@ latent 和文本缓存在训练视图目录（`derived/<数据集>/anima/`）的
 
 diffusion-pipe 按宽高比分桶，同一个桶里的图片才能组成 batch。llk 读取每张图的实际尺寸，按 diffusion-pipe 的分桶规则（进入 log 空间中最近的宽高比）模拟，选出最多 9 个宽高比写入 `dataset.toml` 的 `ar_buckets`，使被裁掉的面积和用得不好的图片（见下）加起来最少。
 
-每个桶的长度是「图片数 × `num_repeats` × `cache_shuffle_num`」，diffusion-pipe 把它截到 batch 的整数倍，截掉的零头就是丢掉的图。这两个键都在预设的 `train.dataset` 下，原样写进 `dataset.toml`：
+每个桶的长度是「图片数 × 每张图每 epoch 使用次数」，diffusion-pipe 把它截到 batch 的整数倍，截掉的零头就是丢掉的图。相关键在预设的 `train.dataset` 下：
 
 | 键 | 作用 | 取值 | 内置默认 |
 |---|---|---|---|
-| `num_repeats` | 每个 epoch 把每张图用这么多次 | 整数，或 `auto` | `auto` |
-| `cache_shuffle_num` | 给每张图的 caption 生成这么多种打乱 tag 顺序的版本，每个 epoch 各用一次；0 是不打乱 | 整数，或 `auto`（等于 batch 大小） | 0 |
+| `num_repeats` | 每个 epoch 把每张图重复用这么多次 | 整数，或 `auto` | `auto` |
+| `shuffle_tags` | 保前缀打乱普通 tag：在线编码（`cache_text_embeddings: false`）下每步动态打乱；离线缓存（`cache_text_embeddings: true`）下自动为每张图预缓存 `batch` 份打乱版本（等价 `cache_shuffle_num = batch`） | `true` / `false` | `false` |
 
-- **两者相乘**：`cache_shuffle_num: 4` 加 `num_repeats: 4` 是每个 epoch 每张图 16 次。乘积是 batch 的倍数时任何桶都不会有零头。
-- **`num_repeats: auto`** 取刚好做到这一点的最小值：不打乱时等于 batch 大小；`cache_shuffle_num` 已经是 batch 的倍数时是 1，不会再翻一遍。
-- **乘积是 1 时**（`num_repeats: 1`、不打乱），零头是固定的同一批图，整个训练都用不上；乘积大于 1 但不是 batch 的倍数时，零头是有几张图每个 epoch 少用几次。
+- **`num_repeats: auto`**：自动取刚好让每个桶都不丢图的最小值——离线缓存且开启 `shuffle_tags: true` 时（已生成 `batch` 份打乱缓存）为 `1`，其余情况等于 `batch` 大小。
+- **使用次数为 1 时**（`num_repeats: 1` 且未启用离线打乱缓存），零头是固定的同一批图，整个训练都用不上；大于 1 但不是 batch 的倍数时，零头是有几张图每个 epoch 少用几次。
 - **不足一个 batch 的桶**在不丢图时会让同一张图在一个 batch 里出现多次，所以分桶时把这样的桶和丢图算成一样的代价，尽量并到相邻的桶里。
-- **`cache_shuffle_num` 打乱的是整条 caption**，触发词、画师、角色这些也不再固定在前面；每种顺序各编码一次文本，改它会让 latent 和文本缓存重新生成。`num_repeats` 不影响缓存。
+- **离线缓存打乱与缓存失效**：开启 `cache_text_embeddings: true` 与 `shuffle_tags: true` 时，每种打乱顺序会各编码一次文本并写入缓存，开关它会让文本缓存重新生成；`num_repeats` 不影响缓存。
 - **多个分辨率**：`resolutions` 写了几个，每个桶在每个分辨率下就各有一份，每份都是这个桶的全部图片，各自截到 batch 的整数倍，一个 batch 里的图分辨率相同。每个 epoch 每张图的次数因此再乘上分辨率的个数，一个 epoch 的步数也成倍增加；`num_repeats: auto` 的取值不变。最多写 3 个（diffusion-pipe 的上限），彼此至少差 16。每份的宽高是「面积等于分辨率的平方、两边取 16 的倍数」，比如 2:3 的桶在 1024 下是 832×1248，在 512 下是 416×624。
 - **epoch 变长**：diffusion-pipe 的一个 epoch 是把每张图用完上面的次数，步数相应变多。llk 按 `max_steps` 训练，开始前显示的「每张图约用多少次」已经换算过。
 
@@ -484,7 +483,7 @@ Anima 的注意力都经过 PyTorch 的 `scaled_dot_product_attention`，由哪�
 
 ## 预设
 
-预设是数据目录的 `presets/` 下的 YAML 文件，分 `preprocess`、`train` 和 `visual` 三节，只需写要改的键，没写的用内置默认。`train` 里除了 `attention_backend`、`sample_*` 和 `auto_upload`，键名和所在的表（`model`、`adapter`、`optimizer`）都和 diffusion-pipe 的配置文件一样，含义也一样；`dataset` 对应它的数据集配置文件，其中 `num_repeats` 和 `cache_shuffle_num` 多一个取值 `auto`。命令行参数优先于预设。用 `-c 预设名` 选择，例如 `presets/style.yaml` 对应 `-c style`；不加 `-c` 时用 `presets/default.yaml`。
+预设是数据目录的 `presets/` 下的 YAML 文件，分 `preprocess`、`train` 和 `visual` 三节，只需写要改的键，没写的用内置默认。`train` 里除了 `attention_backend`、`sample_*` 和 `auto_upload`，键名和所在的表（`model`、`adapter`、`optimizer`）都和 diffusion-pipe 的配置文件一样，含义也一样；`dataset` 对应它的数据集配置文件，其中 `num_repeats` 多一个取值 `auto`，`shuffle_tags` 统一控制在线/离线保前缀打乱。命令行参数优先于预设。用 `-c 预设名` 选择，例如 `presets/style.yaml` 对应 `-c style`；不加 `-c` 时用 `presets/default.yaml`。
 
 下面列出全部键及其内置默认值：
 
@@ -521,8 +520,7 @@ train:
   dataset:
     resolutions: [1024]   # 训练分辨率，可以写 1～3 个（如 [768, 1024]），每个 epoch 按每个分辨率把所有图各过一遍
     num_repeats: auto     # 每个 epoch 每张图用几次；auto 取让每个桶都凑满 batch 的值（见「分桶和重复」）
-    cache_shuffle_num: 0  # 缓存文本编码时每张图生成几种保前缀打乱的 caption，0 是不打乱，auto 等于 batch 大小
-    shuffle_tags: false   # 在线文本编码（cache_text_embeddings: false）时每一步保前缀随机打乱普通 tag
+    shuffle_tags: false   # 保前缀打乱普通 tag：在线编码每步动态打乱，离线缓存自动预缓存 batch 份打乱
     tag_dropout: 0        # 在线文本编码时每一步随机丢弃普通 tag 的概率（如 0.1），固定前缀不丢
     max_buckets: 9        # 自动分桶允许拆出的最大桶数（1～16）
     min_bucket_size: 0    # 每桶最少图片张数，不足的自动并入相邻桶（0 为自动按正则代价决定）

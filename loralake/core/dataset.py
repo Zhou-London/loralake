@@ -10,10 +10,11 @@ from .jsonio import parse_json
 
 METADATA_FILE = "metadata.jsonl"
 TAG_CATEGORIES = ("artist", "copyright", "character", "general", "meta")
-RECORD_KEY_PATTERN = r"[a-z0-9]+_\d+"
+RECORD_KEY_PATTERN = r"[a-z0-9]+_\d+(?:_c\d+)?"
 
 type TagsByCategory = dict[str, list[str]]
 type DownloadSource = Literal["mirror", "cdn"]
+type CropBox = tuple[int, int, int, int]
 
 
 class DatasetNotFoundError(LoralakeError):
@@ -48,6 +49,10 @@ def record_key(site: str, post_id: int) -> str:
     return f"{site}_{post_id}"
 
 
+def crop_record_key(site: str, post_id: int, crop_index: int) -> str:
+    return f"{record_key(site, post_id)}_c{crop_index}"
+
+
 def flatten_tags(tags: TagsByCategory) -> set[str]:
     return {tag for names in tags.values() for tag in names}
 
@@ -64,10 +69,19 @@ class Record:
     tags: TagsByCategory = field(default_factory=dict)
     parent_id: int | None = None
     parent_is_recorded: bool = False
+    crop_index: int | None = None
+    crop_box: CropBox | None = None
+    parent_key: str | None = None
 
     @property
     def key(self) -> str:
+        if self.crop_index is not None:
+            return crop_record_key(self.site, self.id, self.crop_index)
         return record_key(self.site, self.id)
+
+    @property
+    def is_crop(self) -> bool:
+        return self.crop_box is not None
 
     @property
     def year(self) -> int | None:

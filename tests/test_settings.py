@@ -42,19 +42,23 @@ def test_the_guard_refuses_an_attention_backend_it_does_not_know() -> None:
     assert stopped.value.code == guard.ATTENTION_BACKEND_EXIT_CODE
 
 
-@pytest.mark.parametrize(("num_repeats", "cache_shuffle_num", "batch_size", "repeats"), [
-    ("auto", 0, 4, Repeats(num_repeats=4, cache_shuffle_num=0)),
-    ("auto", "auto", 4, Repeats(num_repeats=1, cache_shuffle_num=4)),
-    ("auto", 10, 4, Repeats(num_repeats=2, cache_shuffle_num=10)),
-    ("auto", 3, 4, Repeats(num_repeats=4, cache_shuffle_num=3)),
-    (1, 0, 4, Repeats(num_repeats=1, cache_shuffle_num=0)),
-    (2, "auto", 6, Repeats(num_repeats=2, cache_shuffle_num=6)),
+@pytest.mark.parametrize(("num_repeats", "shuffle_tags", "cache_text_embeddings", "batch_size", "repeats"), [
+    ("auto", False, True, 4, Repeats(num_repeats=4, cache_shuffle_num=0)),
+    ("auto", True, True, 4, Repeats(num_repeats=1, cache_shuffle_num=4)),
+    ("auto", False, False, 4, Repeats(num_repeats=4, cache_shuffle_num=0)),
+    ("auto", True, False, 4, Repeats(num_repeats=4, cache_shuffle_num=0)),
+    (1, False, True, 4, Repeats(num_repeats=1, cache_shuffle_num=0)),
+    (2, True, True, 6, Repeats(num_repeats=2, cache_shuffle_num=6)),
+    (2, True, False, 6, Repeats(num_repeats=2, cache_shuffle_num=0)),
 ])
 def test_automatic_repeats_make_every_bucket_fill_its_batches(
-        num_repeats: int | str, cache_shuffle_num: int | str, batch_size: int, repeats: Repeats) -> None:
-    settings = TrainSettings(micro_batch_size_per_gpu=batch_size,
-                             dataset=DatasetSettings(num_repeats=num_repeats,  # type: ignore[arg-type]
-                                                     cache_shuffle_num=cache_shuffle_num))  # type: ignore[arg-type]
+        num_repeats: int | str, shuffle_tags: bool, cache_text_embeddings: bool,
+        batch_size: int, repeats: Repeats) -> None:
+    settings = TrainSettings(
+        micro_batch_size_per_gpu=batch_size,
+        dataset=DatasetSettings(num_repeats=num_repeats, shuffle_tags=shuffle_tags),  # type: ignore[arg-type]
+        model=ModelSettings(cache_text_embeddings=cache_text_embeddings),
+    )
     check_settings(settings)
     assert settings.repeats == repeats
     if num_repeats == "auto":
@@ -62,19 +66,29 @@ def test_automatic_repeats_make_every_bucket_fill_its_batches(
 
 
 def test_repeats_are_written_to_the_dataset_config() -> None:
-    settings = TrainSettings(micro_batch_size_per_gpu=6, dataset=DatasetSettings(cache_shuffle_num=4))
-    written = dataset_config(Path("/derived/miku/anima"), settings, BUCKETS)
-    assert "num_repeats = 3\ncache_shuffle_num = 4\n" in written
-    assert written.endswith('[[directory]]\npath = "/derived/miku/anima"\n')
+    cached_shuffled = TrainSettings(
+        micro_batch_size_per_gpu=6,
+        dataset=DatasetSettings(shuffle_tags=True),
+        model=ModelSettings(cache_text_embeddings=True),
+    )
+    written_cached = dataset_config(Path("/derived/miku/anima"), cached_shuffled, BUCKETS)
+    assert "num_repeats = 1\ncache_shuffle_num = 6\n" in written_cached
+    assert "shuffle_tags" not in written_cached
+    assert written_cached.endswith('[[directory]]\npath = "/derived/miku/anima"\n')
+
+    online_shuffled = TrainSettings(
+        micro_batch_size_per_gpu=6,
+        dataset=DatasetSettings(shuffle_tags=True),
+        model=ModelSettings(cache_text_embeddings=False),
+    )
+    written_online = dataset_config(Path("/derived/miku/anima"), online_shuffled, BUCKETS)
+    assert "num_repeats = 6\ncache_shuffle_num = 0\n" in written_online
+    assert "shuffle_tags = true\n" in written_online
 
 
-@pytest.mark.parametrize(("dataset", "complaint"), [
-    (DatasetSettings(num_repeats=0), r"dataset\.num_repeats must be >= 1"),
-    (DatasetSettings(cache_shuffle_num=-1), r"dataset\.cache_shuffle_num must be >= 0"),
-])
-def test_repeats_that_make_no_sense_are_rejected(dataset: DatasetSettings, complaint: str) -> None:
-    with pytest.raises(SettingsError, match=complaint):
-        check_settings(TrainSettings(dataset=dataset))
+def test_repeats_that_make_no_sense_are_rejected() -> None:
+    with pytest.raises(SettingsError, match=r"dataset\.num_repeats must be >= 1"):
+        check_settings(TrainSettings(dataset=DatasetSettings(num_repeats=0)))
 
 
 def test_every_resolution_is_written_to_the_dataset_config() -> None:
@@ -182,7 +196,7 @@ def test_new_dit_training_optimizations_are_validated_and_serialized() -> None:
         lr_scheduler="cosine",
         ema_decay=0.99,
         huber_delta=0.5,
-        dataset=DatasetSettings(num_repeats="auto", cache_shuffle_num=0, shuffle_tags=True, tag_dropout=0.15),
+        dataset=DatasetSettings(num_repeats="auto", shuffle_tags=True, tag_dropout=0.15),
         model=ModelSettings(flux_shift=True, cache_text_embeddings=False),
         adapter=AdapterSettings(rank=32, dtype="bfloat16", exclude_modules=("adaln_modulation",)),
     )
@@ -206,11 +220,11 @@ def test_new_dit_training_optimizations_are_validated_and_serialized() -> None:
 
     with pytest.raises(SettingsError, match="model.cache_text_embeddings: false"):
         check_settings(TrainSettings(dataset=DatasetSettings(tag_dropout=0.1)))
-    folded = TrainSettings(micro_batch_size_per_gpu=4,
-                           dataset=DatasetSettings(num_repeats=1, cache_shuffle_num="auto"),
-                           model=ModelSettings(cache_text_embeddings=False))
-    check_settings(folded)
-    assert folded.repeats == Repeats(num_repeats=4, cache_shuffle_num=0)
+    cached_shuffled = TrainSettings(micro_batch_size_per_gpu=4,
+                                    dataset=DatasetSettings(num_repeats="auto", shuffle_tags=True),
+                                    model=ModelSettings(cache_text_embeddings=True))
+    check_settings(cached_shuffled)
+    assert cached_shuffled.repeats == Repeats(num_repeats=1, cache_shuffle_num=4)
 
     explicit = TrainSettings(dataset=DatasetSettings(ar_buckets=(0.707, 1.414)))
     check_settings(explicit)

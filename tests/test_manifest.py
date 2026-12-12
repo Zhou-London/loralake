@@ -161,3 +161,98 @@ def test_visual_settings_are_recorded_and_runs_started_before_they_existed_get_t
     del manifest["visual"]
     layout.manifest.write_text(json.dumps(manifest), encoding="utf-8")
     assert read_manifest(layout).preset.visual == VisualSettings()
+
+
+def test_manifest_round_trips_auto_dedup_logo_clean_subject_crop_and_shuffle_characters(tmp_path: Path) -> None:
+    preset = replace(
+        Preset(),
+        select=replace(
+            Preset().select,
+            dedup="auto",
+            logo_clean="inpaint_and_mask",
+            subject_crop=True,
+            subject_crop_min_aspect=1.6,
+            subject_crop_min_size=800,
+            subject_crop_max_per_image=3,
+            subject_crop_keep_original=False,
+        ),
+        caption=replace(Preset().caption, shuffle_characters=True),
+    )
+    layout = _written(tmp_path, preset)
+    recorded = read_manifest(layout)
+    assert recorded.preset == preset
+
+    manifest = json.loads(layout.manifest.read_text(encoding="utf-8"))
+    for key in (
+        "logo_clean",
+        "subject_crop",
+        "subject_crop_min_aspect",
+        "subject_crop_min_size",
+        "subject_crop_max_per_image",
+        "subject_crop_keep_original",
+    ):
+        del manifest[key]
+    del manifest["caption"]["shuffle_characters"]
+    layout.manifest.write_text(json.dumps(manifest), encoding="utf-8")
+    legacy = read_manifest(layout).preset
+    assert legacy.select.logo_clean == "off"
+    assert legacy.select.subject_crop is False
+    assert legacy.caption.shuffle_characters is False
+
+
+def test_legacy_manifest_cache_shuffle_num_migrates_to_shuffle_tags(tmp_path: Path) -> None:
+    from loralake.train.settings import Repeats
+
+    def make_layout(name: str) -> RunLayout:
+        directory = tmp_path / name
+        directory.mkdir()
+        return _written(directory, Preset())
+
+    online_layout = make_layout("online")
+    online_manifest = json.loads(online_layout.manifest.read_text(encoding="utf-8"))
+    online_manifest["settings"]["dataset"]["num_repeats"] = 1
+    online_manifest["settings"]["dataset"]["cache_shuffle_num"] = 4
+    online_manifest["settings"]["dataset"]["shuffle_tags"] = True
+    online_manifest["settings"]["model"]["cache_text_embeddings"] = False
+    online_manifest["buckets"]["uses_of_each_image"] = 4
+    online_layout.manifest.write_text(json.dumps(online_manifest), encoding="utf-8")
+    online_recorded = read_manifest(online_layout)
+    assert online_recorded.preset.train.dataset.num_repeats == 4
+    assert online_recorded.preset.train.dataset.shuffle_tags is True
+    assert online_recorded.preset.train.repeats == Repeats(num_repeats=4, cache_shuffle_num=0)
+    assert online_recorded.same_buckets(replace(BUCKETS, uses_of_each_image=4))
+
+    cached_layout = make_layout("cached")
+    cached_manifest = json.loads(cached_layout.manifest.read_text(encoding="utf-8"))
+    cached_manifest["settings"]["dataset"]["num_repeats"] = "auto"
+    cached_manifest["settings"]["dataset"]["cache_shuffle_num"] = "auto"
+    cached_manifest["settings"]["dataset"]["shuffle_tags"] = False
+    cached_manifest["settings"]["model"]["cache_text_embeddings"] = True
+    cached_manifest["buckets"]["uses_of_each_image"] = 4
+    cached_layout.manifest.write_text(json.dumps(cached_manifest), encoding="utf-8")
+    cached_recorded = read_manifest(cached_layout)
+    assert cached_recorded.preset.train.dataset.num_repeats == "auto"
+    assert cached_recorded.preset.train.dataset.shuffle_tags is True
+    assert cached_recorded.preset.train.repeats == Repeats(num_repeats=1, cache_shuffle_num=4)
+    assert cached_recorded.same_buckets(replace(BUCKETS, uses_of_each_image=4))
+
+    custom_layout = make_layout("custom")
+    custom_manifest = json.loads(custom_layout.manifest.read_text(encoding="utf-8"))
+    custom_manifest["settings"]["dataset"]["num_repeats"] = "auto"
+    custom_manifest["settings"]["dataset"]["cache_shuffle_num"] = 10
+    custom_manifest["settings"]["dataset"]["shuffle_tags"] = False
+    custom_manifest["settings"]["model"]["cache_text_embeddings"] = True
+    custom_manifest["buckets"]["uses_of_each_image"] = 20
+    custom_layout.manifest.write_text(json.dumps(custom_manifest), encoding="utf-8")
+    custom_recorded = read_manifest(custom_layout)
+    assert custom_recorded.preset.train.dataset.shuffle_tags is True
+    assert custom_recorded.preset.train.dataset.num_repeats == 5
+    assert custom_recorded.preset.train.repeats == Repeats(num_repeats=5, cache_shuffle_num=4)
+    assert custom_recorded.same_buckets(replace(BUCKETS, uses_of_each_image=20))
+
+    zero_layout = make_layout("zero")
+    zero_manifest = json.loads(zero_layout.manifest.read_text(encoding="utf-8"))
+    zero_manifest["settings"]["dataset"]["cache_shuffle_num"] = 0
+    zero_layout.manifest.write_text(json.dumps(zero_manifest), encoding="utf-8")
+    zero_recorded = read_manifest(zero_layout)
+    assert zero_recorded.preset.train.dataset.shuffle_tags is False

@@ -9,10 +9,18 @@ from .core.config import DATA_ROOT, REPO_ROOT
 from .core.errors import LoralakeError
 from .preprocess.passes.action import ActionError, format_action, parse_action
 from .preprocess.passes.aesthetic import QualityTiers, normalize_quality_tier
-from .preprocess.state import ActionCommands, SelectOptions
+from .preprocess.state import (
+    DEDUP_AUTO,
+    LOGO_CLEAN_MODES,
+    LOGO_CLEAN_OFF,
+    ActionCommands,
+    DedupMode,
+    LogoCleanMode,
+    SelectOptions,
+)
 from .preprocess.strategies.anima import AnimaCaptionOptions
 from .preprocess.tags import TagSet, canonical_tags
-from .train.legacy import epoch_settings_in, renamed_settings_in, without_removed_settings
+from .train.legacy import epoch_settings_in, has_legacy_cache_shuffle_num, renamed_settings_in, without_removed_settings
 from .train.settings import (AUTO, SELECTIVE_CHECKPOINT_LEVELS, SELECTIVE_CHECKPOINT_MAX_LEVEL,
                              SELECTIVE_CHECKPOINT_MIN_LEVEL, SELECTIVE_CHECKPOINTING, ActivationCheckpointing,
                              AdapterSettings, CountOrAuto, DatasetSettings, ModelSettings, OptimizerSettings, Prompts,
@@ -127,6 +135,25 @@ def _count_or_auto(value: object, where: str) -> CountOrAuto:
     if _is_int(value):
         return value
     raise PresetError(f"{where}: invalid value {value!r} (expected int or {AUTO})")
+
+
+def _dedup_mode(value: object, where: str) -> DedupMode:
+    if isinstance(value, bool):
+        return value
+    if value == DEDUP_AUTO:
+        return DEDUP_AUTO
+    raise PresetError(f"{where}: invalid value {value!r} (expected bool or {DEDUP_AUTO!r})")
+
+
+def _logo_clean_mode(value: object, where: str) -> LogoCleanMode:
+    # YAML 1.1 parses unquoted `off` as False
+    if value is False:
+        return LOGO_CLEAN_OFF
+    for mode in LOGO_CLEAN_MODES:
+        if value == mode:
+            return mode
+    valid = ", ".join(LOGO_CLEAN_MODES)
+    raise PresetError(f"{where}: invalid value {value!r} (expected one of: {valid})")
 
 
 def _activation_checkpointing(value: object, where: str) -> ActivationCheckpointing:
@@ -256,6 +283,8 @@ COERCION_OF_FIELD_TYPE: dict[object, Coercion] = {
     bool: _bool, int: _int, float: _float, str: _str, tuple[int, ...]: _integers, tuple[float, ...]: _floats,
     tuple[str, ...]: _strings, TagSet: _tags, Prompts: _prompts_that_may_contain_commas,
     ActionCommands: _actions,
+    DedupMode: _dedup_mode,
+    LogoCleanMode: _logo_clean_mode,
     QualityTiers: _quality_tiers, CountOrAuto: _count_or_auto,
     ActivationCheckpointing: _activation_checkpointing,
     DatasetSettings: _table(DatasetSettings()), ModelSettings: _table(ModelSettings()),
@@ -301,6 +330,12 @@ def _parse_preprocess(values: Values) -> tuple[SelectOptions, AnimaCaptionOption
         raise PresetError(
             f"{PREPROCESS_SECTION}.quality_tags expects {expected_tiers} tiers (got {len(caption.quality_tags)})"
         )
+    if select.subject_crop_min_aspect <= 0:
+        raise PresetError(f"{PREPROCESS_SECTION}.subject_crop_min_aspect must be > 0")
+    if select.subject_crop_min_size < 64:
+        raise PresetError(f"{PREPROCESS_SECTION}.subject_crop_min_size must be >= 64")
+    if select.subject_crop_max_per_image < 1:
+        raise PresetError(f"{PREPROCESS_SECTION}.subject_crop_max_per_image must be >= 1")
     return select, caption
 
 
@@ -311,6 +346,11 @@ def _parse_train(values: Values) -> TrainSettings:
     if renamed := renamed_settings_in(values):
         renames = ", ".join(f"{old} -> {new}" for old, new in renamed.items())
         raise PresetError(f"{TRAIN_SECTION}: renamed keys to match diffusion-pipe ({renames})")
+    if has_legacy_cache_shuffle_num(values):
+        raise PresetError(
+            f"{TRAIN_SECTION}.dataset: cache_shuffle_num was unified into shuffle_tags "
+            "(use dataset.shuffle_tags: true/false and dataset.num_repeats)"
+        )
     return apply_options(TrainSettings(), without_removed_settings(values), TRAIN_SECTION)
 
 

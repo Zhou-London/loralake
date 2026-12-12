@@ -39,7 +39,7 @@ train:
   dataset:
     resolutions: 768
     num_repeats: 2
-    cache_shuffle_num: auto
+    shuffle_tags: true
   attention_backend: cudnn
   sample_start_step: 600
   sample_baseline: false
@@ -56,7 +56,7 @@ train:
     assert preset.caption.quality_tags == ("q_best", "q_good", "q_bad", "q_worst")
     assert preset.train.optimizer == OptimizerSettings(lr=2e-4)
     assert preset.train.adapter.rank == 16
-    assert preset.train.dataset == DatasetSettings(resolutions=(768,), num_repeats=2, cache_shuffle_num="auto")
+    assert preset.train.dataset == DatasetSettings(resolutions=(768,), num_repeats=2, shuffle_tags=True)
     assert preset.train.attention_backend == "cudnn"
     assert preset.train.sample_start_step == 600
     assert preset.train.sample_baseline is False
@@ -124,7 +124,7 @@ def test_unwritten_keys_keep_their_defaults(tmp_path: Path) -> None:
     ("train:\n  adapter:\n    rnak: 4\n", r"train\.adapter: unknown key\(s\) rnak"),
     ("train:\n  adapter: 4\n", r"train\.adapter: expected a mapping"),
     ("train:\n  dataset:\n    num_repeats: many\n", r"train\.dataset\.num_repeats: invalid value 'many' \(expected int or auto\)"),
-    ("train:\n  dataset:\n    cache_shuffle_num: true\n", r"expected int or auto"),
+    ("train:\n  dataset:\n    cache_shuffle_num: 4\n", r"cache_shuffle_num was unified into shuffle_tags"),
     ("train:\n  activation_checkpointing: 1\n", r"expected bool"),
     ("train:\n  activation_checkpointing: selective:0\n", r"expected bool"),
     ("train:\n  activation_checkpointing: selective:7\n", r"expected bool"),
@@ -178,13 +178,58 @@ def test_overrides_replace_only_what_was_given() -> None:
     assert {field.name for field in fields(Preset)} == {"source", "select", "caption", "train", "visual"}
 
 
-def test_default_preset_aligns_sample_positive_with_top_quality_tier() -> None:
-    from loralake.train.settings import check_settings
+def test_default_preset_loads_and_passes_settings_checks() -> None:
+    from loralake.train.metrics import METRICS
+    from loralake.train.settings import Repeats, check_settings
+    from loralake.visual.settings import check_visual_settings
 
     default_preset = load_preset("default")
     check_settings(default_preset.train)
+    check_visual_settings(default_preset.visual, METRICS)
     tiers = default_preset.caption.quality_tags
     assert len(tiers) == 4
-    assert default_preset.train.sample_positive == tiers[0]
-    assert "masterpiece" in tiers[0] and "masterpiece" not in tiers[1]
-    assert "best quality" in tiers[0] and "best quality" not in tiers[1]
+    assert all(tiers)
+    assert len(set(tiers)) == 4
+    assert tiers[0] in default_preset.train.sample_positive
+    assert default_preset.select.dedup is True
+    assert default_preset.select.logo_clean == "off"
+    assert default_preset.select.subject_crop is False
+    assert default_preset.caption.shuffle_characters is False
+    assert default_preset.train.dataset.num_repeats == "auto"
+    assert default_preset.train.dataset.shuffle_tags is True
+    assert default_preset.train.repeats == Repeats(num_repeats=4, cache_shuffle_num=0)
+
+
+def test_new_preprocess_options_coerce_and_validate(tmp_path: Path) -> None:
+    preset = _preset(tmp_path, """
+preprocess:
+  dedup: auto
+  logo_clean: inpaint_and_mask
+  subject_crop: true
+  subject_crop_min_aspect: 1.6
+  subject_crop_min_size: 768
+  subject_crop_max_per_image: 3
+  subject_crop_keep_original: false
+  shuffle_characters: true
+""")
+    assert preset.select.dedup == "auto"
+    assert preset.select.logo_clean == "inpaint_and_mask"
+    assert preset.select.subject_crop is True
+    assert preset.select.subject_crop_min_aspect == 1.6
+    assert preset.select.subject_crop_min_size == 768
+    assert preset.select.subject_crop_max_per_image == 3
+    assert preset.select.subject_crop_keep_original is False
+    assert preset.select.needs_headless_compute is True
+    assert preset.caption.shuffle_characters is True
+    assert _preset(tmp_path, "preprocess:\n  logo_clean: off\n").select.logo_clean == "off"
+    assert _preset(tmp_path, 'preprocess:\n  logo_clean: "off"\n').select.logo_clean == "off"
+
+    for bad_yaml, pattern in (
+        ("preprocess:\n  dedup: maybe\n", r"expected bool or 'auto'"),
+        ("preprocess:\n  logo_clean: erase\n", r"expected one of: off, mask, inpaint_and_mask"),
+        ("preprocess:\n  subject_crop_min_aspect: 0\n", r"subject_crop_min_aspect must be > 0"),
+        ("preprocess:\n  subject_crop_min_size: 32\n", r"subject_crop_min_size must be >= 64"),
+        ("preprocess:\n  subject_crop_max_per_image: 0\n", r"subject_crop_max_per_image must be >= 1"),
+    ):
+        with pytest.raises(PresetError, match=pattern):
+            _preset(tmp_path, bad_yaml)

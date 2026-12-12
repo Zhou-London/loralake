@@ -2,7 +2,7 @@ import json
 from collections.abc import Iterable, Mapping
 from dataclasses import dataclass, field
 from pathlib import Path
-from typing import NotRequired, Self, TypedDict
+from typing import Literal, NotRequired, Self, TypedDict
 
 from ..core.buckets import MAX_BUCKETS
 from ..core.dataset import TAG_CATEGORIES, TagsByCategory
@@ -17,6 +17,18 @@ REVIEW_VERSION = 2
 
 type QualityOverride = int | str
 type ActionCommands = tuple[str, ...]
+type DedupMode = bool | Literal["auto"]
+type LogoCleanMode = Literal["off", "mask", "inpaint_and_mask"]
+
+DEDUP_AUTO: Literal["auto"] = "auto"
+LOGO_CLEAN_OFF: Literal["off"] = "off"
+LOGO_CLEAN_MASK: Literal["mask"] = "mask"
+LOGO_CLEAN_INPAINT_AND_MASK: Literal["inpaint_and_mask"] = "inpaint_and_mask"
+LOGO_CLEAN_MODES: tuple[LogoCleanMode, ...] = (
+    LOGO_CLEAN_OFF,
+    LOGO_CLEAN_MASK,
+    LOGO_CLEAN_INPAINT_AND_MASK,
+)
 
 
 class BucketOptionsJson(TypedDict, total=False):
@@ -84,8 +96,22 @@ def normalize_tags(tags: Mapping[str, Iterable[str]]) -> TagsByCategory:
 @dataclass(frozen=True)
 class SelectOptions:
     actions: ActionCommands = ()
-    dedup: bool = True
+    dedup: DedupMode = True
     add_missing_tags: bool = True
+    logo_clean: LogoCleanMode = LOGO_CLEAN_OFF
+    subject_crop: bool = False
+    subject_crop_min_aspect: float = 1.5
+    subject_crop_min_size: int = 768
+    subject_crop_max_per_image: int = 2
+    subject_crop_keep_original: bool = True
+
+    @property
+    def needs_headless_compute(self) -> bool:
+        return (
+            self.dedup == DEDUP_AUTO
+            or self.logo_clean != LOGO_CLEAN_OFF
+            or self.subject_crop
+        )
 
 
 @dataclass(frozen=True)
