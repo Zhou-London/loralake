@@ -1,6 +1,6 @@
 import {confirmGroup} from "../act.js";
 import {el, emptyView} from "../dom.js";
-import {setSelection} from "../selector.js";
+import {setFocus} from "../selector.js";
 import {DATA, S, images, isKept} from "../store.js";
 import {human, matches, parseQuery, tagSet} from "../tags.js";
 import {full, thumb, tile, whyExcluded} from "../tiles.js";
@@ -62,7 +62,7 @@ async function confirm(index) {
   const next = card.nextElementSibling;
   const nextKey = next?.querySelector(".tile")?.dataset.key;
   if (nextKey) {
-    setSelection([nextKey], nextKey);
+    setFocus(nextKey);
     next.scrollIntoView({behavior: "smooth", block: "start"});
   }
   card.classList.add("leaving");

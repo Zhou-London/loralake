@@ -1,5 +1,6 @@
+import {stageVisibleTools} from "../action_bar.js";
 import {el, emptyView} from "../dom.js";
-import {clearSelection, invertSelection, selectAll, selectMatching} from "../selector.js";
+import {stageMatching} from "../selector.js";
 import {DATA, S, emit, isEdited, isExcluded, isKept} from "../store.js";
 import {makeTagList} from "../taglist.js";
 import {QUALITY, formatScore, matches, parseQuery, tagIndex, tagSet} from "../tags.js";
@@ -9,6 +10,7 @@ const SHOWN_BY_FILTER = {
   all: () => true,
   kept: isKept,
   edited: image => isKept(image) && isEdited(image),
+  staged: image => S.staged.has(image.key),
   excluded: isExcluded,
 };
 
@@ -26,12 +28,12 @@ const list = makeTagList({
     el("span", {class: "n"}, n),
     el("button", {
       class: "condition pick",
-      title: "选中当前视图里带此 tag 的图片",
+      title: "将当前视图里带此 tag 的图片加入缓冲区",
       onclick: event => {
         event.stopPropagation();
-        selectMatching(image => tagSet(image).has(tag));
+        stageMatching(image => tagSet(image).has(tag));
       },
-    }, "选"),
+    }, "+暂"),
   ],
   mark: tag => tagIndex.get(tag)?.category === QUALITY ? "quality" : "",
 });
@@ -62,17 +64,14 @@ const step = {
   },
 
   filtersApart() {
-    return [["excluded", "已排除", count("excluded")]];
+    return [
+      ["staged", "缓冲区", count("staged")],
+      ["excluded", "已排除", count("excluded")],
+    ];
   },
 
   tools() {
-    return [
-      el("button", {class: "btn", onclick: selectAll, title: "全选当前视图 (Ctrl+A)"},
-         "全选", el("b", {}, S.visible.length.toLocaleString())),
-      el("button", {class: "btn", disabled: !S.visible.length, onclick: invertSelection, title: "反选当前选区"},
-         "反选选区"),
-      S.selected.size ? el("button", {class: "btn", onclick: clearSelection, title: "清空选区 (Esc)"}, "清空选区") : null,
-    ];
+    return stageVisibleTools();
   },
 
   matching() {

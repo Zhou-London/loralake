@@ -11,6 +11,7 @@ from .jsonio import parse_json
 METADATA_FILE = "metadata.jsonl"
 TAG_CATEGORIES = ("artist", "copyright", "character", "general", "meta")
 RECORD_KEY_PATTERN = r"[a-z0-9]+_\d+(?:_c\d+)?"
+CROP_RECORD_KEY_PATTERN = re.compile(r"^[a-z0-9]+_\d+_c\d+$")
 
 type TagsByCategory = dict[str, list[str]]
 type DownloadSource = Literal["mirror", "cdn"]
@@ -53,6 +54,10 @@ def crop_record_key(site: str, post_id: int, crop_index: int) -> str:
     return f"{record_key(site, post_id)}_c{crop_index}"
 
 
+def is_crop_key(key: str) -> bool:
+    return bool(CROP_RECORD_KEY_PATTERN.match(key))
+
+
 def flatten_tags(tags: TagsByCategory) -> set[str]:
     return {tag for names in tags.values() for tag in names}
 
@@ -81,7 +86,7 @@ class Record:
 
     @property
     def is_crop(self) -> bool:
-        return self.crop_box is not None
+        return self.crop_index is not None
 
     @property
     def year(self) -> int | None:

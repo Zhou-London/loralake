@@ -1,10 +1,11 @@
 import {addTags, keepKeys, removeTags, setQuality, setWhiteBg, toggleExclude} from "./act.js";
 import {$, el, ICON} from "./dom.js";
-import {DATA, S, emit, images, isExcluded, on, selectedInOrder} from "./store.js";
+import {toggleStage} from "./selector.js";
+import {DATA, S, emit, finalSamples, images, isExcluded, on, stagedInOrder} from "./store.js";
 import {attachSuggest} from "./suggest.js";
 import {TYPED_CATEGORIES, canonical, categoryOfTypedTag, human, isRejected, percent,
         qualityTags, splitTypedCategory, suggestedTags} from "./tags.js";
-import {full, maskUrl, thumb, whyExcluded} from "./tiles.js";
+import {finalFull, finalMaskUrl, finalThumb, full, maskUrl, thumb, whyExcluded} from "./tiles.js";
 
 const panel = $("panel");
 const MOST_TAGS_SHOWN = 150;
@@ -15,7 +16,11 @@ function header(shown) {
     const excluded = shown.filter(isExcluded).length;
     return [
       el("div", {class: "stack"}, shown.slice(0, MOST_THUMBNAILS_STACKED).map(image =>
-        el("img", {src: thumb(image.key), class: image.excluded ? "dropped" : "", alt: ""}))),
+        el("img", {
+          src: image.isCropSample ? finalThumb(image.sample) : thumb(image.key),
+          class: image.excluded ? "dropped" : "",
+          alt: "",
+        }))),
       el("div", {class: "meta"}, el("span", {class: "count"}, `${shown.length} 张`),
          excluded ? el("span", {}, `已排除 ${excluded}`) : null),
     ];
@@ -43,15 +48,22 @@ function exclusionBanner(shown, keys) {
     el("button", {class: "q-act", onclick: () => keepKeys(keys)}, "保留"));
 }
 
-function actions(shown, keys) {
+function actions(shown, keys, isBufferMode) {
   const kept = shown.filter(image => !image.excluded).length;
   const several = shown.length > 1;
-  const dedupReason = S.step?.dropsAsDuplicates ? "duplicate" : "";
+  const excludeReason = S.step?.excludeReason ?? (S.step?.dropsAsDuplicates ? "duplicate" : "");
+  const singleKey = !isBufferMode && keys.length === 1 ? keys[0] : null;
+  const staged = singleKey ? S.staged.has(singleKey) : false;
   return el("div", {class: "actions"},
+    singleKey ? el("button", {
+      class: "btn stage-panel-btn" + (staged ? " on" : ""),
+      title: staged ? "移出缓冲区 (S)" : "加入缓冲区 (S)",
+      onclick: () => toggleStage(singleKey),
+    }, staged ? "✓ 已暂存" : "+ 缓冲区", el("kbd", {}, "S")) : null,
     el("button", {
       class: "btn " + (kept ? "drop" : "keep"),
-      onclick: () => toggleExclude(keys, false, dedupReason),
-    }, (kept ? "排除" : "保留") + (several ? ` ${kept || shown.length} 张` : ""), el("kbd", {}, "D")),
+      onclick: () => toggleExclude(keys, false, excludeReason),
+    }, (kept ? "排除" : "保留") + (several ? ` ${kept || shown.length} 张` : ""), !isBufferMode ? el("kbd", {}, "D") : null),
     S.step?.panelAction?.(keys));
 }
 
@@ -248,30 +260,193 @@ function tagInput(keys) {
   return box;
 }
 
+function panelModeTabs(hasFocus, stagedCount) {
+  if (!hasFocus || !stagedCount) return null;
+  return el("div", {class: "panel-tabs seg"},
+    el("button", {
+      class: S.panelMode === "focus" ? "on" : "",
+      onclick: () => { S.panelMode = "focus"; S.expandTags = false; render(); },
+    }, "当前图"),
+    el("button", {
+      class: S.panelMode === "staged" ? "on" : "",
+      onclick: () => { S.panelMode = "staged"; S.expandTags = false; render(); },
+    }, "缓冲区", el("b", {}, stagedCount.toLocaleString())));
+}
+
+function finalPanelContent(sample, hasFocus, stagedCount) {
+  const transformed = sample.logoCropped || sample.logoInpainted || sample.isSubjectCrop;
+  const staged = S.staged.has(sample.key);
+  const excluded = Boolean(sample.excluded);
+  const showMask = S.showMasks && !S.compareOriginal && sample.hasLossMask;
+  const post = sample.url
+    ? el("a", {href: sample.url, target: "_blank", rel: "noreferrer"}, "#" + sample.id)
+    : el("span", {}, "#" + sample.id);
+  const dimsChanged = sample.w !== sample.origW || sample.h !== sample.origH;
+  const pills = [
+    sample.isSubjectCrop ? ["主体裁切", "accent"] : null,
+    sample.logoCropped ? ["Logo 裁切", "accent"] : null,
+    sample.logoInpainted ? ["LaMa 修补", "accent"] : null,
+    sample.hasLogoMask ? ["Logo 损失 Mask", "warn"] : null,
+    sample.whiteBg ? ["白底软 Mask", "teal"] : null,
+  ].filter(Boolean);
+  const protSet = new Set(sample.protected);
+
+  const copyBtn = el("button", {
+    class: "q-act",
+    onclick: () => {
+      navigator.clipboard?.writeText(sample.caption);
+      copyBtn.textContent = "已复制";
+      setTimeout(() => { copyBtn.textContent = "复制"; }, 1200);
+    },
+  }, "复制");
+
+  return [
+    panelModeTabs(hasFocus, stagedCount),
+    el("div", {class: "preview" + (excluded ? " dropped" : ""), onclick: () => emit("openViewer")},
+      el("img", {class: "photo", src: S.compareOriginal ? thumb(sample.parentKey) : finalThumb(sample), alt: ""}),
+      showMask ? el("img", {class: "mask-overlay", src: finalMaskUrl(sample), alt: ""}) : null,
+      el("kbd", {}, S.compareOriginal && transformed ? "原图" : "空格")),
+    el("div", {class: "meta"},
+      post,
+      el("span", {}, `${sample.w}×${sample.h}` + (dimsChanged ? ` (原 ${sample.origW}×${sample.origH})` : "")),
+      sample.bucketSize ? el("span", {}, `分桶 ${sample.bucketSize}`) : null,
+      el("a", {href: finalFull(sample), target: "_blank", title: "打开完整最终训练图"}, "↗")),
+    pills.length
+      ? el("div", {class: "final-pills"}, pills.map(([label, kind]) => el("span", {class: `f-pill ${kind}`}, label)))
+      : null,
+    excluded
+      ? el("div", {class: "excl-banner"},
+          el("span", {}, sample.isSubjectCrop ? "已排除此裁切子图（原图未受影响）" : "已排除原图（裁切子图仍保留）"),
+          el("button", {class: "q-act", onclick: () => keepKeys([sample.key])}, "恢复"))
+      : null,
+    el("div", {class: "actions"},
+      el("button", {
+        class: "btn stage-panel-btn" + (staged ? " on" : ""),
+        title: staged ? "移出缓冲区 (S)" : "加入缓冲区 (S)",
+        onclick: () => toggleStage(sample.key),
+      }, staged ? "✓ 已暂存" : "+ 缓冲区", el("kbd", {}, "S")),
+      transformed ? el("button", {
+        class: "btn" + (S.compareOriginal ? " active-toggle" : ""),
+        title: "切换原图与最终图对比 (O)",
+        onclick: () => {
+          S.compareOriginal = !S.compareOriginal;
+          emit("compareToggled");
+        },
+      }, S.compareOriginal ? "看最终图" : "对比原图", el("kbd", {}, "O")) : null,
+      el("button", {
+        class: "btn",
+        title: "跳转到图片页查看/编辑原图",
+        onclick: () => emit("goTo", {step: "images", filter: "all", query: "", tag: null, focus: sample.parentKey}),
+      }, sample.isSubjectCrop ? "查看原图" : "编辑原图"),
+      el("button", {
+        class: "btn " + (excluded ? "keep" : "drop"),
+        title: excluded
+          ? (sample.isSubjectCrop ? "恢复此子图 (D)" : "恢复此原图 (D)")
+          : (sample.isSubjectCrop ? "仅排除此裁切子图（保留原图） (D)" : "排除此图（保留其裁切子图） (D)"),
+        onclick: () => toggleExclude([sample.key], false, "final"),
+      }, excluded
+        ? (sample.isSubjectCrop ? "恢复子图" : "恢复原图")
+        : (sample.isSubjectCrop ? "排除子图" : "排除此图"), el("kbd", {}, "D"))),
+    el("div", {class: "final-caption-card"},
+      el("div", {class: "final-caption-head"},
+        el("span", {}, "最终训练 Caption"),
+        el("span", {class: "compiled-meta"},
+          `前缀 ${sample.fixed.length} · 保护 ${sample.protected.length} · 可打乱 ${sample.shufflable.length}`),
+        copyBtn),
+      el("div", {class: "final-caption-text"}, sample.caption || "（空）"),
+      el("div", {class: "compiled-body"},
+        sample.fixed.length ? el("div", {class: "compiled-sec"},
+          el("span", {class: "compiled-lbl"}, "固定前缀"),
+          el("div", {class: "compiled-chips"}, sample.fixed.map(tag => el("span", {class: "c-chip fixed"}, tag)))) : null,
+        sample.shufflable.length ? el("div", {class: "compiled-sec"},
+          el("span", {class: "compiled-lbl"}, "可打乱（高亮为防丢弃锚点）"),
+          el("div", {class: "compiled-chips"}, sample.shufflable.map(tag =>
+            el("span", {class: "c-chip" + (protSet.has(tag) ? " prot" : "")}, tag)))) : null)),
+  ];
+}
+
+function panelItemForKey(key) {
+  const image = images.get(key);
+  if (image) return image;
+  const sample = finalSamples.get(key);
+  if (!sample) return null;
+  return {
+    key: sample.key,
+    id: sample.id,
+    url: sample.url,
+    w: sample.w,
+    h: sample.h,
+    kb: 0,
+    rating: "",
+    tags: {},
+    edited: false,
+    suggested: null,
+    rejected: [],
+    excluded: Boolean(sample.excluded),
+    excludedReasons: sample.excluded ? ["manual"] : [],
+    quality: [],
+    qualityTier: null,
+    qualityDefaultTier: null,
+    qualityRaw: null,
+    qualityDefault: null,
+    qualityEdited: false,
+    qualityScore: null,
+    whiteBg: sample.whiteBg,
+    whiteBgDetected: false,
+    whiteBgOverride: null,
+    hasTransparentBg: false,
+    hasMask: sample.hasLossMask,
+    compiled: null,
+    isCropSample: true,
+    sample,
+  };
+}
+
 function render() {
-  const keys = selectedInOrder();
-  panel.classList.toggle("empty", !keys.length);
-  if (!keys.length) {
+  const inFinal = S.step?.id === "final_preview";
+  const finalSample = inFinal && S.focus ? finalSamples.get(S.focus) : null;
+  const hasFocus = Boolean(finalSample || (S.focus && images.has(S.focus)));
+  const stagedKeys = stagedInOrder();
+  const isBufferMode = Boolean(stagedKeys.length) && (!hasFocus || S.panelMode === "staged");
+  if (finalSample && !isBufferMode) {
+    panel.classList.toggle("empty", false);
+    panel.replaceChildren(...finalPanelContent(finalSample, hasFocus, stagedKeys.length));
+    return;
+  }
+  const keys = isBufferMode ? stagedKeys : (S.focus && images.has(S.focus)) ? [S.focus] : [];
+  if (keys.length === 1 && !images.has(keys[0]) && finalSamples.has(keys[0])) {
+    panel.classList.toggle("empty", false);
+    panel.replaceChildren(...finalPanelContent(finalSamples.get(keys[0]), hasFocus, stagedKeys.length));
+    return;
+  }
+  const shown = keys.map(panelItemForKey).filter(Boolean);
+  panel.classList.toggle("empty", !shown.length);
+  if (!shown.length) {
     panel.replaceChildren(el("div", {html: ICON.grid}));
     return;
   }
-  const shown = keys.map(key => images.get(key));
+  const activeKeys = shown.map(item => item.key);
   const typing = panel.contains(document.activeElement) && document.activeElement.closest(".add");
   panel.replaceChildren(
+    panelModeTabs(hasFocus, stagedKeys.length),
+    isBufferMode ? el("div", {class: "staged-banner"}, `缓冲区批量检视（${activeKeys.length} 张）`) : null,
     ...header(shown),
-    exclusionBanner(shown, keys),
-    actions(shown, keys),
+    exclusionBanner(shown, activeKeys),
+    actions(shown, activeKeys, isBufferMode),
     el("div", {class: "tags"},
-      whiteBgRow(shown, keys),
-      qualityRow(shown, keys),
-      postTagRows(shown, keys),
-      suggestionRow(shown, keys)),
-    tagInput(keys),
+      whiteBgRow(shown, activeKeys),
+      qualityRow(shown, activeKeys),
+      postTagRows(shown, activeKeys),
+      suggestionRow(shown, activeKeys)),
+    tagInput(activeKeys),
     compiledPreview(shown),
   );
   if (typing) panel.querySelector(".add input").focus();
 }
 
-on("selectionChanged", render);
+on("focusChanged", render);
+on("stagedChanged", render);
 on("imagesChanged", render);
+on("finalPreviewChanged", render);
 on("masksToggled", render);
+on("compareToggled", render);

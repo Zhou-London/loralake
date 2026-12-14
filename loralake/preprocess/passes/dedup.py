@@ -10,10 +10,11 @@ import numpy as np
 from ...core.dataset import Record, record_key, record_parents
 from ...core.errors import LoralakeError
 from ...core.net import RequestError
-from ..fingerprint import Fingerprints, KeyPair, hash_words
+from ..fingerprint import CACHE_FILE as DEDUP_CACHE_FILE, Fingerprints, KeyPair, file_signature, hash_words
 from ..pipeline import DatasetState, DedupResult, ExclusionReason, PassRuntime, Relation, ReviewGroup
 from ..state import DEDUP_AUTO, DedupMode, ordered_pair
 from .lookalike import (
+    EMBEDDING_FILE,
     MODEL,
     cached_embeddings,
     embed_new_images,
@@ -240,13 +241,29 @@ def _review_groups(
     return sorted(groups, key=lambda group: by_key[group.keys[0]].id)
 
 
-def _parent_visual_evidence(
+type _ParentVisualCacheKey = tuple[str, str, str, frozenset[KeyPair]]
+_PARENT_VISUAL_MATCH_CACHE: dict[_ParentVisualCacheKey, frozenset[KeyPair]] = {}
+
+
+def _optional_file_signature(path: Path) -> str:
+    return file_signature(path) if path.is_file() else ""
+
+
+def _parent_visual_matches(
     dataset_dir: Path,
     records: list[Record],
-    parent_only_pairs: list[KeyPair],
-) -> tuple[Fingerprints | None, dict[KeyPair, float]]:
+    parent_only_pairs: frozenset[KeyPair],
+) -> frozenset[KeyPair]:
     if not parent_only_pairs:
-        return None, {}
+        return frozenset()
+    cache_key: _ParentVisualCacheKey = (
+        str(dataset_dir.resolve()),
+        _optional_file_signature(dataset_dir / DEDUP_CACHE_FILE),
+        _optional_file_signature(dataset_dir / EMBEDDING_FILE),
+        parent_only_pairs,
+    )
+    if (cached := _PARENT_VISUAL_MATCH_CACHE.get(cache_key)) is not None:
+        return cached
     involved = {key for pair in parent_only_pairs for key in pair}
     paths = {
         record.key: dataset_dir / record.file
@@ -254,11 +271,22 @@ def _parent_visual_evidence(
         if record.key in involved and (dataset_dir / record.file).is_file()
     }
     if len(paths) < 2:
-        return None, {}
+        _PARENT_VISUAL_MATCH_CACHE[cache_key] = frozenset()
+        return frozenset()
     fingerprints = Fingerprints(dataset_dir, paths)
     embeddings = cached_embeddings(dataset_dir, fingerprints.signatures)
     sscd_scores = lookalike_above_usual(embeddings, min_above_usual=AUTO_DEDUP_PARENT_MIN_SSCD_ABOVE_USUAL)
-    return fingerprints, sscd_scores
+    matched = frozenset(
+        pair
+        for pair in parent_only_pairs
+        if (
+            ((distance := _hash_distance(fingerprints, *pair)) is not None
+             and distance <= AUTO_DEDUP_PARENT_MAX_HASH_DISTANCE)
+            or sscd_scores.get(pair, -1.0) >= AUTO_DEDUP_PARENT_MIN_SSCD_ABOVE_USUAL
+        )
+    )
+    _PARENT_VISUAL_MATCH_CACHE[cache_key] = matched
+    return matched
 
 
 def _resolve_auto_duplicates(
@@ -270,29 +298,29 @@ def _resolve_auto_duplicates(
     kept_keys = {key for key in by_key if key not in state.excluded_keys}
     confirmed = state.curation.confirmed_pairs
 
+    all_parent_only_pairs = frozenset(
+        pair
+        for pair, rels in collapsed.items()
+        if Relation.SIMILAR_HASH not in rels
+        and Relation.SIMILAR_FEATURES not in rels
+        and Relation.SAME_PARENT_POST in rels
+    )
     candidate_pairs = [
         (pair, rels)
         for pair, rels in collapsed.items()
         if pair[0] in kept_keys and pair[1] in kept_keys and pair not in confirmed
     ]
-    parent_only_pairs = [
-        pair
-        for pair, rels in candidate_pairs
-        if Relation.SIMILAR_HASH not in rels
-        and Relation.SIMILAR_FEATURES not in rels
-        and Relation.SAME_PARENT_POST in rels
-    ]
-    fingerprints, sscd_scores = _parent_visual_evidence(state.dataset_dir, active_records, parent_only_pairs)
+    visual_parent_pairs = (
+        _parent_visual_matches(state.dataset_dir, active_records, all_parent_only_pairs)
+        if any(pair in all_parent_only_pairs for pair, _ in candidate_pairs)
+        else frozenset()
+    )
 
     visual_clusters = _UnionFind()
     for pair, rels in candidate_pairs:
         has_direct_visual = Relation.SIMILAR_HASH in rels or Relation.SIMILAR_FEATURES in rels
         if not has_direct_visual and Relation.SAME_PARENT_POST in rels:
-            distance = _hash_distance(fingerprints, *pair) if fingerprints is not None else None
-            has_direct_visual = (
-                (distance is not None and distance <= AUTO_DEDUP_PARENT_MAX_HASH_DISTANCE)
-                or sscd_scores.get(pair, -1.0) >= AUTO_DEDUP_PARENT_MIN_SSCD_ABOVE_USUAL
-            )
+            has_direct_visual = pair in visual_parent_pairs
         if has_direct_visual:
             visual_clusters.union(pair[0], pair[1])
 

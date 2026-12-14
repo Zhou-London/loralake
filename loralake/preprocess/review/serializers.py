@@ -1,9 +1,10 @@
+import hashlib
 from collections.abc import Mapping
 from pathlib import Path
 from typing import TypedDict
 
 from ...core.buckets import BucketPlan
-from ...core.dataset import TAG_CATEGORIES, Record, TagsByCategory
+from ...core.dataset import TAG_CATEGORIES, CropBox, Record, TagsByCategory
 from ...core.images import ImageSize
 from ..passes.aesthetic import canonical_quality_tags, normalize_quality_tier, tier_score_ranges
 from ..passes.action import DUPLICATE_EXCLUDE_DETAIL, format_action_display
@@ -99,6 +100,33 @@ class OptionsJson(TypedDict):
     addMissingTags: bool
     includeQuality: bool
     whiteBgLossWeight: float
+    logoClean: str
+    subjectCrop: bool
+
+
+class FinalSampleJson(TypedDict):
+    key: str
+    parentKey: str
+    id: int
+    url: str
+    w: int
+    h: int
+    origW: int
+    origH: int
+    isSubjectCrop: bool
+    excluded: bool
+    logoCropped: bool
+    logoInpainted: bool
+    hasLogoMask: bool
+    whiteBg: bool
+    hasLossMask: bool
+    cropBox: list[int] | None
+    caption: str
+    fixed: list[str]
+    shufflable: list[str]
+    protected: list[str]
+    bucketSize: str
+    imageVersion: str
 
 
 class QualityChoiceJson(TypedDict):
@@ -134,6 +162,7 @@ class PageJson(TypedDict):
     autoDropped: list[AutoDroppedJson]
     infoTags: tuple[str, ...]
     buckets: BucketsJson
+    finalPreview: list[FinalSampleJson]
 
 
 class DeltaJson(TypedDict):
@@ -141,6 +170,7 @@ class DeltaJson(TypedDict):
     actions: ActionsJson
     groups: list[GroupJson]
     buckets: BucketsJson
+    finalPreview: list[FinalSampleJson]
     summary: str
 
 
@@ -288,6 +318,68 @@ def serialize_auto_dropped(
         {"kept": kept, "copies": copies}
         for kept, copies in sorted(copies_of.items(), key=lambda item: -records_by_key[item[0]].id)
     ]
+
+
+def final_preview_version(source: Path, crop_box: CropBox | None) -> str:
+    try:
+        stat = source.stat()
+        token = f"{source.name}:{stat.st_size}:{stat.st_mtime_ns}:{crop_box}"
+    except OSError:
+        token = f"{source.name}:{crop_box}"
+    return hashlib.sha1(token.encode("utf-8")).hexdigest()[:12]
+
+
+def serialize_final_preview(
+    final_state: DatasetState,
+    raw_by_key: Mapping[str, Record],
+    bucket_sizes_by_key: Mapping[str, str],
+) -> list[FinalSampleJson]:
+    excluded_keys = final_state.excluded_keys
+    visible_records = [
+        record
+        for record in final_state.active_records
+        if (
+            record.key not in excluded_keys
+            or record.is_crop
+            or final_state.is_excluded_original_only(record.key)
+        )
+    ]
+    ordered = sorted(
+        visible_records,
+        key=lambda record: (-record.id, -1 if record.crop_index is None else record.crop_index),
+    )
+    items: list[FinalSampleJson] = []
+    for record in ordered:
+        key = record.key
+        parent_key = record.parent_key or key
+        orig = raw_by_key.get(parent_key, record)
+        compiled = final_state.compiled.get(key)
+        source = final_state.source_image_path(record)
+        items.append({
+            "key": key,
+            "parentKey": parent_key,
+            "id": record.id,
+            "url": POST_URLS.get(record.site, "").format(id=record.id),
+            "w": record.width,
+            "h": record.height,
+            "origW": orig.width or record.width,
+            "origH": orig.height or record.height,
+            "isSubjectCrop": record.is_crop,
+            "excluded": key in excluded_keys,
+            "logoCropped": not record.is_crop and record.crop_box is not None,
+            "logoInpainted": parent_key in final_state.cleaned_image_paths,
+            "hasLogoMask": key in final_state.logo_mask_paths,
+            "whiteBg": final_state.is_white_bg(parent_key),
+            "hasLossMask": compiled is not None and compiled.mask_path is not None,
+            "cropBox": list(record.crop_box) if record.crop_box is not None else None,
+            "caption": compiled.caption_text if compiled is not None else "",
+            "fixed": list(compiled.fixed) if compiled is not None else [],
+            "shufflable": list(compiled.shufflable) if compiled is not None else [],
+            "protected": list(compiled.protected_tags) if compiled is not None else [],
+            "bucketSize": bucket_sizes_by_key.get(key, ""),
+            "imageVersion": final_preview_version(source, record.crop_box),
+        })
+    return items
 
 
 def serialize_buckets(

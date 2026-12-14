@@ -18,6 +18,8 @@ const icon = (paths, size = 14, width = 2.4) =>
   + ` stroke-width="${width}">${paths}</svg>`;
 
 export const ICON = {
+  check: icon('<path d="M5 13l4 4L19 7"/>', 13, 3),
+  plus: icon('<path d="M12 5v14M5 12h14"/>', 13, 2.6),
   trash: icon('<path d="M4 7h16M9 7V4h6v3M6 7l1 13h10l1-13"/>'),
   restore: icon('<path d="M4 12a8 8 0 1 0 3-6.2M4 4v5h5"/>', 14, 2.6),
   reject: icon('<path d="M6 6l12 12M18 6 6 18"/>', 14, 2.8),

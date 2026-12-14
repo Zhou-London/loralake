@@ -19,6 +19,9 @@ STATIC_ROUTE = "/static/"
 IMAGE_ROUTE = "/img/"
 THUMBNAIL_ROUTE = "/thumb/"
 MASK_ROUTE = "/mask/"
+FINAL_IMAGE_ROUTE = "/final-img/"
+FINAL_THUMBNAIL_ROUTE = "/final-thumb/"
+FINAL_MASK_ROUTE = "/final-mask/"
 CACHE_SECONDS = 3600
 
 
@@ -31,6 +34,7 @@ class ReviewServer(ThreadingHTTPServer):
             "/api/history": session.history,
             "/api/confirm": session.confirm,
             "/api/buckets": session.set_buckets,
+            "/api/compute-preview": session.compute_preview,
         }
         self.static_files = {
             file.relative_to(PAGE_DIR).as_posix(): file
@@ -50,12 +54,15 @@ class ReviewRequestHandler(BaseHTTPRequestHandler):
         pass
 
     def _send(self, status: int, body: bytes, content_type: str, cacheable: bool = False) -> None:
-        self.send_response(status)
-        self.send_header("Content-Type", content_type)
-        self.send_header("Content-Length", str(len(body)))
-        self.send_header("Cache-Control", f"max-age={CACHE_SECONDS}" if cacheable else "no-store")
-        self.end_headers()
-        self.wfile.write(body)
+        try:
+            self.send_response(status)
+            self.send_header("Content-Type", content_type)
+            self.send_header("Content-Length", str(len(body)))
+            self.send_header("Cache-Control", f"max-age={CACHE_SECONDS}" if cacheable else "no-store")
+            self.end_headers()
+            self.wfile.write(body)
+        except (BrokenPipeError, ConnectionResetError):
+            return
 
     def _send_json(self, status: int, data: JsonObject) -> None:
         self._send(status, json.dumps(data, ensure_ascii=False).encode(), "application/json; charset=utf-8")
@@ -92,6 +99,12 @@ class ReviewRequestHandler(BaseHTTPRequestHandler):
             self._send_file(session.thumbnail_path(path.removeprefix(THUMBNAIL_ROUTE)), cacheable=True)
         elif path.startswith(MASK_ROUTE):
             self._send_file(session.mask_path(path.removeprefix(MASK_ROUTE)), cacheable=False)
+        elif path.startswith(FINAL_IMAGE_ROUTE):
+            self._send_file(session.final_image_path(path.removeprefix(FINAL_IMAGE_ROUTE)), cacheable=True)
+        elif path.startswith(FINAL_THUMBNAIL_ROUTE):
+            self._send_file(session.final_thumbnail_path(path.removeprefix(FINAL_THUMBNAIL_ROUTE)), cacheable=True)
+        elif path.startswith(FINAL_MASK_ROUTE):
+            self._send_file(session.final_mask_path(path.removeprefix(FINAL_MASK_ROUTE)), cacheable=False)
         elif path.startswith(STATIC_ROUTE):
             self._send_file(self.server.static_files.get(path.removeprefix(STATIC_ROUTE)), cacheable=False)
         else:

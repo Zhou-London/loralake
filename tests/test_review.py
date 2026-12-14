@@ -1,3 +1,4 @@
+import io
 import json
 import os
 import re
@@ -17,6 +18,8 @@ from loralake.core.dataset import METADATA_FILE, available_records
 from loralake.preprocess.fingerprint import file_signature
 from loralake.preprocess.passes.aesthetic import AestheticScores, QualityTags
 from loralake.preprocess.passes.dedup import find_related_pairs
+from loralake.preprocess.passes.logo_clean import CLEAN_IMAGES_DIR, RAW_LOGO_MASKS_DIR, LogoCleanCache
+from loralake.preprocess.passes.subject_crop import CropCache, _crop_cache_signature
 from loralake.preprocess.passes.tagger import TagPredictions
 from loralake.preprocess.pipeline import DatasetState, PassRuntime, run_passes
 from loralake.preprocess.review import (
@@ -26,10 +29,16 @@ from loralake.preprocess.review import (
     ReviewSession,
     bind_to_first_free_port,
 )
-from loralake.preprocess.state import REVIEW_FILE, Curation, SelectOptions
+from loralake.preprocess.state import (
+    LOGO_CLEAN_INPAINT_AND_MASK,
+    REVIEW_FILE,
+    Curation,
+    SelectOptions,
+)
 from loralake.preprocess.strategies.anima import (
     AnimaCaptionOptions,
     anima_compile_passes,
+    anima_post_dedup_passes,
     anima_signal_passes,
     select_and_dedup,
 )
@@ -42,6 +51,11 @@ PORTRAIT, LANDSCAPE = 64 / 96, 96 / 64
 WEBP_MAGIC = b"RIFF"
 PNG_MAGIC = b"\x89PNG"
 MODULE_IMPORTED_BY_A_SCRIPT = re.compile(r'''(?:from|import)\s+"(\.[^"]+)"''')
+NAMED_IMPORT = re.compile(r'''import\s+\{([^}]+)\}\s+from\s+"(\.[^"]+)"''')
+EXPORTED_NAME = re.compile(r'''export\s+(?:async\s+)?(?:function|const|let|var|class)\s+([\w$]+)''')
+EXPORTED_LIST = re.compile(r'''export\s*\{([^}]+)\}''')
+DOM_ID_LOOKUP = re.compile(r'''\$\("([^"]+)"\)''')
+HTML_ID_ATTR = re.compile(r'''id="([^"]+)"''')
 directly = build_opener(ProxyHandler({}))
 
 
@@ -98,6 +112,7 @@ def _session(dataset_dir: Path, options: SelectOptions = OPTIONS, batch_size: in
         batch_size,
         uses_of_each_image,
         resolutions,
+        post_dedup_passes=anima_post_dedup_passes(options),
         compile_passes=anima_compile_passes(caption_options),
         related_pairs=related,
         runtime=runtime,
@@ -192,11 +207,31 @@ def test_the_page_images_and_masks_are_served(tmp_path: Path) -> None:
 
 def test_every_script_the_page_imports_is_served(server: ReviewServer) -> None:
     scripts = {file.relative_to(PAGE_DIR) for file in PAGE_DIR.rglob("*.js")}
-    assert 'src="/static/main.js"' in PAGE_FILE.read_text(encoding="utf-8")
+    html = PAGE_FILE.read_text(encoding="utf-8")
+    assert 'src="/static/main.js"' in html
+    html_ids = set(HTML_ID_ATTR.findall(html))
+    sources: dict[Path, str] = {}
+    exports: dict[Path, set[str]] = {}
     for script in scripts:
         source = _get(server, f"/static/{script.as_posix()}").decode()
+        sources[script] = source
+        exported = set(EXPORTED_NAME.findall(source))
+        for block in EXPORTED_LIST.findall(source):
+            for entry in block.split(","):
+                if stripped := entry.strip():
+                    exported.add(stripped.split(" as ")[-1].strip())
+        exports[script] = exported
+
+    for script, source in sources.items():
         imported = {(script.parent / module).as_posix() for module in MODULE_IMPORTED_BY_A_SCRIPT.findall(source)}
         assert {Path(os.path.normpath(module)) for module in imported} <= scripts
+        for names_block, module in NAMED_IMPORT.findall(source):
+            target = Path(os.path.normpath((script.parent / module).as_posix()))
+            names = [part.strip().split(" as ")[0].strip() for part in names_block.split(",") if part.strip()]
+            assert set(names) <= exports[target], f"{script} imports missing {set(names) - exports[target]} from {target}"
+        for dom_id in DOM_ID_LOOKUP.findall(source):
+            assert dom_id in html_ids, f"{script} references missing HTML id #{dom_id}"
+
     for not_part_of_the_page in ("index.html", "../review/server.py", "missing.js"):
         with pytest.raises(HTTPError, match="404"):
             _get(server, f"/static/{not_part_of_the_page}")
@@ -414,6 +449,186 @@ def test_quality_and_white_bg_can_be_overridden_via_act_in_review(dataset_dir: P
     assert wb["whiteBgOverride"] is False
     wb_auto = enabled.act({"command": "set-white-bg auto --keys danbooru_1"})["images"]["danbooru_1"]
     assert wb_auto["whiteBgOverride"] is None
+
+
+def test_final_preview_serves_cropped_inpainted_and_subject_cropped_samples(tmp_path: Path) -> None:
+    ds = tmp_path / "final_preview_ds"
+    ds.mkdir()
+    img1 = ds / "danbooru_1.png"
+    img2 = ds / "danbooru_2.png"
+    img3 = ds / "danbooru_3.png"
+    Image.new("RGB", (1000, 500), (40, 80, 120)).save(img1)
+    Image.new("RGB", (600, 600), (50, 70, 90)).save(img2)
+    Image.new("RGB", (600, 600), (30, 30, 30)).save(img3)
+    with (ds / METADATA_FILE).open("w", encoding="utf-8") as metadata:
+        metadata.write(json.dumps({
+            "site": "danbooru", "id": 1, "file": "danbooru_1.png",
+            "width": 1000, "height": 500,
+            "tags": {"general": ["1girl", "logo", "outdoors"]},
+        }) + "\n")
+        metadata.write(json.dumps({
+            "site": "danbooru", "id": 2, "file": "danbooru_2.png",
+            "width": 600, "height": 600,
+            "tags": {"general": ["1girl", "watermark", "indoors"]},
+        }) + "\n")
+        metadata.write(json.dumps({
+            "site": "danbooru", "id": 3, "file": "danbooru_3.png",
+            "width": 600, "height": 600,
+            "tags": {"general": ["1girl", "lowres"]},
+        }) + "\n")
+
+    raw_dir = ds / RAW_LOGO_MASKS_DIR
+    raw_dir.mkdir(parents=True)
+    raw1 = np.zeros((500, 1000), dtype=np.uint8)
+    raw1[460:495, 700:980] = 255
+    Image.fromarray(raw1, mode="L").save(raw_dir / "danbooru_1.png")
+
+    raw2 = np.zeros((600, 600), dtype=np.uint8)
+    raw2[565:595, 200:400] = 255
+    raw2[10:150, 10:160] = 255
+    Image.fromarray(raw2, mode="L").save(raw_dir / "danbooru_2.png")
+
+    clean_dir = ds / CLEAN_IMAGES_DIR
+    clean_dir.mkdir(parents=True)
+    clean2 = np.full((600, 600, 3), (220, 40, 40), dtype=np.uint8)
+    Image.fromarray(clean2, mode="RGB").save(clean_dir / "danbooru_2.webp", "WEBP", quality=95)
+
+    LogoCleanCache({
+        "danbooru_1": {
+            "sig": file_signature(img1),
+            "has_logo": True,
+            "mask_file": "danbooru_1.png",
+            "clean_file": None,
+            "heads": [],
+            "persons": [],
+        },
+        "danbooru_2": {
+            "sig": file_signature(img2),
+            "has_logo": True,
+            "mask_file": "danbooru_2.png",
+            "clean_file": "danbooru_2.webp",
+            "heads": [],
+            "persons": [],
+            "clean_crop_box": [0, 0, 600, 561],
+        },
+    }).save(ds)
+
+    CropCache({
+        "danbooru_1": {
+            "sig": _crop_cache_signature(img1, 300, 1, (0, 0, 1000, 456)),
+            "crops": [{
+                "box": [100, 0, 450, 456],
+                "person_count": 1,
+                "tags": {"1girl": 0.99, "smile": 0.9},
+                "aesthetic_score": None,
+            }],
+        },
+    }).save(ds)
+
+    options = SelectOptions(
+        actions=("exclude --tag-any lowres",),
+        dedup=False,
+        add_missing_tags=False,
+        logo_clean=LOGO_CLEAN_INPAINT_AND_MASK,
+        logo_clean_max_crop_loss=0.15,
+        subject_crop=True,
+        subject_crop_min_aspect=1.5,
+        subject_crop_min_size=300,
+        subject_crop_max_per_image=1,
+        subject_crop_keep_original=True,
+    )
+    session = _session(ds, options=options)
+    srv = bind_to_first_free_port(ANY_FREE_PORT, session)
+    threading.Thread(target=srv.serve_forever, daemon=True).start()
+    try:
+        preview = session.page_data()["finalPreview"]
+        by_key = {item["key"]: item for item in preview}
+        assert sorted(by_key) == ["danbooru_1", "danbooru_1_c0", "danbooru_2"]
+        assert by_key["danbooru_1"]["logoCropped"] is True
+        assert by_key["danbooru_1"]["logoInpainted"] is False
+        assert (by_key["danbooru_1"]["w"], by_key["danbooru_1"]["h"]) == (1000, 456)
+        assert (by_key["danbooru_1"]["origW"], by_key["danbooru_1"]["origH"]) == (1000, 500)
+        assert "logo" not in by_key["danbooru_1"]["caption"]
+        assert by_key["danbooru_1"]["bucketSize"] != ""
+
+        assert by_key["danbooru_1_c0"]["isSubjectCrop"] is True
+        assert by_key["danbooru_1_c0"]["parentKey"] == "danbooru_1"
+        assert (by_key["danbooru_1_c0"]["w"], by_key["danbooru_1_c0"]["h"]) == (350, 456)
+        assert "smile" in by_key["danbooru_1_c0"]["caption"]
+
+        assert by_key["danbooru_2"]["logoCropped"] is True
+        assert by_key["danbooru_2"]["logoInpainted"] is True
+        assert by_key["danbooru_2"]["hasLogoMask"] is True
+        assert by_key["danbooru_2"]["hasLossMask"] is True
+        assert (by_key["danbooru_2"]["w"], by_key["danbooru_2"]["h"]) == (600, 561)
+
+        with Image.open(io.BytesIO(_get(srv, "/final-img/danbooru_1"))) as out1:
+            assert out1.size == (1000, 456)
+        assert _get(srv, "/final-thumb/danbooru_1").startswith(WEBP_MAGIC)
+        with Image.open(io.BytesIO(_get(srv, "/final-img/danbooru_1_c0"))) as out_crop:
+            assert out_crop.size == (350, 456)
+        with Image.open(io.BytesIO(_get(srv, "/final-img/danbooru_2"))) as out2:
+            assert out2.size == (600, 561)
+            assert int(np.asarray(out2, dtype=np.uint8)[80, 80, 0]) > 180
+        with Image.open(io.BytesIO(_get(srv, "/final-mask/danbooru_2"))) as mask2:
+            assert mask2.size == (600, 561)
+            assert int(np.asarray(mask2, dtype=np.uint8)[80, 80]) == 0
+
+        with pytest.raises(HTTPError, match="404"):
+            _get(srv, "/final-img/danbooru_3")
+
+        crop_excl = _post(srv, "/api/act", {"command": "exclude --keys danbooru_1_c0"})
+        assert crop_excl["ok"] is True
+        crop_after = crop_excl["finalPreview"]
+        assert isinstance(crop_after, list)
+        crop_by_key = {item["key"]: item for item in crop_after}
+        assert crop_by_key["danbooru_1"]["excluded"] is False
+        assert crop_by_key["danbooru_1_c0"]["excluded"] is True
+        assert crop_by_key["danbooru_2"]["excluded"] is False
+        assert _used_for_training(session) == ["danbooru_1", "danbooru_2"]
+        with Image.open(io.BytesIO(_get(srv, "/final-img/danbooru_1_c0"))) as excluded_crop_img:
+            assert excluded_crop_img.size == (350, 456)
+
+        crop_keep = _post(srv, "/api/act", {"command": "keep --keys danbooru_1_c0"})
+        assert crop_keep["ok"] is True
+        assert Curation.load(ds).actions == []
+        assert _used_for_training(session) == ["danbooru_1", "danbooru_2", "danbooru_1_c0"]
+
+        crop_tag = _post(srv, "/api/act", {"command": "add-tag custom_crop_only --keys danbooru_1_c0"})
+        assert crop_tag["ok"] is True
+        tagged_preview = crop_tag["finalPreview"]
+        assert isinstance(tagged_preview, list)
+        tagged_by_key = {item["key"]: item for item in tagged_preview}
+        assert "custom crop only" in tagged_by_key["danbooru_1_c0"]["caption"]
+        assert "custom crop only" not in tagged_by_key["danbooru_1"]["caption"]
+
+        orig_only = _post(srv, "/api/act", {"command": "exclude --reason original --keys danbooru_1"})
+        assert orig_only["ok"] is True
+        orig_preview = orig_only["finalPreview"]
+        assert isinstance(orig_preview, list)
+        orig_by_key = {item["key"]: item for item in orig_preview}
+        assert orig_by_key["danbooru_1"]["excluded"] is True
+        assert orig_by_key["danbooru_1_c0"]["excluded"] is False
+        assert orig_by_key["danbooru_2"]["excluded"] is False
+        assert _used_for_training(session) == ["danbooru_2", "danbooru_1_c0"]
+        with Image.open(io.BytesIO(_get(srv, "/final-img/danbooru_1"))) as excluded_orig_img:
+            assert excluded_orig_img.size == (1000, 456)
+
+        _post(srv, "/api/act", {"command": "keep --keys danbooru_1"})
+        assert _used_for_training(session) == ["danbooru_1", "danbooru_2", "danbooru_1_c0"]
+
+        reply = _post(srv, "/api/act", {"command": "exclude --keys danbooru_1"})
+        assert reply["ok"] is True
+        after_preview = reply["finalPreview"]
+        assert isinstance(after_preview, list)
+        assert [item["key"] for item in after_preview] == ["danbooru_2"]
+
+        refreshed = _post(srv, "/api/compute-preview", {})
+        assert refreshed["ok"] is True
+        assert isinstance(refreshed["finalPreview"], list)
+    finally:
+        srv.shutdown()
+        srv.server_close()
 
 
 @pytest.mark.parametrize(("path", "body", "status"), [

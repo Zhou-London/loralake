@@ -1,7 +1,8 @@
 import {addTags, removeTags} from "../act.js";
+import {stageVisibleTools} from "../action_bar.js";
 import {el, emptyView} from "../dom.js";
 import {move} from "../selector.js";
-import {DATA, S, emit, images, isKept, selectedInOrder} from "../store.js";
+import {DATA, S, emit, images, isKept} from "../store.js";
 import {addedTags, human, isRejected, matches, parseQuery, percent, rejectedTags, suggestedTags} from "../tags.js";
 import {makeTagList} from "../taglist.js";
 import {tile} from "../tiles.js";
@@ -82,12 +83,23 @@ const step = {
   },
 
   tools() {
-    if (!this.tag) return [];
     const shown = () => [...S.visible];
     return [
-      el("button", {class: "btn", onclick: () => removeTags(shown(), [this.tag])}, "这些都不要"),
-      el("button", {class: "btn", onclick: () => addTags(shown(), [this.tag], "general")}, "这些都补上"),
+      ...(this.tag ? [
+        el("button", {class: "btn", onclick: () => removeTags(shown(), [this.tag])}, "这些都不要"),
+        el("button", {class: "btn", onclick: () => addTags(shown(), [this.tag], "general")}, "这些都补上"),
+      ] : []),
+      ...stageVisibleTools(),
     ];
+  },
+
+  bufferAction(keys) {
+    if (!this.tag) return null;
+    const allRejected = keys.every(key => isRejected(images.get(key), this.tag));
+    return el("button", {
+      class: "ab-btn",
+      onclick: () => toggleTagOnKeys(keys),
+    }, (allRejected ? "补上 " : "不要 ") + human(this.tag));
   },
 
   panelAction(keys) {
@@ -127,10 +139,9 @@ const step = {
   },
 
   onKey(event) {
-    const keys = selectedInOrder();
-    if (event.key.toLowerCase() !== "x" || !this.tag || !keys.length) return false;
-    toggleTagOnKeys(keys);
-    if (keys.length === 1) move(1, false);
+    if (event.key.toLowerCase() !== "x" || !this.tag || !S.focus) return false;
+    toggleTagOnKeys([S.focus]);
+    move(1, false);
     return true;
   },
 

@@ -34,7 +34,7 @@ WEBP_ALPHA_FLAG = 0x10
 
 
 @contextmanager
-def _open_image_ignoring_decompression_bomb(path: Path) -> Iterator[Image.Image]:
+def open_image(path: Path) -> Iterator[Image.Image]:
     with warnings.catch_warnings():
         warnings.simplefilter("ignore", Image.DecompressionBombWarning)
         with Image.open(path) as image:
@@ -80,7 +80,7 @@ def to_rgb_or_rgba(image: Image.Image, *, allow_alpha: bool = True) -> Image.Ima
 
 
 def image_size(path: Path) -> ImageSize:
-    with _open_image_ignoring_decompression_bomb(path) as image:
+    with open_image(path) as image:
         return oriented_size(image)
 
 
@@ -93,7 +93,7 @@ def try_image_size(path: Path) -> ImageSize | None:
 
 def file_needs_exif_transpose(path: Path) -> bool:
     try:
-        with _open_image_ignoring_decompression_bomb(path) as image:
+        with open_image(path) as image:
             return needs_exif_transpose(image)
     except Exception:
         return False
@@ -122,7 +122,7 @@ def _cached_transparent_background(resolved_path: str, size: int, mtime_ns: int)
     path = Path(resolved_path)
     if not _may_have_alpha_stream(path):
         return False
-    with _open_image_ignoring_decompression_bomb(path) as image:
+    with open_image(path) as image:
         if image.mode not in ALPHA_MODES and "transparency" not in image.info:
             return False
         width, height = image.size
@@ -151,7 +151,7 @@ def near_white_pixel_mask(rgb: np.ndarray[tuple[int, int, int], np.dtype[np.uint
 @lru_cache(maxsize=8192)
 def _cached_white_border(resolved_path: str, size: int, mtime_ns: int) -> bool:
     del size, mtime_ns
-    with _open_image_ignoring_decompression_bomb(Path(resolved_path)) as image:
+    with open_image(Path(resolved_path)) as image:
         rgb_image = to_rgb_or_rgba(image, allow_alpha=False)
         rgb_image.thumbnail((WHITE_BORDER_THUMB_SIDE, WHITE_BORDER_THUMB_SIDE), Image.Resampling.BILINEAR)
         rgb = np.asarray(rgb_image, dtype=np.uint8)

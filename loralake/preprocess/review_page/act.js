@@ -1,6 +1,6 @@
 import {api, offerUndo} from "./server.js";
-import {move} from "./selector.js";
-import {applyBuckets, applyDelta, applyGroups, emit, images} from "./store.js";
+import {move, moveTo} from "./selector.js";
+import {S, applyBuckets, applyDelta, applyFinalPreview, applyGroups, emit, finalSamples, hasSpawnedCrops, images} from "./store.js";
 import {canonical, rebuildTagIndex} from "./tags.js";
 
 function quoteToken(value) {
@@ -16,45 +16,66 @@ function normalizeTagArgs(tags) {
   return [...new Set(tags.map(canonical).filter(Boolean))];
 }
 
-function finishDelta(reply, toastLabel) {
-  applyDelta(reply);
-  rebuildTagIndex();
-  emit("imagesChanged", Object.keys(reply.images ?? {}));
+function finishDelta(reply, toastLabel, {rebuildTags = true} = {}) {
+  const changedKeys = Object.keys(reply.images ?? {});
+  if (rebuildTags && changedKeys.length) {
+    applyDelta(reply, {silentImages: true});
+    rebuildTagIndex();
+    emit("imagesChanged", changedKeys);
+  } else {
+    applyDelta(reply);
+  }
   if (toastLabel && reply.actions?.canUndo) {
     offerUndo(toastLabel, () => undo());
   }
   return reply;
 }
 
-export async function runCommand(command, toastLabel = null) {
+export async function runCommand(command, toastLabel = null, options = undefined) {
   const reply = await api("/api/act", {command});
-  return finishDelta(reply, toastLabel);
+  return finishDelta(reply, toastLabel, options);
 }
 
-export async function runCommands(commands, toastLabel = null) {
+export async function runCommands(commands, toastLabel = null, options = undefined) {
   if (!commands.length) return null;
   const reply = await api("/api/act", {commands});
-  return finishDelta(reply, toastLabel);
+  return finishDelta(reply, toastLabel, options);
 }
 
 export async function excludeKeys(keys, reason = "") {
   if (!keys.length) return null;
-  const reasonPart = reason ? ` --reason ${quoteToken(reason)}` : "";
   const label = keys.length > 1 ? `已排除 ${keys.length} 张` : null;
-  return runCommand(`exclude${reasonPart} ${keysFlag(keys)}`, label);
+  if (reason === "final") {
+    const originalOnly = keys.filter(key => !finalSamples.get(key)?.isSubjectCrop && hasSpawnedCrops(key));
+    const originalSet = new Set(originalOnly);
+    const normal = keys.filter(key => !originalSet.has(key));
+    const commands = [];
+    if (originalOnly.length) commands.push(`exclude --reason original ${keysFlag(originalOnly)}`);
+    if (normal.length) commands.push(`exclude ${keysFlag(normal)}`);
+    return commands.length === 1
+      ? runCommand(commands[0], label, {rebuildTags: false})
+      : runCommands(commands, label, {rebuildTags: false});
+  }
+  const reasonPart = reason ? ` --reason ${quoteToken(reason)}` : "";
+  return runCommand(`exclude${reasonPart} ${keysFlag(keys)}`, label, {rebuildTags: false});
 }
 
 export async function keepKeys(keys) {
   if (!keys.length) return null;
   const label = keys.length > 1 ? `已保留 ${keys.length} 张` : null;
-  return runCommand(`keep ${keysFlag(keys)}`, label);
+  return runCommand(`keep ${keysFlag(keys)}`, label, {rebuildTags: false});
 }
 
 export async function toggleExclude(keys, advance, reason = "") {
   if (!keys.length) return null;
-  const shouldExclude = keys.some(key => !images.get(key).excluded);
+  const prevIdx = advance && keys.length === 1 ? S.visible.indexOf(keys[0]) : -1;
+  const isItemExcluded = key => Boolean((images.get(key) ?? finalSamples.get(key))?.excluded);
+  const shouldExclude = keys.some(key => !isItemExcluded(key));
   const reply = shouldExclude ? await excludeKeys(keys, reason) : await keepKeys(keys);
-  if (advance && keys.length === 1) move(1, false);
+  if (advance && keys.length === 1) {
+    if (S.focus) move(1, false);
+    else if (prevIdx >= 0 && S.visible.length) moveTo(Math.min(prevIdx, S.visible.length - 1), false);
+  }
   return reply;
 }
 
@@ -108,8 +129,15 @@ export async function confirmGroup(index) {
   return reply;
 }
 
+export async function computePreview() {
+  const reply = await api("/api/compute-preview", {});
+  if (reply.finalPreview) applyFinalPreview(reply.finalPreview);
+  return reply;
+}
+
 export async function configureBuckets(body, undoLabel, undoBody) {
   const reply = await api("/api/buckets", body);
   applyBuckets(reply.buckets);
+  if (reply.finalPreview) applyFinalPreview(reply.finalPreview);
   if (undoLabel && undoBody) offerUndo(undoLabel, () => configureBuckets(undoBody));
 }

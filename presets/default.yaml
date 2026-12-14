@@ -22,6 +22,8 @@ preprocess:
 
   # "off" | mask (zero loss on edge logos/watermarks) | inpaint_and_mask (LaMa inpaint + zero loss mask)
   logo_clean: "off"
+  # Crop edge logos first if area loss <= threshold (with head/person protection); 0 disables cropping
+  logo_clean_max_crop_loss: 0.15
 
   # Extract portrait/square subject crops from wide images (width/height >= min_aspect)
   subject_crop: false

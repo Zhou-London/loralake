@@ -61,6 +61,7 @@ class ManifestJson(TypedDict, total=False):
     dedup: int | bool | str | None
     add_missing_tags: bool
     logo_clean: str
+    logo_clean_max_crop_loss: float
     subject_crop: bool
     subject_crop_min_aspect: float
     subject_crop_min_size: int
@@ -97,6 +98,7 @@ def write_manifest(layout: RunLayout, dataset_dir: Path, images: int, preset: Pr
         "dedup": preset.select.dedup,
         "add_missing_tags": preset.select.add_missing_tags,
         "logo_clean": preset.select.logo_clean,
+        "logo_clean_max_crop_loss": preset.select.logo_clean_max_crop_loss,
         "subject_crop": preset.select.subject_crop,
         "subject_crop_min_aspect": preset.select.subject_crop_min_aspect,
         "subject_crop_min_size": preset.select.subject_crop_min_size,
@@ -170,6 +172,7 @@ def _recorded_select(manifest: ManifestJson, caption: dict[str, object]) -> Sele
         dedup=dedup_mode,
         add_missing_tags=manifest.get("add_missing_tags", False),
         logo_clean=_recorded_logo_clean_mode(manifest.get("logo_clean")),
+        logo_clean_max_crop_loss=manifest.get("logo_clean_max_crop_loss", defaults.logo_clean_max_crop_loss),
         subject_crop=manifest.get("subject_crop", defaults.subject_crop),
         subject_crop_min_aspect=manifest.get("subject_crop_min_aspect", defaults.subject_crop_min_aspect),
         subject_crop_min_size=manifest.get("subject_crop_min_size", defaults.subject_crop_min_size),

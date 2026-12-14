@@ -13,6 +13,7 @@ from .preprocess.state import (
     DEDUP_AUTO,
     LOGO_CLEAN_MODES,
     LOGO_CLEAN_OFF,
+    MAX_LOGO_CLEAN_CROP_LOSS,
     ActionCommands,
     DedupMode,
     LogoCleanMode,
@@ -329,6 +330,10 @@ def _parse_preprocess(values: Values) -> tuple[SelectOptions, AnimaCaptionOption
     if len(caption.quality_tags) != expected_tiers:
         raise PresetError(
             f"{PREPROCESS_SECTION}.quality_tags expects {expected_tiers} tiers (got {len(caption.quality_tags)})"
+        )
+    if not (0.0 <= select.logo_clean_max_crop_loss < MAX_LOGO_CLEAN_CROP_LOSS):
+        raise PresetError(
+            f"{PREPROCESS_SECTION}.logo_clean_max_crop_loss must be within [0, {MAX_LOGO_CLEAN_CROP_LOSS:g})"
         )
     if select.subject_crop_min_aspect <= 0:
         raise PresetError(f"{PREPROCESS_SECTION}.subject_crop_min_aspect must be > 0")

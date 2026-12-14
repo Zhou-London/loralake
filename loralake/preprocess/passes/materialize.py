@@ -10,7 +10,7 @@ from PIL import Image
 
 from ...core.dataset import RECORD_KEY_PATTERN, CropBox, Record
 from ...core.files import replaced_atomically, write_text_atomically
-from ...core.images import WEBP_METHOD, file_needs_exif_transpose, image_size, to_rgb_or_rgba
+from ...core.images import WEBP_METHOD, file_needs_exif_transpose, image_size, open_image, to_rgb_or_rgba
 from ..pipeline import DatasetState, PassRuntime, ViewSummary
 
 CAPTION_SUFFIX = ".txt"
@@ -50,7 +50,7 @@ def _save_format_for(raw: Image.Image, dst: Path) -> str:
 
 def _write_image_copy(src: Path, dst: Path, crop_box: CropBox | None = None) -> None:
     src_stat = src.stat()
-    with Image.open(src) as raw, replaced_atomically(dst) as partial:
+    with open_image(src) as raw, replaced_atomically(dst) as partial:
         save_format = _save_format_for(raw, dst)
         converted = to_rgb_or_rgba(raw, allow_alpha=save_format != "JPEG")
         if crop_box is not None:
@@ -155,7 +155,8 @@ def materialize_view(dataset_dir: Path, records: Iterable[Record], view_dir: Pat
                 summary.copied += 1
         else:
             transposed = file_needs_exif_transpose(source)
-            if not _is_up_to_date(source, image, transposed):
+            was_cropped = previous_crop_boxes.get(record.key) is not None
+            if was_cropped or not _is_up_to_date(source, image, transposed):
                 image.unlink(missing_ok=True)
                 if transposed:
                     _write_image_copy(source, image)

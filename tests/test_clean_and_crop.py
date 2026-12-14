@@ -1,5 +1,6 @@
 import json
-from collections.abc import Mapping
+from collections.abc import Iterator, Mapping
+from contextlib import contextmanager
 from dataclasses import replace
 from pathlib import Path
 
@@ -19,6 +20,7 @@ from loralake.preprocess.passes.logo_clean import (
     RAW_LOGO_MASKS_DIR,
     LogoCleanCache,
     build_logo_loss_mask,
+    plan_logo_crop,
 )
 from loralake.preprocess.passes.materialize import MASKS_DIR
 from loralake.preprocess.passes.onnx_detectors import (
@@ -38,7 +40,7 @@ from loralake.preprocess.passes.onnx_runtime import (
     onnx_session,
 )
 from loralake.preprocess.passes.subject_crop import CropCache, _crop_cache_signature, plan_subject_crops
-from loralake.preprocess.pipeline import DatasetState, PassRuntime, trace_passes
+from loralake.preprocess.pipeline import DatasetPass, DatasetState, PassRuntime, trace_passes
 from loralake.preprocess.state import (
     LOGO_CLEAN_INPAINT_AND_MASK,
     LOGO_CLEAN_MASK,
@@ -488,3 +490,216 @@ def test_onnx_session_prefers_cuda_and_unloads_on_exit(
 
     with pytest.raises(OnnxRuntimeError, match="already been closed"):
         typed.run({"x": np.zeros((1, 3, 4, 4), dtype=np.float32)})
+
+
+def test_plan_logo_crop_funnel_respects_threshold_head_and_person_protection() -> None:
+    mask = np.zeros((1000, 1000), dtype=np.uint8)
+    mask[10:50, 10:110] = 255
+
+    unconstrained = plan_logo_crop(mask, max_crop_loss=0.15)
+    assert unconstrained.crop_box == (0, 54, 1000, 1000)
+    assert not unconstrained.has_remaining_artifacts
+    assert unconstrained.area_loss == pytest.approx(0.054)
+
+    disabled = plan_logo_crop(mask, max_crop_loss=0.0)
+    assert disabled.crop_box is None
+    assert disabled.has_remaining_artifacts
+
+    head_near_top = [DetectionBox(400, 20, 560, 180, 0.95)]
+    guarded_by_head = plan_logo_crop(mask, heads=head_near_top, max_crop_loss=0.15)
+    assert guarded_by_head.crop_box == (114, 0, 1000, 1000)
+    assert not guarded_by_head.has_remaining_artifacts
+
+    head_blocking_both = [
+        DetectionBox(400, 20, 560, 180, 0.95),
+        DetectionBox(80, 400, 240, 560, 0.95),
+    ]
+    blocked_all = plan_logo_crop(mask, heads=head_blocking_both, max_crop_loss=0.15)
+    assert blocked_all.crop_box is None
+    assert blocked_all.has_remaining_artifacts
+
+    person_at_top = [DetectionBox(300, 0, 700, 400, 0.92)]
+    guarded_by_person = plan_logo_crop(mask, persons=person_at_top, max_crop_loss=0.15)
+    assert guarded_by_person.crop_box == (114, 0, 1000, 1000)
+
+    hybrid_mask = np.zeros((1000, 1000), dtype=np.uint8)
+    hybrid_mask[945:990, 350:650] = 255
+    hybrid_mask[10:220, 10:250] = 255
+    hybrid = plan_logo_crop(hybrid_mask, max_crop_loss=0.15)
+    assert hybrid.crop_box == (0, 0, 1000, 941)
+    assert hybrid.has_remaining_artifacts
+    assert hybrid.remaining_mask.shape == (941, 1000)
+    assert int(hybrid.remaining_mask[100, 100]) == 255
+    assert int(hybrid.remaining_mask[930, 500]) == 0
+
+
+def test_logo_clean_pass_crop_funnel_pure_crop_hybrid_inpaint_and_subject_crop(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from loralake.preprocess.passes import logo_clean as logo_clean_module
+
+    dataset_dir = tmp_path / "funnel"
+    dataset_dir.mkdir()
+    cache_dir = tmp_path / "models"
+
+    pure_path = dataset_dir / "danbooru_1.png"
+    hybrid_path = dataset_dir / "danbooru_2.png"
+    Image.new("RGB", (1000, 500), (40, 80, 120)).save(pure_path)
+    Image.new("RGB", (600, 600), (50, 70, 90)).save(hybrid_path)
+    with (dataset_dir / METADATA_FILE).open("w", encoding="utf-8") as metadata:
+        metadata.write(json.dumps({
+            "site": "danbooru", "id": 1, "file": "danbooru_1.png",
+            "width": 1000, "height": 500,
+            "tags": {"general": ["1girl", "logo", "outdoors"]},
+        }) + "\n")
+        metadata.write(json.dumps({
+            "site": "danbooru", "id": 2, "file": "danbooru_2.png",
+            "width": 600, "height": 600,
+            "tags": {"general": ["1girl", "watermark", "indoors"]},
+        }) + "\n")
+
+    raw_pure = np.zeros((500, 1000), dtype=np.uint8)
+    raw_pure[460:495, 700:980] = 255
+    raw_hybrid = np.zeros((600, 600), dtype=np.uint8)
+    raw_hybrid[565:595, 200:400] = 255
+    raw_hybrid[10:150, 10:160] = 255
+
+    raw_dir = dataset_dir / RAW_LOGO_MASKS_DIR
+    raw_dir.mkdir(parents=True)
+    Image.fromarray(raw_pure, mode="L").save(raw_dir / "danbooru_1.png")
+    Image.fromarray(raw_hybrid, mode="L").save(raw_dir / "danbooru_2.png")
+
+    LogoCleanCache({
+        "danbooru_1": {
+            "sig": file_signature(pure_path),
+            "has_logo": True,
+            "mask_file": "danbooru_1.png",
+            "clean_file": None,
+            "heads": [],
+            "persons": [],
+        },
+        "danbooru_2": {
+            "sig": file_signature(hybrid_path),
+            "has_logo": True,
+            "mask_file": "danbooru_2.png",
+            "clean_file": None,
+            "heads": [],
+            "persons": [],
+        },
+    }).save(dataset_dir)
+
+    wb_dir = dataset_dir / ".white_bg_masks"
+    wb_dir.mkdir(parents=True)
+    wb_mask = np.full((250, 500), 255, dtype=np.uint8)
+    wb_mask[10:100, 10:100] = 64
+    wb_mask_path = wb_dir / "danbooru_1.w025.png"
+    Image.fromarray(wb_mask, mode="L").save(wb_mask_path)
+
+    lama_calls: list[tuple[int, int]] = []
+
+    class _RecordingLamaSession(_FakeLamaDualSession):
+        def run(self, feeds: Mapping[str, npt.NDArray[np.float32]]) -> list[npt.NDArray[np.float32]]:
+            lama_calls.append((int(feeds["image"].shape[3]), int(feeds["image"].shape[2])))
+            return super().run(feeds)
+
+    @contextmanager
+    def _fake_onnx_session(path: Path) -> Iterator[_RecordingLamaSession]:
+        assert path.name == "lama-manga.onnx"
+        yield _RecordingLamaSession((1.0, 0.0, 0.0))
+
+    monkeypatch.setattr(logo_clean_module, "onnx_session", _fake_onnx_session)
+
+    records = available_records(dataset_dir)
+    CropCache({
+        "danbooru_1": {
+            "sig": _crop_cache_signature(pure_path, 300, 1, (0, 0, 1000, 456)),
+            "crops": [{
+                "box": [100, 0, 450, 456],
+                "person_count": 1,
+                "tags": {"1girl": 0.99, "smile": 0.9},
+                "aesthetic_score": None,
+            }],
+        },
+    }).save(dataset_dir)
+
+    select_opts = SelectOptions(
+        dedup=False,
+        logo_clean=LOGO_CLEAN_INPAINT_AND_MASK,
+        logo_clean_max_crop_loss=0.15,
+        subject_crop=True,
+        subject_crop_min_aspect=1.5,
+        subject_crop_min_size=300,
+        subject_crop_max_per_image=1,
+        subject_crop_keep_original=True,
+    )
+    view_dir = tmp_path / "view"
+    initial = replace(
+        DatasetState.from_records(dataset_dir, records, Curation(), select_opts),
+        mask_paths={"danbooru_1": wb_mask_path},
+    )
+    passes: tuple[DatasetPass, ...] = (
+        LogoCleanPass(mode=LOGO_CLEAN_INPAINT_AND_MASK, max_crop_loss=0.15),
+        SubjectCropPass(min_aspect=1.5, min_size=300, max_per_image=1, keep_original=True),
+        *anima_compile_passes(AnimaCaptionOptions(), view_dir=view_dir),
+    )
+    final, traces = trace_passes(initial, passes, PassRuntime(cache_dir=cache_dir, compute_missing=True))
+
+    assert len(lama_calls) == 1
+    assert "danbooru_1" not in final.cleaned_image_paths
+    assert "danbooru_1" not in final.logo_mask_paths
+    assert "danbooru_2" in final.cleaned_image_paths
+    assert "danbooru_2" in final.logo_mask_paths
+
+    by_key = {record.key: record for record in final.kept_records}
+    assert by_key["danbooru_1"].crop_box == (0, 0, 1000, 456)
+    assert by_key["danbooru_1"].is_crop is False
+    assert record_aspect_ratio(dataset_dir, by_key["danbooru_1"]) == pytest.approx(1000 / 456)
+    assert "logo" not in by_key["danbooru_1"].all_tags
+
+    assert by_key["danbooru_1_c0"].is_crop is True
+    assert by_key["danbooru_1_c0"].crop_box == (100, 0, 450, 456)
+
+    assert by_key["danbooru_2"].crop_box == (0, 0, 600, 561)
+    assert "watermark" not in by_key["danbooru_2"].all_tags
+
+    with Image.open(view_dir / "danbooru_1.png") as pure_out:
+        assert pure_out.size == (1000, 456)
+    with Image.open(view_dir / MASKS_DIR / "danbooru_1.png") as pure_wb_out:
+        assert pure_wb_out.size == (500, 228)
+        assert int(np.asarray(pure_wb_out, dtype=np.uint8)[50, 50]) == 64
+
+    with Image.open(view_dir / "danbooru_1_c0.png") as child_out:
+        assert child_out.size == (350, 456)
+
+    with Image.open(view_dir / "danbooru_2.webp") as hybrid_out:
+        assert hybrid_out.size == (600, 561)
+        hybrid_pixels = np.asarray(hybrid_out, dtype=np.uint8)
+        assert int(hybrid_pixels[80, 80, 0]) > 200
+        assert int(hybrid_pixels[400, 400, 0]) < 80
+    with Image.open(view_dir / MASKS_DIR / "danbooru_2.png") as hybrid_mask_out:
+        assert hybrid_mask_out.size == (600, 561)
+        assert int(np.asarray(hybrid_mask_out, dtype=np.uint8)[80, 80]) == 0
+        assert int(np.asarray(hybrid_mask_out, dtype=np.uint8)[400, 400]) == 255
+
+    pure_trace = _format_pass_trace_for_key(traces[0], "danbooru_1")
+    assert pure_trace is not None and "logo_cropped(1000x456)" in pure_trace and "logo_inpainted" not in pure_trace
+    hybrid_trace = _format_pass_trace_for_key(traces[0], "danbooru_2")
+    assert hybrid_trace is not None and "logo_cropped(600x561)" in hybrid_trace and "logo_inpainted" in hybrid_trace
+
+    uncropped_state = DatasetState.from_records(
+        dataset_dir,
+        records,
+        Curation(),
+        SelectOptions(dedup=False, logo_clean=LOGO_CLEAN_MASK, logo_clean_max_crop_loss=0.0),
+    )
+    uncropped_final, _ = trace_passes(
+        uncropped_state,
+        (
+            LogoCleanPass(mode=LOGO_CLEAN_MASK, max_crop_loss=0.0),
+            *anima_compile_passes(AnimaCaptionOptions(), view_dir=view_dir),
+        ),
+    )
+    assert uncropped_final.records[0].crop_box is None
+    with Image.open(view_dir / "danbooru_1.png") as full_out:
+        assert full_out.size == (1000, 500)

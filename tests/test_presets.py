@@ -193,6 +193,7 @@ def test_default_preset_loads_and_passes_settings_checks() -> None:
     assert tiers[0] in default_preset.train.sample_positive
     assert default_preset.select.dedup is True
     assert default_preset.select.logo_clean == "off"
+    assert default_preset.select.logo_clean_max_crop_loss == 0.15
     assert default_preset.select.subject_crop is False
     assert default_preset.caption.shuffle_characters is False
     assert default_preset.train.dataset.num_repeats == "auto"
@@ -205,6 +206,7 @@ def test_new_preprocess_options_coerce_and_validate(tmp_path: Path) -> None:
 preprocess:
   dedup: auto
   logo_clean: inpaint_and_mask
+  logo_clean_max_crop_loss: 0.2
   subject_crop: true
   subject_crop_min_aspect: 1.6
   subject_crop_min_size: 768
@@ -214,6 +216,7 @@ preprocess:
 """)
     assert preset.select.dedup == "auto"
     assert preset.select.logo_clean == "inpaint_and_mask"
+    assert preset.select.logo_clean_max_crop_loss == 0.2
     assert preset.select.subject_crop is True
     assert preset.select.subject_crop_min_aspect == 1.6
     assert preset.select.subject_crop_min_size == 768
@@ -227,6 +230,8 @@ preprocess:
     for bad_yaml, pattern in (
         ("preprocess:\n  dedup: maybe\n", r"expected bool or 'auto'"),
         ("preprocess:\n  logo_clean: erase\n", r"expected one of: off, mask, inpaint_and_mask"),
+        ("preprocess:\n  logo_clean_max_crop_loss: -0.1\n", r"logo_clean_max_crop_loss must be within"),
+        ("preprocess:\n  logo_clean_max_crop_loss: 0.5\n", r"logo_clean_max_crop_loss must be within"),
         ("preprocess:\n  subject_crop_min_aspect: 0\n", r"subject_crop_min_aspect must be > 0"),
         ("preprocess:\n  subject_crop_min_size: 32\n", r"subject_crop_min_size must be >= 64"),
         ("preprocess:\n  subject_crop_max_per_image: 0\n", r"subject_crop_max_per_image must be >= 1"),

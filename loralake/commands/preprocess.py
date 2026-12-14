@@ -160,6 +160,13 @@ def _format_pass_trace_for_key(trace: PassTrace, key: str) -> str | None:
     parts: list[str] = []
     if before_record is None and after_record is not None and after_record.is_crop:
         parts.append(f"cropped({after_record.width}x{after_record.height})")
+    elif (
+        before_record is not None
+        and after_record is not None
+        and after_record.crop_box != before_record.crop_box
+        and after_record.crop_box is not None
+    ):
+        parts.append(f"logo_cropped({after_record.width}x{after_record.height})")
     if removed:
         parts.append("-" + ", -".join(removed))
     if added:

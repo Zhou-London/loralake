@@ -5,7 +5,7 @@ from dataclasses import dataclass, replace
 from enum import Enum
 from pathlib import Path
 
-from ...core.dataset import TAG_CATEGORIES, Record
+from ...core.dataset import TAG_CATEGORIES, Record, is_crop_key
 from ...core.errors import LoralakeError
 from ...core.images import try_image_size
 from ..pipeline import ActionOutcome, DatasetState, ExclusionReason, PassRuntime
@@ -591,6 +591,7 @@ def _summarize_outcome(command: ActionCommand, matched: int, changed: int) -> st
 class ActionPass:
     command: ActionCommand
     source: str = "preset"
+    crops_only: bool = False
 
     @property
     def name(self) -> str:
@@ -617,7 +618,7 @@ class ActionPass:
         updated_records: list[Record] = []
 
         for record in state.records:
-            if not matches_selector(record, state, command.selector):
+            if (self.crops_only and not record.is_crop) or not matches_selector(record, state, command.selector):
                 updated_records.append(record)
                 continue
             key = record.key
@@ -755,9 +756,17 @@ class ActionPass:
             for key, by_cat in added_by_key.items()
             if by_cat
         }
+        updated_dedup = state.dedup
+        if updated_dedup is not None:
+            by_key = {record.key: record for record in updated_records}
+            updated_dedup = replace(
+                updated_dedup,
+                records=[by_key[record.key] for record in updated_dedup.records if record.key in by_key],
+            )
         return replace(
             state,
             records=tuple(updated_records),
+            dedup=updated_dedup,
             excluded_reasons=excluded_reasons,
             removed_tags_by_key=frozen_removed,
             added_tags_by_key=frozen_added,
@@ -769,6 +778,36 @@ class ActionPass:
             mask_paths=mask_paths,
             action_outcomes=(*state.action_outcomes, outcome),
         )
+
+
+@dataclass(frozen=True)
+class CropActionsPass:
+    name: str = "crop_actions"
+
+    def run(self, state: DatasetState, runtime: PassRuntime = PassRuntime()) -> DatasetState:
+        if not any(record.is_crop for record in state.records):
+            return state
+        outcomes = list(state.action_outcomes)
+        current = state
+        changed_any = False
+        for index, outcome in enumerate(state.action_outcomes):
+            command = parse_action(outcome.command)
+            if not any(is_crop_key(key) for key in command.selector.keys):
+                continue
+            next_state = ActionPass(command=command, source=outcome.source, crops_only=True).run(current, runtime)
+            crop_outcome = next_state.action_outcomes[-1]
+            merged_matched = outcome.matched_keys | crop_outcome.matched_keys
+            merged_changed = outcome.changed_keys | crop_outcome.changed_keys
+            outcomes[index] = ActionOutcome(
+                command=outcome.command,
+                source=outcome.source,
+                matched_keys=merged_matched,
+                changed_keys=merged_changed,
+                summary=_summarize_outcome(command, len(merged_matched), len(merged_changed)),
+            )
+            current = replace(next_state, action_outcomes=tuple(outcomes))
+            changed_any = True
+        return current if changed_any else state
 
 
 def action_passes_for(commands: Sequence[str], *, source: str = "preset") -> tuple[ActionPass, ...]:

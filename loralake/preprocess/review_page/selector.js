@@ -1,83 +1,129 @@
-import {S, emit, images} from "./store.js";
+import {S, emit, finalSamples, images, persistStaged} from "./store.js";
 import {paintTile, tileOf} from "./tiles.js";
 
-export function setSelection(keys, focus) {
-  const before = new Set([...S.selected, S.focus]);
-  S.selected = new Set(keys);
-  S.focus = focus ?? keys[keys.length - 1] ?? null;
-  for (const key of new Set([...before, ...S.selected])) if (key) paintTile(key);
-  if (S.focus) tileOf(S.focus)?.scrollIntoView({block: "nearest"});
-  S.expandTags = false;
-  emit("selectionChanged");
-}
-
-export function keepSelectionWithin(visible) {
-  S.visible = visible;
-  const shown = new Set(visible);
-  S.selected = new Set([...S.selected].filter(key => shown.has(key)));
-  if (S.focus && !shown.has(S.focus)) S.focus = null;
-  if (S.anchor && !shown.has(S.anchor)) S.anchor = null;
-  for (const key of S.selected) paintTile(key);
-  if (S.focus) paintTile(S.focus);
-  emit("selectionChanged");
-}
+const isKnownKey = key => Boolean(key && (images.has(key) || finalSamples.has(key)));
 
 function between(anchor, key) {
   const [first, last] = [S.visible.indexOf(anchor), S.visible.indexOf(key)].sort((a, b) => a - b);
   return S.visible.slice(first, last + 1);
 }
 
-export function clickSelect(key, event) {
-  const adding = event.ctrlKey || event.metaKey;
-  if (event.shiftKey && S.anchor && S.visible.includes(S.anchor)) {
-    const range = between(S.anchor, key);
-    setSelection(adding ? [...new Set([...S.selected, ...range])] : range, key);
-  } else if (adding) {
-    const next = new Set(S.selected);
-    if (next.has(key)) next.delete(key); else next.add(key);
-    S.anchor = key;
-    setSelection([...next], next.has(key) ? key : [...next].pop());
+export function setFocus(key, {anchor = true} = {}) {
+  const prev = S.focus;
+  S.focus = isKnownKey(key) ? key : null;
+  if (anchor) S.anchor = S.focus;
+  S.panelMode = "focus";
+  S.expandTags = false;
+  if (prev && prev !== S.focus) paintTile(prev);
+  if (S.focus) {
+    paintTile(S.focus);
+    tileOf(S.focus)?.scrollIntoView({block: "nearest"});
+  }
+  emit("focusChanged");
+}
+
+export function clearFocus() {
+  setFocus(null);
+}
+
+export function syncVisible(visible) {
+  S.visible = visible;
+  const shown = new Set(visible);
+  if (S.focus && !shown.has(S.focus)) S.focus = null;
+  if (S.anchor && !shown.has(S.anchor)) S.anchor = null;
+  for (const key of visible) {
+    if (S.staged.has(key)) paintTile(key);
+  }
+  if (S.focus) paintTile(S.focus);
+  emit("visibleChanged");
+  emit("focusChanged");
+}
+
+export function stageKeys(keys) {
+  const added = [];
+  for (const key of keys) {
+    if (!isKnownKey(key) || S.staged.has(key)) continue;
+    S.staged.add(key);
+    added.push(key);
+  }
+  if (!added.length) return 0;
+  persistStaged();
+  for (const key of added) paintTile(key);
+  emit("stagedChanged", added);
+  return added.length;
+}
+
+export function unstageKeys(keys) {
+  const removed = [];
+  for (const key of keys) {
+    if (!S.staged.delete(key)) continue;
+    removed.push(key);
+  }
+  if (!removed.length) return 0;
+  persistStaged();
+  for (const key of removed) paintTile(key);
+  emit("stagedChanged", removed);
+  return removed.length;
+}
+
+export function toggleStage(key, {shift = false} = {}) {
+  if (!isKnownKey(key)) return;
+  if (shift && S.anchor && S.visible.includes(S.anchor) && S.visible.includes(key)) {
+    stageKeys(between(S.anchor, key));
+    setFocus(key, {anchor: false});
+    return;
+  }
+  if (S.staged.has(key)) unstageKeys([key]);
+  else stageKeys([key]);
+  setFocus(key);
+}
+
+export function clearStaged() {
+  if (!S.staged.size) return [];
+  const previous = [...S.staged];
+  S.staged.clear();
+  if (S.panelMode === "staged") S.panelMode = "focus";
+  persistStaged();
+  for (const key of previous) paintTile(key);
+  emit("stagedChanged", previous);
+  return previous;
+}
+
+export function stageVisible() {
+  return stageKeys(S.visible);
+}
+
+export function unstageVisible() {
+  return unstageKeys(S.visible);
+}
+
+export function stageMatching(predicate) {
+  return stageKeys(S.visible.filter(key => predicate(images.get(key))));
+}
+
+export function clickTile(key, event) {
+  if (event.shiftKey && S.anchor && S.visible.includes(S.anchor) && S.visible.includes(key)) {
+    stageKeys(between(S.anchor, key));
+    setFocus(key, {anchor: false});
+  } else if (event.ctrlKey || event.metaKey) {
+    toggleStage(key);
   } else {
-    S.anchor = key;
-    setSelection([key], key);
+    setFocus(key);
   }
 }
 
 export function moveTo(index, extend) {
   if (!S.visible.length) return;
   const key = S.visible[Math.max(0, Math.min(S.visible.length - 1, index))];
-  if (extend && S.anchor) {
-    setSelection(between(S.anchor, key), key);
+  if (extend && S.anchor && S.visible.includes(S.anchor)) {
+    stageKeys(between(S.anchor, key));
+    setFocus(key, {anchor: false});
   } else {
-    S.anchor = key;
-    setSelection([key], key);
+    setFocus(key);
   }
 }
 
 export function move(delta, extend) {
   const current = S.focus ? S.visible.indexOf(S.focus) : -1;
   moveTo(current < 0 ? 0 : current + delta, extend);
-}
-
-export function selectAll() {
-  if (!S.visible.length) return;
-  S.anchor = S.visible[0];
-  setSelection([...S.visible], S.focus && S.visible.includes(S.focus) ? S.focus : S.visible[0]);
-}
-
-export function invertSelection() {
-  const next = S.visible.filter(key => !S.selected.has(key));
-  S.anchor = next[0] ?? null;
-  setSelection(next, next[0] ?? null);
-}
-
-export function clearSelection() {
-  S.anchor = null;
-  setSelection([], null);
-}
-
-export function selectMatching(predicate) {
-  const matched = S.visible.filter(key => predicate(images.get(key)));
-  S.anchor = matched[0] ?? null;
-  setSelection(matched, matched[0] ?? null);
 }

@@ -3,10 +3,11 @@ import "./action_bar.js";
 import {openDrawerWithDraft, renderActionsHeader, toggleDrawer} from "./actions_drawer.js";
 import {$, el} from "./dom.js";
 import "./panel.js";
-import {clearSelection, clickSelect, keepSelectionWithin, move, moveTo, selectAll, setSelection} from "./selector.js";
-import {DATA, S, emit, on, selectedInOrder} from "./store.js";
+import {clearFocus, clickTile, move, moveTo, setFocus, stageVisible, syncVisible, toggleStage} from "./selector.js";
+import {DATA, S, emit, on} from "./store.js";
 import buckets from "./steps/buckets.js";
 import dedup from "./steps/dedup.js";
+import finalPreview from "./steps/final_preview.js";
 import allImages from "./steps/images.js";
 import tagger from "./steps/tagger.js";
 import whiteBg from "./steps/white_bg.js";
@@ -15,7 +16,7 @@ import {queryToActionDraft, rebuildTagIndex} from "./tags.js";
 import {forgetTiles} from "./tiles.js";
 import {closeViewer, openViewer, toggleViewer, viewerIsOpen} from "./viewer.js";
 
-const STEPS_IN_PIPELINE_ORDER = [dedup, tagger, whiteBg, allImages, buckets];
+const STEPS_IN_PIPELINE_ORDER = [dedup, tagger, whiteBg, allImages, buckets, finalPreview];
 const REMEMBERED_STEP = "llkStep:" + DATA.dataset;
 const REMEMBERED_SIZE = "llkCell";
 const SEARCH_DELAY_MILLISECONDS = 180;
@@ -55,13 +56,13 @@ function renderToolbar() {
 function renderMain() {
   main.className = "";
   forgetTiles(image => S.step.decorate?.(image) ?? {});
-  keepSelectionWithin(S.step.render(main));
+  syncVisible(S.step.render(main));
 }
 
 function refresh() {
   renderSteps();
-  renderToolbar();
   renderMain();
+  renderToolbar();
   renderActionsHeader();
 }
 
@@ -72,9 +73,12 @@ function show(step, destination = {}) {
   if (destination.query !== undefined || destination.tag !== undefined) {
     search.value = S.query = destination.query ?? "";
     step.filter = destination.filter ?? "all";
+  } else if (destination.filter !== undefined) {
+    step.filter = destination.filter;
   }
   refresh();
-  (main.querySelector(".content") ?? main).scrollTop = 0;
+  if (destination.focus) setFocus(destination.focus);
+  else (main.querySelector(".content") ?? main).scrollTop = 0;
 }
 
 function columns() {
@@ -87,27 +91,33 @@ function moveVertically(direction, extend) {
   moveTo(S.step.indexAfterMovingVertically?.(direction) ?? (current < 0 ? 0 : current + direction * columns()), extend);
 }
 
+const excludeReasonOfStep = () => S.step?.excludeReason ?? (S.step?.dropsAsDuplicates ? "duplicate" : "");
+
 main.addEventListener("click", event => {
   const clicked = event.target.closest(".tile");
   if (!clicked) {
-    if (event.target === main || event.target.matches(".grid, .content")) clearSelection();
+    if (event.target === main || event.target.matches(".grid, .content")) clearFocus();
     return;
   }
   const key = clicked.dataset.key;
+  if (event.target.closest(".stage-btn")) {
+    toggleStage(key, {shift: event.shiftKey});
+    return;
+  }
   if (event.target.closest(".x")) {
-    const keys = S.selected.has(key) ? selectedInOrder() : [key];
+    const keys = [key];
     if (!S.step.onCornerButton?.(keys)) {
-      toggleExclude(keys, false, S.step.dropsAsDuplicates ? "duplicate" : "");
+      toggleExclude(keys, false, excludeReasonOfStep());
     }
     return;
   }
-  clickSelect(key, event);
+  clickTile(key, event);
 });
 
 main.addEventListener("dblclick", event => {
   const clicked = event.target.closest(".tile");
-  if (!clicked || event.target.closest(".x")) return;
-  setSelection([clicked.dataset.key], clicked.dataset.key);
+  if (!clicked || event.target.closest(".x, .stage-btn")) return;
+  setFocus(clicked.dataset.key);
   openViewer();
 });
 
@@ -162,17 +172,25 @@ document.addEventListener("keydown", event => {
     if (DATA.actions?.canRedo) redo();
   } else if (mod && key.toLowerCase() === "a") {
     event.preventDefault();
-    selectAll();
+    stageVisible();
   } else if (key === "Escape") {
     if (viewerIsOpen()) closeViewer();
     else if (S.drawerOpen) toggleDrawer();
-    else clearSelection();
+    else clearFocus();
   } else if (key === "/") {
     event.preventDefault();
     search.focus();
     search.select();
   } else if (mod || event.altKey) {
     return;
+  } else if (key.toLowerCase() === "s" && S.focus) {
+    event.preventDefault();
+    toggleStage(S.focus);
+  } else if (key.toLowerCase() === "o" && S.step === finalPreview) {
+    event.preventDefault();
+    S.compareOriginal = !S.compareOriginal;
+    emit("compareToggled");
+    renderToolbar();
   } else if (key.toLowerCase() === "m") {
     event.preventDefault();
     S.showMasks = !S.showMasks;
@@ -187,16 +205,16 @@ document.addEventListener("keydown", event => {
     moveVertically(vertical, event.shiftKey);
   } else if (S.step.onKey?.(event)) {
     event.preventDefault();
-  } else if (DATA.qualityChoices?.length && S.selected.size && /^[1-9]$/.test(key)
+  } else if (DATA.qualityChoices?.length && S.focus && /^[1-9]$/.test(key)
              && Number(key) <= DATA.qualityChoices.length) {
     event.preventDefault();
-    setQuality(selectedInOrder(), DATA.qualityChoices[Number(key) - 1].tier);
-  } else if (DATA.qualityChoices?.length && S.selected.size && key === "0") {
+    setQuality([S.focus], DATA.qualityChoices[Number(key) - 1].tier);
+  } else if (DATA.qualityChoices?.length && S.focus && key === "0") {
     event.preventDefault();
-    setQuality(selectedInOrder(), "auto");
-  } else if (["d", "D", "Delete", "Backspace"].includes(key) && S.selected.size) {
+    setQuality([S.focus], "auto");
+  } else if (["d", "D", "Delete", "Backspace"].includes(key) && S.focus) {
     event.preventDefault();
-    toggleExclude(selectedInOrder(), true, S.step.dropsAsDuplicates ? "duplicate" : "");
+    toggleExclude([S.focus], true, excludeReasonOfStep());
   } else if (key === " " || key === "Enter") {
     event.preventDefault();
     toggleViewer();
@@ -204,6 +222,9 @@ document.addEventListener("keydown", event => {
 });
 
 on("viewChanged", refresh);
+on("stagedChanged", renderToolbar);
+on("masksToggled", renderToolbar);
+on("compareToggled", renderToolbar);
 on("imagesChanged", keys => {
   renderSteps();
   renderToolbar();
@@ -211,6 +232,17 @@ on("imagesChanged", keys => {
 });
 on("bucketsChanged", () => {
   if (S.step !== buckets) return renderSteps();
+  const scrolledTo = main.scrollTop;
+  refresh();
+  main.scrollTop = scrolledTo;
+});
+on("finalPreviewChanged", () => {
+  if (S.step !== finalPreview) return renderSteps();
+  if (finalPreview.syncGrid(main)) {
+    renderSteps();
+    renderToolbar();
+    return;
+  }
   const scrolledTo = main.scrollTop;
   refresh();
   main.scrollTop = scrolledTo;

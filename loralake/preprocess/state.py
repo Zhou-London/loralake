@@ -29,6 +29,8 @@ LOGO_CLEAN_MODES: tuple[LogoCleanMode, ...] = (
     LOGO_CLEAN_MASK,
     LOGO_CLEAN_INPAINT_AND_MASK,
 )
+DEFAULT_LOGO_CLEAN_MAX_CROP_LOSS = 0.15
+MAX_LOGO_CLEAN_CROP_LOSS = 0.5
 
 
 class BucketOptionsJson(TypedDict, total=False):
@@ -99,6 +101,7 @@ class SelectOptions:
     dedup: DedupMode = True
     add_missing_tags: bool = True
     logo_clean: LogoCleanMode = LOGO_CLEAN_OFF
+    logo_clean_max_crop_loss: float = DEFAULT_LOGO_CLEAN_MAX_CROP_LOSS
     subject_crop: bool = False
     subject_crop_min_aspect: float = 1.5
     subject_crop_min_size: int = 768

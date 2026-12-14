@@ -3,7 +3,7 @@ from dataclasses import dataclass, replace
 from pathlib import Path
 
 from ...core.dataset import CropBox, Record
-from ..passes.action import action_passes_for, migrate_legacy_curation
+from ..passes.action import CropActionsPass, action_passes_for, migrate_legacy_curation
 from ..passes.aesthetic import (
     DEFAULT_QUALITY_TAGS,
     QUALITY_THRESHOLDS,
@@ -177,10 +177,10 @@ def anima_action_passes(
     )
 
 
-def _post_dedup_passes(options: SelectOptions) -> list[DatasetPass]:
+def anima_post_dedup_passes(options: SelectOptions) -> tuple[DatasetPass, ...]:
     passes: list[DatasetPass] = []
     if options.logo_clean != LOGO_CLEAN_OFF:
-        passes.append(LogoCleanPass(mode=options.logo_clean))
+        passes.append(LogoCleanPass(mode=options.logo_clean, max_crop_loss=options.logo_clean_max_crop_loss))
     if options.subject_crop:
         passes.append(SubjectCropPass(
             min_aspect=options.subject_crop_min_aspect,
@@ -188,7 +188,8 @@ def _post_dedup_passes(options: SelectOptions) -> list[DatasetPass]:
             max_per_image=options.subject_crop_max_per_image,
             keep_original=options.subject_crop_keep_original,
         ))
-    return passes
+        passes.append(CropActionsPass())
+    return tuple(passes)
 
 
 def anima_curation_passes(
@@ -216,7 +217,7 @@ def anima_curation_passes(
     ]
     if options.dedup:
         passes.append(DedupPass(mode=options.dedup, related=related))
-    passes.extend(_post_dedup_passes(options))
+    passes.extend(anima_post_dedup_passes(options))
     return tuple(passes)
 
 
@@ -387,7 +388,7 @@ def materialize_anima_view(dataset_dir: Path, records: Iterable[Record], view_di
         ),
         *anima_action_passes(active_select.actions, curation.actions),
     ]
-    passes.extend(_post_dedup_passes(active_select))
+    passes.extend(anima_post_dedup_passes(active_select))
     passes.extend(anima_compile_passes(options, view_dir=view_dir, masks_dir_name=masks_dir_name))
     final = run_passes(initial, passes, PassRuntime(white_bg_loss_weight=white_bg_loss_weight))
     assert final.view_summary is not None

@@ -11,6 +11,7 @@ from .fingerprint import KeyPair
 from .state import Curation, SelectOptions
 
 type Confidences = dict[str, float]
+ORIGINAL_EXCLUDE_DETAIL = "original"
 
 
 @dataclass(frozen=True)
@@ -187,6 +188,21 @@ class DatasetState:
     def kept_records(self) -> tuple[Record, ...]:
         excluded = self.excluded_keys
         return tuple(record for record in self.active_records if record.key not in excluded)
+
+    def is_excluded_original_only(self, key: str) -> bool:
+        reasons = self.excluded_reasons.get(key)
+        return bool(reasons) and reasons is not None and all(
+            reason.detail == ORIGINAL_EXCLUDE_DETAIL for reason in reasons
+        )
+
+    @property
+    def crop_parent_records(self) -> tuple[Record, ...]:
+        excluded = self.excluded_keys
+        return tuple(
+            record
+            for record in self.active_records
+            if not record.is_crop and (record.key not in excluded or self.is_excluded_original_only(record.key))
+        )
 
     def source_image_path(self, record: Record) -> Path:
         lookup_key = record.parent_key or record.key

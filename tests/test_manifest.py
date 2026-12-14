@@ -170,6 +170,7 @@ def test_manifest_round_trips_auto_dedup_logo_clean_subject_crop_and_shuffle_cha
             Preset().select,
             dedup="auto",
             logo_clean="inpaint_and_mask",
+            logo_clean_max_crop_loss=0.22,
             subject_crop=True,
             subject_crop_min_aspect=1.6,
             subject_crop_min_size=800,
@@ -185,6 +186,7 @@ def test_manifest_round_trips_auto_dedup_logo_clean_subject_crop_and_shuffle_cha
     manifest = json.loads(layout.manifest.read_text(encoding="utf-8"))
     for key in (
         "logo_clean",
+        "logo_clean_max_crop_loss",
         "subject_crop",
         "subject_crop_min_aspect",
         "subject_crop_min_size",
@@ -196,6 +198,7 @@ def test_manifest_round_trips_auto_dedup_logo_clean_subject_crop_and_shuffle_cha
     layout.manifest.write_text(json.dumps(manifest), encoding="utf-8")
     legacy = read_manifest(layout).preset
     assert legacy.select.logo_clean == "off"
+    assert legacy.select.logo_clean_max_crop_loss == 0.15
     assert legacy.select.subject_crop is False
     assert legacy.caption.shuffle_characters is False
 

@@ -1,6 +1,6 @@
 import {setWhiteBg} from "../act.js";
+import {stageVisibleTools} from "../action_bar.js";
 import {el, emptyView} from "../dom.js";
-import {clearSelection, invertSelection, selectAll} from "../selector.js";
 import {DATA, S, emit, images, isKept} from "../store.js";
 import {matches, parseQuery} from "../tags.js";
 import {tile} from "../tiles.js";
@@ -59,9 +59,7 @@ const step = {
           emit("viewChanged");
         },
       }, S.showMasks ? "Mask 叠加：开" : "Mask 叠加：关", el("kbd", {}, "M")),
-      el("button", {class: "btn", onclick: selectAll}, "全选"),
-      el("button", {class: "btn", onclick: invertSelection}, "反选"),
-      S.selected.size ? el("button", {class: "btn", onclick: clearSelection}, "清空") : null,
+      ...stageVisibleTools(),
     ];
   },
 

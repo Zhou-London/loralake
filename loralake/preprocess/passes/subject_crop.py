@@ -13,7 +13,7 @@ from PIL import Image
 from ...core.dataset import CropBox, Record, TagsByCategory
 from ...core.errors import LoralakeError
 from ...core.files import replaced_atomically, write_text_atomically
-from ...core.images import WEBP_METHOD, to_rgb_or_rgba
+from ...core.images import WEBP_METHOD, open_image, to_rgb_or_rgba
 from ...core.jsonio import parse_json
 from ...core.net import Progress, RemoteFile, RequestError
 from ..fingerprint import file_signature, open_on_white
@@ -46,6 +46,7 @@ from .tagger import (
     LOWEST_CONFIDENCE_KEPT,
     MIN_CONFIDENCE,
     NEVER_SUGGESTED_TAGS,
+    PREDICTION_FILE,
     TAG_LIST_FILE,
     WEIGHTS_FILE as TAGGER_WEIGHTS_FILE,
     TagPredictions,
@@ -251,8 +252,34 @@ def plan_subject_crops(
     return planned
 
 
-def _crop_cache_signature(source_path: Path, min_size: int, max_crops: int) -> str:
-    return f"{file_signature(source_path)}:{min_size}:{max_crops}"
+def _crop_cache_signature(
+    source_path: Path,
+    min_size: int,
+    max_crops: int,
+    parent_crop_box: CropBox | None = None,
+) -> str:
+    base = f"{file_signature(source_path)}:{min_size}:{max_crops}"
+    if parent_crop_box is None:
+        return base
+    x1, y1, x2, y2 = parent_crop_box
+    return f"{base}:{x1},{y1},{x2},{y2}"
+
+
+_CROP_CACHE_MEM: dict[str, tuple[str, dict[str, CropCacheEntry]]] = {}
+_TAGGER_CURRENT_NAMES_MEM: dict[str, tuple[str, dict[str, str | None]]] = {}
+
+
+def _cached_tag_current_names(dataset_dir: Path) -> Mapping[str, str | None]:
+    path = dataset_dir / PREDICTION_FILE
+    if not path.is_file():
+        return {}
+    key = str(path.resolve())
+    sig = file_signature(path)
+    if (cached := _TAGGER_CURRENT_NAMES_MEM.get(key)) is not None and cached[0] == sig:
+        return cached[1]
+    names = TagPredictions.load(dataset_dir).current_name_of
+    _TAGGER_CURRENT_NAMES_MEM[key] = (sig, names)
+    return names
 
 
 @dataclass
@@ -261,24 +288,40 @@ class CropCache:
 
     @classmethod
     def load(cls, dataset_dir: Path) -> Self:
+        path = dataset_dir / CACHE_FILE
         try:
-            saved = parse_json((dataset_dir / CACHE_FILE).read_text(encoding="utf-8"), CropCacheJson)
+            key = str(path.resolve())
+            sig = file_signature(path)
+            if (cached := _CROP_CACHE_MEM.get(key)) is not None and cached[0] == sig:
+                return cls(dict(cached[1]))
+            saved = parse_json(path.read_text(encoding="utf-8"), CropCacheJson)
             if saved["version"] == CACHE_VERSION:
-                return cls(saved["images"])
+                _CROP_CACHE_MEM[key] = (sig, saved["images"])
+                return cls(dict(saved["images"]))
         except (OSError, ValueError, KeyError, TypeError):
             pass
         return cls()
 
     def save(self, dataset_dir: Path) -> None:
+        path = dataset_dir / CACHE_FILE
         saved: CropCacheJson = {"version": CACHE_VERSION, "images": self.of_image}
         write_text_atomically(
-            dataset_dir / CACHE_FILE,
+            path,
             json.dumps(saved, ensure_ascii=False, separators=(",", ":")),
         )
+        _CROP_CACHE_MEM[str(path.resolve())] = (file_signature(path), dict(self.of_image))
 
-    def of(self, key: str, source_path: Path, *, min_size: int, max_crops: int) -> list[CachedCropItem] | None:
+    def of(
+        self,
+        key: str,
+        source_path: Path,
+        *,
+        min_size: int,
+        max_crops: int,
+        parent_crop_box: CropBox | None = None,
+    ) -> list[CachedCropItem] | None:
         entry = self.of_image.get(key)
-        expected = _crop_cache_signature(source_path, min_size, max_crops)
+        expected = _crop_cache_signature(source_path, min_size, max_crops, parent_crop_box)
         return entry["crops"] if entry and entry["sig"] == expected else None
 
 
@@ -306,26 +349,30 @@ def _compute_crop_entries(
     pending = [
         (record, src)
         for record, src in targets
-        if cache.of(record.key, src, min_size=min_size, max_crops=max_crops) is None
+        if cache.of(
+            record.key, src, min_size=min_size, max_crops=max_crops, parent_crop_box=record.crop_box,
+        ) is None
     ]
     if not pending:
         return
 
-    planned_by_key: dict[str, tuple[Path, str, list[PlannedCrop]]] = {}
+    planned_by_key: dict[str, tuple[Path, CropBox | None, str, list[PlannedCrop]]] = {}
     done = 0
     with (
         onnx_session(anime_head_model_path(cache_dir)) as head_session,
         onnx_session(anime_person_model_path(cache_dir)) as person_session,
     ):
         for record, src in pending:
-            sig = _crop_cache_signature(src, min_size, max_crops)
+            sig = _crop_cache_signature(src, min_size, max_crops, record.crop_box)
             image = open_on_white(src)
+            if record.crop_box is not None:
+                image = image.crop(record.crop_box)
             heads = detect_yolo_boxes(head_session, image, conf_threshold=ANIME_HEAD_DEFAULT_THRESHOLD)
             persons = detect_yolo_boxes(person_session, image, conf_threshold=ANIME_PERSON_DEFAULT_THRESHOLD)
             planned = plan_subject_crops(
                 image.width, image.height, persons, heads, min_size=min_size, max_crops=max_crops,
             )
-            planned_by_key[record.key] = (src, sig, planned)
+            planned_by_key[record.key] = (src, record.crop_box, sig, planned)
             done += 1
             on_progress(done, len(pending))
 
@@ -335,10 +382,12 @@ def _compute_crop_entries(
 
     with tempfile.TemporaryDirectory(prefix="llk_crops_") as tmp_dir:
         tmp_root = Path(tmp_dir)
-        for key, (src, _sig, crops) in planned_by_key.items():
+        for key, (src, parent_crop_box, _sig, crops) in planned_by_key.items():
             if not crops:
                 continue
             image = open_on_white(src)
+            if parent_crop_box is not None:
+                image = image.crop(parent_crop_box)
             for idx, item in enumerate(crops):
                 crop_path = tmp_root / f"{key}_c{idx}.webp"
                 cropped = to_rgb_or_rgba(image.crop(item.box), allow_alpha=False)
@@ -381,7 +430,7 @@ def _compute_crop_entries(
                 except (ImportError, LoralakeError):
                     pass
 
-    for key, (_src, sig, crops) in planned_by_key.items():
+    for key, (_src, _parent_crop_box, sig, crops) in planned_by_key.items():
         cache.of_image[key] = {
             "sig": sig,
             "crops": [
@@ -400,11 +449,10 @@ def _compute_crop_entries(
 def _crop_mask_if_active(parent_mask: Path, box: CropBox, parent_size: tuple[int, int], target: Path) -> Path | None:
     src_mtime = parent_mask.stat().st_mtime_ns
     if target.is_file() and target.stat().st_mtime_ns >= src_mtime:
-        with Image.open(target) as existing:
-            return target if int(np.asarray(existing.convert("L"), dtype=np.uint8).min()) < 255 else None
+        return target
     pw, ph = parent_size
     x1, y1, x2, y2 = box
-    with Image.open(parent_mask) as raw_mask:
+    with open_image(parent_mask) as raw_mask:
         mask_l = raw_mask.convert("L")
         mw, mh = mask_l.size
         sx = mw / max(1, pw)
@@ -493,10 +541,9 @@ def _build_crop_tags(
 def _eligible_wide_targets(state: DatasetState, min_aspect: float, min_size: int) -> list[tuple[Record, Path]]:
     targets: list[tuple[Record, Path]] = []
     min_area = min_size * min_size
-    for record in state.kept_records:
+    for record in state.crop_parent_records:
         if (
-            record.is_crop
-            or record.width <= 0
+            record.width <= 0
             or record.height <= 0
             or record.width / record.height < min_aspect
             or record.width * record.height < min_area
@@ -523,7 +570,13 @@ class SubjectCropPass:
             return
         cache = CropCache.load(state.dataset_dir)
         if all(
-            cache.of(record.key, src, min_size=self.min_size, max_crops=self.max_per_image) is not None
+            cache.of(
+                record.key,
+                src,
+                min_size=self.min_size,
+                max_crops=self.max_per_image,
+                parent_crop_box=record.crop_box,
+            ) is not None
             for record, src in targets
         ):
             return
@@ -560,7 +613,7 @@ class SubjectCropPass:
         if not targets:
             return state
         cache = CropCache.load(state.dataset_dir)
-        current_name_of = TagPredictions.load(state.dataset_dir).current_name_of
+        current_name_of = _cached_tag_current_names(state.dataset_dir)
 
         spawned: list[Record] = []
         replaced_parents: set[str] = set()
@@ -575,11 +628,18 @@ class SubjectCropPass:
         crop_masks_dir = state.dataset_dir / CROP_MASKS_DIR
 
         for parent, src in targets:
-            items = cache.of(parent.key, src, min_size=self.min_size, max_crops=self.max_per_image)
+            items = cache.of(
+                parent.key,
+                src,
+                min_size=self.min_size,
+                max_crops=self.max_per_image,
+                parent_crop_box=parent.crop_box,
+            )
             if not items:
                 continue
             parent_blocked = state.removed_tags_by_key.get(parent.key, frozenset())
             parent_mask = state.mask_paths.get(parent.key)
+            ox, oy = (parent.crop_box[0], parent.crop_box[1]) if parent.crop_box is not None else (0, 0)
             created_for_parent = 0
 
             for idx, item in enumerate(items[:self.max_per_image]):
@@ -588,7 +648,8 @@ class SubjectCropPass:
                 x1, y1, x2, y2 = (int(v) for v in item["box"])
                 if x2 <= x1 or y2 <= y1:
                     continue
-                crop_box: CropBox = (x1, y1, x2, y2)
+                local_box: CropBox = (x1, y1, x2, y2)
+                crop_box: CropBox = (ox + x1, oy + y1, ox + x2, oy + y2)
                 crop_tags = _build_crop_tags(parent, item, current_name_of, parent_blocked)
                 crop_record = Record(
                     site=parent.site,
@@ -639,7 +700,7 @@ class SubjectCropPass:
                     cropped_mask_name = f"{crop_key}__{parent_mask.parent.name}__{parent_mask.stem}.png"
                     cropped_mask = _crop_mask_if_active(
                         parent_mask,
-                        crop_box,
+                        local_box,
                         (parent.width, parent.height),
                         crop_masks_dir / cropped_mask_name,
                     )
